@@ -27,17 +27,17 @@ jobs:
       - run: npm test
       - run: bash -n scripts/*.sh
       - name: Backup and restore drill
-        env:
-          PGHOST: 127.0.0.1
-          PGUSER: postgres
-          PGPASSWORD: avraxe_ci
+        # Runs pg_dump/pg_restore from the same image as the production `backup`
+        # service, so the drill exercises the exact client version that ships.
         run: |
-          sudo apt-get update -qq && sudo apt-get install -y -qq postgresql-client-16 >/dev/null
-          export PATH=/usr/lib/postgresql/16/bin:$PATH
-          psql -d postgres -c "CREATE DATABASE avraxe_ci_drill"
+          pg() { docker run --rm --network host -e PGHOST=127.0.0.1 -e PGUSER=postgres -e PGPASSWORD=avraxe_ci \
+                   -v "$PWD/scripts:/scripts:ro" -v "$RUNNER_TEMP/backups:/backups" --entrypoint bash \
+                   "$@" pgvector/pgvector:0.8.0-pg16 -c "$PG_CMD"; }
+          mkdir -p "$RUNNER_TEMP/backups"
+          PG_CMD='psql -d postgres -c "CREATE DATABASE avraxe_ci_drill"' pg
           DATABASE_URL=postgresql://postgres:avraxe_ci@127.0.0.1:5432/avraxe_ci_drill npm run -s migrate
-          PGDATABASE=avraxe_ci_drill BACKUP_DIR=$RUNNER_TEMP/backups scripts/backup.sh
-          ADMIN_URL=$AVRAXE_TEST_DATABASE_URL BACKUP_DIR=$RUNNER_TEMP/backups scripts/restore-drill.sh
+          PG_CMD='/scripts/backup.sh' pg -e PGDATABASE=avraxe_ci_drill -e BACKUP_DIR=/backups
+          PG_CMD='/scripts/restore-drill.sh' pg -e ADMIN_URL=postgresql://postgres:avraxe_ci@127.0.0.1:5432/postgres -e BACKUP_DIR=/backups
   image:
     runs-on: ubuntu-latest
     steps:
