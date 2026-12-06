@@ -1,0 +1,30 @@
+# Extraction manifest
+
+Source: https://github.com/Rustyadj/Sentinel/tree/a183877943f7a2588259298df16a916f3c236971
+
+Live code: ranking, temporal intent, context assembly, graph timeline model, semantics and knowledge types. Only import extensions/aliases are adapted. Source ranking is lexical and should remain a baseline, not be mistaken for hybrid search.
+
+Reference-only code is not executable in Avraxe until dependencies and authorization are ported. The original temporal graph surface is preserved for subsequent UI extraction; no claim of visual fidelity.
+
+| Source path | Blob | Disposition |
+|---|---|---|
+| LICENSE | 4a7d6664a181c3c4841ec1e29498855c03bacf5e | license |
+| src/lib/knowledge/retrieval-ranking.ts | 1a25963ca23a3afcd46954f1b3b1f409f724e371 | extracted |
+| src/lib/knowledge/temporal-intent.ts | a1d78fafba60f0812e533690c8224152b9334956 | extracted |
+| src/lib/neural-engine/context-assembly.ts | d745463b5a6588c8c11cb3b456f48f082998cd6c | extracted |
+| src/lib/graph/timeline-model.ts | 2282fe47cc5204e6967b1e3077b9208e286ca293 | extracted |
+| src/lib/graph/semantics.ts | 1deed0df21733b7ee01a8f5a497b0082ac352abe | extracted |
+| src/lib/knowledge/types.ts | 83ed6e7b7cbfa1a9e1fc8b23007dc8f0ddec7a14 | extracted |
+| src/modules/graph/TemporalGraphSurface.tsx | 833e82d6afabf4649c588a30cc20711425e82ddf | reference only |
+| src/lib/neural-engine/temporal-service.ts | c9b80104f207519912669d2bb3cab0d138fe812c | reference only |
+| src/lib/neural-engine/memory-temporal-service.ts | e24a9d27ff4fca6d19a838c745c77c00411eaaf7 | reference only |
+| src/lib/neural-engine/procedural-memory.ts | 13f4a32f81671a3c8ab0eb44556e169a83978c97 | reference only |
+| src/lib/neural-engine/memory-ingestion.ts | e232f7cc309d7f9e1f63e32f9adc1291e47f65e2 | reference only |
+| src/lib/learning/skill-versions.ts | 22960bdf13c22ad4f835cd73c28d7e67d3e4b690 | reference only |
+| docs/voice/GPT_LIVE_ARCHITECTURE.md | d46d29200737d1d9775e72bb9a4529b395633187 | reference only |
+| docs/AGENT_WORKSPACES.md | d82425161eca50962cbef92d6abad86aa0583622 | reference only |
+| docs/LEARNING_CORE_EVOLUTION.md | f2e2133607969f14de333de1a4f32c8a6569c9cb | reference only |
+| docs/neural-engine/PHASE_A_CONFLICTS.md | 718ab6ed5c4b6983b86e8c92c488516c27c65851 | reference only |
+| bench/memory/results/prod-ddbd90f.json | b4a8988c2fddc55dca005d2cdc086b9426cdb9b9 | reference only |
+
+Exclude business modules, marketplace, production secrets, deployment state, unrelated UI. Preserve old Sentinel and test migration against exported synthetic data before touching real data. Do not copy source history or data without authorization.
