@@ -1,0 +1,134 @@
+# Avraxe OS production stack. Independent of Sentinel by construction:
+# its own Compose project, networks, volumes, secrets and loopback port.
+# Deploy with scripts/deploy.sh, which refuses to operate on any other project.
+name: avraxe
+
+x-app: &app
+  image: avraxe-os:${AVRAXE_IMAGE_TAG:-local}
+  build: .
+  restart: unless-stopped
+  read_only: true
+  tmpfs: [/tmp]
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  environment: &env
+    DATABASE_URL_FILE: /run/secrets/database_url
+    AVRAXE_MODEL_URL: ${AVRAXE_MODEL_URL:-}
+    AVRAXE_MODEL_KEY_FILE: /run/secrets/model_key
+    AVRAXE_MODEL: ${AVRAXE_MODEL:-}
+    AVRAXE_EMBEDDING_URL: ${AVRAXE_EMBEDDING_URL:-}
+    AVRAXE_EMBEDDING_KEY_FILE: /run/secrets/embedding_key
+    AVRAXE_EMBEDDING_MODEL: ${AVRAXE_EMBEDDING_MODEL:-}
+  secrets: [database_url, model_key, embedding_key]
+  networks: [data, egress]
+  depends_on:
+    migrate:
+      condition: service_completed_successfully
+  logging:
+    driver: json-file
+    options: { max-size: "20m", max-file: "5" }
+
+services:
+  postgres:
+    image: pgvector/pgvector:0.8.0-pg16
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: avraxe
+      POSTGRES_USER: avraxe
+      POSTGRES_PASSWORD_FILE: /run/secrets/postgres_password
+    secrets: [postgres_password]
+    volumes: [pgdata:/var/lib/postgresql/data]
+    networks: [data]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U avraxe -d avraxe"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+    shm_size: 256mb
+    deploy:
+      resources:
+        limits: { cpus: "2", memory: 2g }
+
+  migrate:
+    <<: *app
+    restart: "no"
+    command: ["migrate"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+    deploy:
+      resources:
+        limits: { cpus: "0.5", memory: 256m }
+
+  app:
+    <<: *app
+    command: ["serve"]
+    environment:
+      <<: *env
+      AVRAXE_HOST: 0.0.0.0
+      AVRAXE_BEHIND_PROXY: "true"
+      AVRAXE_PORT: "3000"
+    # Loopback only. The host's Traefik is the single public ingress and terminates TLS.
+    ports: ["127.0.0.1:${AVRAXE_HOST_PORT:-3100}:3000"]
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/readyz').then(r=>process.exit(r.ok?0:1),()=>process.exit(1))"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+    deploy:
+      resources:
+        limits: { cpus: "1", memory: 512m }
+
+  worker:
+    <<: *app
+    command: ["worker"]
+    environment:
+      <<: *env
+      AVRAXE_WORKER_CONCURRENCY: ${AVRAXE_WORKER_CONCURRENCY:-2}
+      AVRAXE_SHUTDOWN_GRACE_MS: "90000"
+    # Longer than the worker's own 90 s drain, so a deploy never SIGKILLs a task mid-call.
+    stop_grace_period: 120s
+    deploy:
+      resources:
+        limits: { cpus: "1", memory: 512m }
+
+  backup:
+    image: pgvector/pgvector:0.8.0-pg16
+    restart: unless-stopped
+    entrypoint: ["/bin/bash", "/scripts/backup.sh", "--loop"]
+    environment:
+      PGHOST: postgres
+      PGUSER: avraxe
+      PGDATABASE: avraxe
+      PGPASSFILE: /tmp/pgpass
+      POSTGRES_PASSWORD_FILE: /run/secrets/postgres_password
+      BACKUP_DIR: /backups
+      BACKUP_INTERVAL_SECONDS: ${AVRAXE_BACKUP_INTERVAL_SECONDS:-21600}
+      BACKUP_RETENTION_DAYS: ${AVRAXE_BACKUP_RETENTION_DAYS:-14}
+    secrets: [postgres_password]
+    volumes:
+      - ./scripts/backup.sh:/scripts/backup.sh:ro
+      - ${AVRAXE_BACKUP_DIR:-/var/backups/avraxe}:/backups
+    networks: [data]
+    depends_on:
+      postgres:
+        condition: service_healthy
+    deploy:
+      resources:
+        limits: { cpus: "0.5", memory: 256m }
+
+networks:
+  # The database network has no route out of the host.
+  data:
+    internal: true
+  egress: {}
+
+volumes:
+  pgdata: {}
+
+secrets:
+  postgres_password: { file: ./secrets/postgres_password }
+  database_url: { file: ./secrets/database_url }
+  model_key: { file: ./secrets/model_key }
+  embedding_key: { file: ./secrets/embedding_key }

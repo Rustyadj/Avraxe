@@ -1,0 +1,37 @@
+# Traefik dynamic configuration for Avraxe OS, rendered by scripts/deploy.sh
+# into /etc/traefik/dynamic/avraxe.yml. Every router, middleware and service
+# name is prefixed `avraxe-`, so nothing here can shadow Sentinel's routes.
+http:
+  routers:
+    avraxe:
+      rule: "Host(`__AVRAXE_DOMAIN__`)"
+      entryPoints: [websecure]
+      tls:
+        certResolver: letsencrypt
+      middlewares: [avraxe-headers, avraxe-ratelimit]
+      service: avraxe
+
+  middlewares:
+    avraxe-headers:
+      headers:
+        stsSeconds: 31536000
+        stsIncludeSubdomains: true
+        contentTypeNosniff: true
+        frameDeny: true
+        referrerPolicy: "no-referrer"
+        customRequestHeaders:
+          X-Forwarded-Proto: "https"
+    avraxe-ratelimit:
+      rateLimit:
+        average: 20
+        burst: 60
+
+  services:
+    avraxe:
+      loadBalancer:
+        servers:
+          - url: "http://127.0.0.1:__AVRAXE_HOST_PORT__"
+        healthCheck:
+          path: /healthz
+          interval: 15s
+          timeout: 5s
