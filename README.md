@@ -18,7 +18,7 @@ Open http://127.0.0.1:3000 and enter the token. Agent identities, explicit memor
 
 ## Scope
 
-The migrated Sentinel ranking and context assembly execute in the server. The timeline model is extracted; the new console is a minimal bitemporal inspector, not a finished port of Claude's original graph surface. The original graph surface and key subsystem source are preserved in migration/reference for dependency-aware integration. No production data, phone credentials, or existing agent sessions have been migrated.
+The migrated Sentinel ranking and context assembly execute in the server. The timeline layout is active in the console's bitemporal graph, including clickable version nodes and supersession links. It is not a finished port of Claude's original graph surface. The original graph surface and key subsystem source are preserved in migration/reference for dependency-aware integration. No production data, phone credentials, or existing agent sessions have been migrated.
 
 Next: PostgreSQL/pgvector and scoped principals; original graph UI port; unified Hermes/Codex/Claude execution; verified learning; durable workflows; GPT-Live/Telnyx; isolated desktop and terminal; external SDK. See docs/BUILD_STATE.md and docs/MIGRATION_MANIFEST.md.
 

@@ -2,6 +2,7 @@ import {createServer} from 'node:http';
 import {readFile} from 'node:fs/promises';
 import {timingSafeEqual} from 'node:crypto';
 import {openStore} from './store.mjs';
+import {graphView} from './graph.mjs';
 const token=process.env.AVRAXE_TOKEN;
 if(!token||token.length<32)throw new Error('Set AVRAXE_TOKEN to a random secret with at least 32 characters');
 const host=process.env.AVRAXE_HOST??'127.0.0.1';
@@ -18,6 +19,7 @@ const server=createServer(async(req,res)=>{try{
  if(p[1]==='agents'&&p.length===2){if(method==='GET')return send(res,200,store.agents());if(method==='POST')return send(res,201,store.createAgent(await body(req)))}
  if(p[1]==='agents'&&p[2]){const id=p[2],action=p[3];store.agent(id);
  if(method==='GET'&&action==='memory')return send(res,200,store.snapshot(id,u.searchParams.get('validAt'),u.searchParams.get('knownAt')));
+ if(method==='GET'&&action==='graph')return send(res,200,graphView(store,id,u.searchParams.get('validAt'),u.searchParams.get('knownAt')));
  if(method==='GET'&&action==='history')return send(res,200,store.history(id));
  if(method==='POST'&&action==='memory'&&p.length===4)return send(res,201,store.observe(id,await body(req)));
  if(method==='POST'&&action==='memory'&&p[4]&&p[5]==='correct')return send(res,201,store.correct(id,p[4],await body(req)));

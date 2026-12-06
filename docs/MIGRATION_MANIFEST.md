@@ -28,3 +28,11 @@ Reference-only code is not executable in Avraxe until dependencies and authoriza
 | bench/memory/results/prod-ddbd90f.json | b4a8988c2fddc55dca005d2cdc086b9426cdb9b9 | reference only |
 
 Exclude business modules, marketplace, production secrets, deployment state, unrelated UI. Preserve old Sentinel and test migration against exported synthetic data before touching real data. Do not copy source history or data without authorization.
+
+## Additional original timeline sources
+
+- src/components/timeline/TimelineDock.tsx — de015f4f4e9351ecd56e43bbb244260d6f6f6356 (reference only)
+- src/components/timeline/TimelinePanel.tsx — 1f037b1f78546666a5cf5dabdc257304f84b2779 (reference only)
+- src/components/timeline/TimelineStage.tsx — 2c583e0a3b02aa1d1e83db6b3ec1059a5df8b497 (reference only)
+- src/components/timeline/useTimelineGraph.ts — 3bdb964234fabf64ccc1660f275cf1f05ba0068d (reference only)
+- src/app/api/graph/timeline/route.ts — 1140a2e2112269a3d6187f4cc85a11351a676774 (reference only)
