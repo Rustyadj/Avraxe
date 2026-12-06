@@ -1,0 +1,65 @@
+import { readFileSync } from "node:fs";
+import { hostname } from "node:os";
+
+/** Reads NAME, or the file named by NAME_FILE (Docker/Compose secrets). */
+function secret(env: NodeJS.ProcessEnv, name: string): string | null {
+  const file = env[`${name}_FILE`];
+  if (file) return readFileSync(file, "utf8").trim() || null;
+  return env[name]?.trim() || null;
+}
+
+function int(env: NodeJS.ProcessEnv, name: string, fallback: number, min: number, max: number): number {
+  const raw = env[name];
+  if (raw === undefined || raw === "") return fallback;
+  const value = Number(raw);
+  if (!Number.isInteger(value) || value < min || value > max) throw new Error(`${name} must be an integer in [${min}, ${max}]`);
+  return value;
+}
+
+const LOOPBACK = new Set(["127.0.0.1", "::1", "localhost"]);
+
+export interface Config {
+  databaseUrl: string;
+  host: string;
+  port: number;
+  model: { url: string; apiKey: string; defaultModel: string | null } | null;
+  embedding: { url: string; apiKey: string; model: string } | null;
+  vectorMaxDistance: number;
+  chatWaitMs: number;
+  worker: { id: string; concurrency: number; leaseMs: number };
+}
+
+export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
+  const databaseUrl = secret(env, "DATABASE_URL");
+  if (!databaseUrl) throw new Error("Set DATABASE_URL (or DATABASE_URL_FILE)");
+  const host = env.AVRAXE_HOST?.trim() || "127.0.0.1";
+  // Binding beyond loopback is only for a container behind a TLS-terminating proxy.
+  if (!LOOPBACK.has(host) && env.AVRAXE_BEHIND_PROXY !== "true") {
+    throw new Error("Refusing to bind a non-loopback address without AVRAXE_BEHIND_PROXY=true");
+  }
+  const modelUrl = secret(env, "AVRAXE_MODEL_URL");
+  const modelKey = secret(env, "AVRAXE_MODEL_KEY");
+  const embeddingUrl = secret(env, "AVRAXE_EMBEDDING_URL");
+  const embeddingKey = secret(env, "AVRAXE_EMBEDDING_KEY");
+  const embeddingModel = env.AVRAXE_EMBEDDING_MODEL?.trim() || null;
+  if ((modelUrl === null) !== (modelKey === null)) throw new Error("Set both AVRAXE_MODEL_URL and AVRAXE_MODEL_KEY, or neither");
+  if ([embeddingUrl, embeddingKey, embeddingModel].some((v) => v === null) && [embeddingUrl, embeddingKey, embeddingModel].some((v) => v !== null)) {
+    throw new Error("Set all of AVRAXE_EMBEDDING_URL, AVRAXE_EMBEDDING_KEY and AVRAXE_EMBEDDING_MODEL, or none");
+  }
+  const distance = env.AVRAXE_VECTOR_MAX_DISTANCE ? Number(env.AVRAXE_VECTOR_MAX_DISTANCE) : 0.35;
+  if (!(distance > 0 && distance <= 2)) throw new Error("AVRAXE_VECTOR_MAX_DISTANCE must be in (0, 2]");
+  return {
+    databaseUrl,
+    host,
+    port: int(env, "AVRAXE_PORT", 3000, 1, 65535),
+    model: modelUrl && modelKey ? { url: modelUrl, apiKey: modelKey, defaultModel: env.AVRAXE_MODEL?.trim() || null } : null,
+    embedding: embeddingUrl && embeddingKey && embeddingModel ? { url: embeddingUrl, apiKey: embeddingKey, model: embeddingModel } : null,
+    vectorMaxDistance: distance,
+    chatWaitMs: int(env, "AVRAXE_CHAT_WAIT_MS", 60_000, 0, 300_000),
+    worker: {
+      id: env.AVRAXE_WORKER_ID?.trim() || `${hostname()}-${process.pid}`,
+      concurrency: int(env, "AVRAXE_WORKER_CONCURRENCY", 2, 1, 64),
+      leaseMs: int(env, "AVRAXE_LEASE_MS", 60_000, 5_000, 600_000),
+    },
+  };
+}

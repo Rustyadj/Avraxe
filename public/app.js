@@ -14,8 +14,8 @@ bind('newAgent',async(v,f)=>{const a=await api('agents','POST',v);await agents()
 bind('time',v=>refresh(v));
 bind('observe',async(v,f)=>{await api(base()+'memory','POST',v);f.reset();await refresh()});
 bind('correct',async(v,f)=>{if(!selected)throw Error('Select a fact');await api(base()+'memory/'+selected+'/correct','POST',v);f.reset();selected=null;$('correction').hidden=true;await refresh()});
-bind('recall',async(v)=>{const r=await api(base()+'recall','POST',v);$('recallResults').replaceChildren();for(const x of r)item($('recallResults'),x.memory.content,'Score '+x.score.toFixed(2));if(!r.length)item($('recallResults'),'No relevant memories')});
-bind('chatForm',async(v)=>{$('answer').textContent='';const a=agent.id;const r=await api(base()+'chat','POST',v);if(agent?.id===a)$('answer').textContent=r.answer});
+bind('recall',async(v)=>{const {mode,vectorUnavailable,results:r}=await api(base()+'recall','POST',v);$('recallResults').replaceChildren();for(const x of r)item($('recallResults'),x.memory.content,'Score '+x.score.toFixed(3)+' · '+x.factors.map(f=>f.name.replace('_rank','')).join(' + '));if(!r.length)item($('recallResults'),'No relevant memories');item($('recallResults'),mode==='hybrid'?'Hybrid retrieval (lexical + vector)':'Lexical retrieval only',vectorUnavailable??undefined)});
+bind('chatForm',async(v)=>{$('answer').textContent='';const a=agent.id;const r=await api(base()+'chat','POST',v);if(agent?.id===a)$('answer').textContent=r.answer??('Still running — task '+r.taskId)});
 bind('experienceForm',async(v,f)=>{v.success=f.elements.success.checked;await api(base()+'experiences','POST',v);f.reset();await refresh()});
 for(const b of document.querySelectorAll('[data-tab]'))b.onclick=()=>{for(const x of document.querySelectorAll('.tab'))x.hidden=x.id!==b.dataset.tab;for(const x of document.querySelectorAll('[data-tab]'))x.classList.toggle('active',x===b)};
 

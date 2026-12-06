@@ -1,0 +1,104 @@
+import { loadConfig } from "./config.ts";
+import { createPool } from "./db/pool.ts";
+import { migrate } from "./db/migrate.ts";
+import { bootstrapTenant } from "./identity/principals.ts";
+import { createApp } from "./http/app.ts";
+import { Worker } from "./execution/worker.ts";
+import { RuntimeRegistry } from "./runtimes/runtime.ts";
+import { openAiCompatibleRuntime } from "./runtimes/openai-compatible.ts";
+import { openAiCompatibleEmbedder } from "./memory/embeddings.ts";
+
+const USAGE = `Usage: avraxe <command>
+  migrate                                   apply pending database migrations
+  bootstrap --tenant <name> --owner <name>  create a tenant and print its owner token once
+  serve                                     run the HTTP API and console
+  worker                                    run the durable task worker`;
+
+function flag(args: string[], name: string): string {
+  const i = args.indexOf(`--${name}`);
+  const value = i >= 0 ? args[i + 1] : undefined;
+  if (!value) throw new Error(`Missing --${name}\n\n${USAGE}`);
+  return value;
+}
+
+const log = (level: string) => (message: string, fields?: Record<string, unknown>) =>
+  console.log(JSON.stringify({ level, time: new Date().toISOString(), message, ...fields }));
+
+function onShutdown(fn: () => Promise<void>) {
+  let stopping = false;
+  for (const signal of ["SIGTERM", "SIGINT"] as const) {
+    process.on(signal, () => {
+      if (stopping) return;
+      stopping = true;
+      log("info")("shutting down", { signal });
+      fn().then(
+        () => process.exit(0),
+        (error) => {
+          log("error")("shutdown failed", { error: String(error) });
+          process.exit(1);
+        },
+      );
+    });
+  }
+}
+
+async function main(argv: string[]) {
+  const [command, ...args] = argv;
+  if (!command || command === "--help") return console.log(USAGE);
+  const config = loadConfig();
+  const db = createPool(config.databaseUrl);
+  const registry = new RuntimeRegistry();
+  if (config.model) registry.register(openAiCompatibleRuntime(config.model));
+  const embedder = config.embedding ? openAiCompatibleEmbedder(config.embedding) : null;
+
+  switch (command) {
+    case "migrate": {
+      const ran = await migrate(db);
+      log("info")("migrations applied", { ran });
+      return db.end();
+    }
+    case "bootstrap": {
+      const result = await bootstrapTenant(db, { tenantName: flag(args, "tenant"), ownerName: flag(args, "owner") });
+      // Printed once; only its hash is stored.
+      console.log(JSON.stringify(result, null, 2));
+      return db.end();
+    }
+    case "serve": {
+      const server = createApp({ db, registry, embedder, vectorMaxDistance: config.vectorMaxDistance, chatWaitMs: config.chatWaitMs, log: log("info") });
+      server.headersTimeout = 30_000;
+      server.requestTimeout = config.chatWaitMs + 30_000;
+      server.listen(config.port, config.host, () => log("info")("listening", { host: config.host, port: config.port, runtimes: config.model ? ["openai-compatible"] : [], semanticRecall: Boolean(embedder) }));
+      onShutdown(async () => {
+        await new Promise<void>((resolve) => server.close(() => resolve()));
+        await db.end();
+      });
+      return;
+    }
+    case "worker": {
+      const worker = new Worker({
+        db,
+        registry,
+        embedder,
+        maxVectorDistance: config.vectorMaxDistance,
+        workerId: config.worker.id,
+        concurrency: config.worker.concurrency,
+        leaseMs: config.worker.leaseMs,
+        log: log("info"),
+      });
+      await worker.start();
+      log("info")("worker started", { workerId: config.worker.id });
+      onShutdown(async () => {
+        await worker.stop(Number(process.env.AVRAXE_SHUTDOWN_GRACE_MS ?? 90_000));
+        await db.end();
+      });
+      return;
+    }
+    default:
+      throw new Error(`Unknown command ${command}\n\n${USAGE}`);
+  }
+}
+
+main(process.argv.slice(2)).catch((error) => {
+  console.error(error instanceof Error ? error.message : error);
+  process.exit(1);
+});
