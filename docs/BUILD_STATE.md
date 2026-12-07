@@ -293,3 +293,7 @@ See [Phase 5 intelligence quality and execution](PHASE5_RESULTS.md) for the real
 ## Phase 6
 
 See [Phase 6 live operations and evaluation](PHASE6_RESULTS.md) for published-broker acceptance, native client results, recurring authorization, and full-scale memory measurements.
+
+## Phase 8
+
+See [Phase 8 agent command and memory evaluation](PHASE8_RESULTS.md) for the durable objective protocol, native handoff, migration and deployment coordination, and matched and expanded memory benchmarks.

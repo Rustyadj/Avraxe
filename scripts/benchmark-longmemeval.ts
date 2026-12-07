@@ -20,10 +20,12 @@ const provider = process.env.AVRAXE_BEIR_EMBEDDING_URL;
 if (!dataset || !provider) throw new Error("Provide AVRAXE_LONGMEMEVAL_PATH and the local embedding endpoint");
 const model = process.env.AVRAXE_BEIR_EMBEDDING_MODEL ?? "minishlab/potion-base-8M";
 const input = JSON.parse(await readFile(dataset, "utf8")) as History[];
+const perTypeLimit = Number(process.env.AVRAXE_LONGMEMEVAL_PER_TYPE ?? 5);
+if (!Number.isInteger(perTypeLimit) || perTypeLimit < 0 || perTypeLimit > 500) throw new Error("Invalid per-type limit");
 const counts = new Map<string, number>();
 const cases = input.filter((sample) => {
   const count = counts.get(sample.question_type) ?? 0;
-  if (count >= 5 || !sample.answer_session_ids.length || sample.question_id.endsWith("_abs")) return false;
+  if ((perTypeLimit > 0 && count >= perTypeLimit) || !sample.answer_session_ids.length || sample.question_id.endsWith("_abs")) return false;
   counts.set(sample.question_type, count + 1);
   return true;
 });
@@ -96,7 +98,7 @@ try {
       mrr: rows.reduce((total, row) => total + row.reciprocalRank, 0) / rows.length,
       p95ms: latencies[Math.ceil(latencies.length * 0.95) - 1], perTypeRecallAt10: perType };
   });
-  console.log(JSON.stringify({ dataset: "LongMemEval-S, first five non-abstention cases per question type",
+  console.log(JSON.stringify({ dataset: "LongMemEval-S, answerable cases in published order", perTypeLimit: perTypeLimit || null,
     candidatePassages: 80, casesPerType: Object.fromEntries(counts), cases: cases.length, documents, model, results: summary }, null, 2));
 } finally {
   await drop();
