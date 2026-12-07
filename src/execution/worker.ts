@@ -6,6 +6,9 @@ import { getCheckpoint } from "../intelligence/threads.ts";
 import { assembleContext, DEFAULT_CONTEXT_TOKEN_BUDGET } from "../lib/neural-engine/context-assembly.ts";
 import type { Embedder } from "../memory/embeddings.ts";
 import { backfillEmbeddings, recall } from "../memory/retrieval.ts";
+import { createCapabilityRegistry } from "../operations/capabilities.ts";
+import { runOperation } from "../operations/kernel.ts";
+import type { CapabilityRegistry } from "../operations/registry.ts";
 import { RuntimeError, type RuntimeRegistry } from "../runtimes/runtime.ts";
 import {
   claimNext,
@@ -25,6 +28,7 @@ import {
 export interface WorkerOptions {
   db: Db;
   registry: RuntimeRegistry;
+  capabilities?: CapabilityRegistry;
   embedder?: Embedder | null;
   maxVectorDistance?: number;
   contextTokenBudget?: number;
@@ -66,6 +70,7 @@ export class Worker {
       log: (message, fields) => console.log(JSON.stringify({ level: "info", message, ...fields })),
       ...options,
       embedder: options.embedder ?? null,
+      capabilities: options.capabilities ?? createCapabilityRegistry(),
     };
   }
 
@@ -166,6 +171,10 @@ export class Worker {
         .catch((e) => log("lease renewal failed", { taskId: task.id, error: String(e) }));
     }, Math.max(1_000, Math.floor(leaseMs / 3)));
     try {
+      if (task.kind === "operation") {
+        await runOperation(db, task, workerId, this.#o.capabilities, abort.signal);
+        return;
+      }
       const { runtime, model } = this.#o.registry.resolve(task.runtime, task.requested_model);
       // The task runs with the rights it needs and no more: read access in its own tenant.
       const principal: Principal = { tenantId: task.tenant_id, principalId: task.requested_by ?? "", agentId: task.agent_id, name: "worker", role: "viewer" };

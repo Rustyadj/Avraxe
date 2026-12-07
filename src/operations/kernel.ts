@@ -1,0 +1,232 @@
+import { createHash } from "node:crypto";
+import { getAgent } from "../agents/agents.ts";
+import type { Db, Queryable } from "../db/pool.ts";
+import { withTransaction } from "../db/pool.ts";
+import { badRequest, conflict, notFound } from "../errors.ts";
+import { emit } from "../events/outbox.ts";
+import { getTask, TASK_NOTIFY_CHANNEL, withTaskLease, type OperationStage, type Task } from "../execution/tasks.ts";
+import { requirePermission, type Principal } from "../identity/principals.ts";
+import { getCheckpoint, threadKey } from "../intelligence/threads.ts";
+import { instant, object, text } from "../validate.ts";
+import { classifyFailure, OperationFailure, type CapabilityRegistry, type Failure, type OperationContext } from "./registry.ts";
+
+type Policy = { research_minimum: number; attempt_minimum: number; approach_limit: number };
+type Steps = { id: string; stage: OperationStage; event: string; approach: string | null; detail: Record<string, unknown>; recorded_at: Date };
+type Evidence = { approach: string; verifier: string; facts: Record<string, unknown>; observed_at: Date };
+
+const TRANSITIONS: Partial<Record<OperationStage, readonly OperationStage[]>> = {
+  RECEIVED: ["UNDERSTOOD", "AWAITING_AUTHORIZATION", "BLOCKED"],
+  UNDERSTOOD: ["RESEARCHING", "AWAITING_AUTHORIZATION", "BLOCKED"],
+  RESEARCHING: ["RESEARCHING", "PLANNED", "AWAITING_AUTHORIZATION", "BLOCKED"],
+  PLANNED: ["EXECUTING", "REPLANNING", "AWAITING_AUTHORIZATION", "BLOCKED"],
+  EXECUTING: ["VERIFYING", "RECOVERING", "AWAITING_AUTHORIZATION", "BLOCKED"],
+  VERIFYING: ["VERIFIED_COMPLETE", "RECOVERING", "AWAITING_AUTHORIZATION", "BLOCKED"],
+  RECOVERING: ["RESEARCHING", "REPLANNING", "AWAITING_AUTHORIZATION", "BLOCKED"],
+  REPLANNING: ["RETRYING", "AWAITING_AUTHORIZATION", "BLOCKED"],
+  RETRYING: ["EXECUTING", "AWAITING_AUTHORIZATION", "BLOCKED"],
+};
+
+async function append(q: Queryable, taskId: string, stage: OperationStage, event: string, detail: Record<string, unknown> = {}, approach: string | null = null) {
+  await q.query("INSERT INTO operation_history (task_id, stage, event, approach, detail) VALUES ($1, $2, $3, $4, $5)",
+    [taskId, stage, event, approach, JSON.stringify(detail)]);
+}
+
+export async function enqueueOperation(
+  db: Db, registry: CapabilityRegistry, principal: Principal, agentId: string, body: Record<string, unknown>,
+): Promise<{ task: Task; created: boolean }> {
+  requirePermission(principal, "write");
+  if (body.mode !== "take_the_wheel") throw badRequest('Operation mode must be "take_the_wheel"');
+  const message = text(body.objective, "objective");
+  const capabilityId = text(body.capability, "capability", 100);
+  const capability = registry.get(capabilityId);
+  if (!capability) throw notFound("Capability");
+  const parameters = capability.validate(object(body.parameters ?? {}));
+  const thread = body.threadKey === undefined ? null : threadKey(body.threadKey);
+  const runAt = instant(body.runAt, "runAt");
+  const key = body.idempotencyKey === undefined ? crypto.randomUUID() : text(body.idempotencyKey, "idempotencyKey", 200);
+  const idempotencyKey = "operation:" + createHash("sha256").update(JSON.stringify([principal.principalId, agentId, key])).digest("hex");
+  const input = { message, operation: { capability: capabilityId, mode: "take_the_wheel", parameters },
+    runAt: runAt?.toISOString() ?? null, ...(thread ? { threadKey: thread } : {}) };
+  return withTransaction(db, async (tx) => {
+    const agent = await getAgent(tx, principal, agentId);
+    if (!agent.enabled) throw conflict("Agent is disabled");
+    if (thread) await getCheckpoint(tx, principal, agentId, thread);
+    const { rows } = await tx.query<Task>(
+      `INSERT INTO tasks (tenant_id, agent_id, kind, input, idempotency_key, at_most_once, runtime, requested_by,
+                          operation_stage, operation_policy, run_after, max_attempts)
+       VALUES ($1, $2, 'operation', $3, $4, false, 'operator-kernel', $5, 'RECEIVED', 1, coalesce($6, clock_timestamp()), 5)
+       ON CONFLICT (tenant_id, idempotency_key) DO NOTHING RETURNING *`,
+      [principal.tenantId, agentId, JSON.stringify(input), idempotencyKey, principal.principalId, runAt],
+    );
+    const task = rows[0];
+    if (task) {
+      await append(tx, task.id, "RECEIVED", "received", { mode: "take_the_wheel", capability: capabilityId, actor: principal.principalId });
+      await emit(tx, principal.tenantId, "task.queued", task.id, { agentId, capability: capabilityId });
+      await tx.query("SELECT pg_notify($1, '')", [TASK_NOTIFY_CHANNEL]);
+      return { task, created: true };
+    }
+    const existing = await tx.query<Task & { matches: boolean }>(
+      `SELECT *, input = $4::jsonb AS matches FROM tasks
+         WHERE tenant_id = $1 AND agent_id = $2 AND idempotency_key = $3 AND kind = 'operation'`,
+      [principal.tenantId, agentId, idempotencyKey, JSON.stringify(input)],
+    );
+    if (!existing.rows[0]?.matches) throw conflict("idempotencyKey was already used for a different operation");
+    const { matches: _matches, ...original } = existing.rows[0];
+    return { task: original, created: false };
+  });
+}
+
+export async function operationDetails(q: Queryable, principal: Principal, taskId: string) {
+  const task = await getTask(q, principal, taskId);
+  if (task.kind !== "operation") throw notFound("Operation");
+  const [history, evidence] = await Promise.all([
+    q.query<Steps>("SELECT * FROM operation_history WHERE task_id = $1 ORDER BY id", [taskId]),
+    q.query<Evidence>(`SELECT approach, verifier, facts, observed_at FROM operation_evidence WHERE task_id = $1 AND id = $2`,
+      [taskId, task.verified_evidence_id]),
+  ]);
+  const { lease_token: _token, ...publicTask } = task;
+  return { task: publicTask, history: history.rows, evidence: evidence.rows[0] ?? null };
+}
+
+function checkTransition(task: Task, stage: OperationStage) {
+  if (!task.operation_stage || !TRANSITIONS[task.operation_stage]?.includes(stage)) {
+    throw new Error(`Invalid operation transition ${task.operation_stage} → ${stage}`);
+  }
+}
+
+async function learn(q: Queryable, task: Task, capability: string) {
+  return (await q.query<{ approach: string; verified: number; failed: number }>(
+    `WITH recent AS (
+       SELECT id FROM tasks WHERE tenant_id = $1 AND agent_id = $2 AND kind = 'operation'
+         AND (input->'operation'->>'capability') = $3 AND finished_at IS NOT NULL
+       ORDER BY finished_at DESC LIMIT 50
+     )
+     SELECT h.approach,
+            count(*) FILTER (WHERE event = 'verified')::int AS verified,
+            count(*) FILTER (WHERE event = 'attempt_failed')::int AS failed
+     FROM recent JOIN operation_history h ON h.task_id = recent.id
+     WHERE h.approach IS NOT NULL AND h.event IN ('verified', 'attempt_failed') GROUP BY h.approach`,
+    [task.tenant_id, task.agent_id, capability],
+  )).rows;
+}
+
+function isBoundary(failure: Failure): boolean {
+  return failure.cause === "security" || failure.cause === "authorization";
+}
+
+/** Drives one lease of an operator task. Research, dispatch and proof are durable under that same fenced lease. */
+export async function runOperation(db: Db, task: Task, workerId: string, registry: CapabilityRegistry, signal: AbortSignal) {
+  const operation = task.input.operation;
+  const principal: Principal = { tenantId: task.tenant_id, principalId: task.requested_by ?? "", agentId: task.agent_id, role: "viewer", name: "operator-kernel" };
+  const context: OperationContext = { db, principal, agentId: task.agent_id, signal };
+  const stage = async (next: OperationStage, event: string, detail: Record<string, unknown> = {}, approach?: string) => {
+    signal.throwIfAborted();
+    await withTaskLease(db, task, workerId, async (tx, current) => {
+      checkTransition(current, next);
+      await tx.query("UPDATE tasks SET operation_stage = $2 WHERE id = $1", [task.id, next]);
+      await append(tx, task.id, next, event, detail, approach);
+    });
+  };
+  const stop = async (failure: Failure, detail: Record<string, unknown> = {}) => {
+    signal.throwIfAborted();
+    const next = failure.cause === "authorization" ? "AWAITING_AUTHORIZATION" : "BLOCKED";
+    await withTaskLease(db, task, workerId, async (tx, current) => {
+      checkTransition(current, next);
+      await tx.query(
+        `UPDATE tasks SET status = $2, operation_stage = $3, error = $4, finished_at = clock_timestamp(),
+           lease_owner = NULL, lease_token = NULL, lease_expires_at = NULL WHERE id = $1`,
+        [task.id, next === "AWAITING_AUTHORIZATION" ? "needs_review" : "failed", next, failure.message],
+      );
+      await append(tx, task.id, next, "blocked", { ...detail, ...failure });
+      await emit(tx, task.tenant_id, next === "AWAITING_AUTHORIZATION" ? "task.needs_review" : "task.failed", task.id, { cause: failure.cause, code: failure.code });
+    });
+  };
+
+  const authorized = await db.query(
+    `SELECT 1 FROM principals p JOIN agents a ON a.tenant_id = p.tenant_id AND a.id = $3
+      WHERE p.id = $1 AND p.tenant_id = $2 AND p.enabled AND p.role IN ('owner','operator') AND a.enabled
+        AND (p.agent_id IS NULL OR p.agent_id = a.id)
+        AND EXISTS (SELECT 1 FROM api_tokens t WHERE t.principal_id = p.id AND t.revoked_at IS NULL
+          AND (t.expires_at IS NULL OR t.expires_at > clock_timestamp()))`,
+    [task.requested_by, task.tenant_id, task.agent_id],
+  );
+  if (!authorized.rowCount) return stop({ cause: "authorization", code: "AUTHORITY_EXPIRED", message: "The operation no longer has an authorized principal and agent" });
+  const capability = operation && registry.get(operation.capability);
+  if (!operation || !capability) return stop({ cause: "tool_unavailable", code: "CAPABILITY_MISSING", message: "The requested capability is unavailable on this worker" });
+  const parameters = operation.parameters;
+  if (task.operation_stage === "RECEIVED") await stage("UNDERSTOOD", "understood", { capability: capability.id });
+  const policy = (await db.query<Policy>("SELECT * FROM operator_policy WHERE version = $1", [task.operation_policy])).rows[0]!;
+  const checkpoint = task.input.threadKey ? await getCheckpoint(db, principal, task.agent_id, task.input.threadKey) : null;
+  const learned = await learn(db, task, capability.id);
+  await stage("RESEARCHING", "discovery_started", { policy: task.operation_policy, learned, checkpointRevision: checkpoint?.revision ?? null });
+  const previous = (await db.query<{ approach: string }>(
+    "SELECT approach FROM operation_history WHERE task_id = $1 AND event = 'attempt_started' ORDER BY id", [task.id],
+  )).rows.map(({ approach }) => approach);
+  const attempted = new Set(previous);
+  const research = [];
+  for (const approach of capability.approaches.slice(0, policy.approach_limit)) {
+    signal.throwIfAborted();
+    try {
+      const check = await approach.research(parameters, context);
+      research.push({ approach, available: check.available });
+      await stage("RESEARCHING", "approach_researched", { description: approach.description, ...check }, approach.id);
+    } catch (error) {
+      const failure = classifyFailure(error);
+      research.push({ approach, available: false });
+      await stage("RESEARCHING", "approach_researched", { available: false, ...failure }, approach.id);
+      if (isBoundary(failure)) return stop(failure);
+    }
+  }
+  const scores = new Map(learned.map(({ approach, verified, failed }) => [approach, (verified + 1) / (verified + failed + 2)]));
+  const available = research.filter((entry) => entry.available).map((entry) => entry.approach)
+    .sort((a, b) => (scores.get(b.id) ?? 0.5) - (scores.get(a.id) ?? 0.5));
+  await stage("PLANNED", "planned", { approaches: available.map(({ id }) => id), resumed: previous });
+  let failure: Failure = { cause: "tool_unavailable", code: "NO_AVAILABLE_APPROACH", message: "No authorized approach could satisfy this operation" };
+  let retried = attempted.size > 0;
+  for (const approach of available.filter(({ id }) => !attempted.has(id))) {
+    if (attempted.size >= policy.approach_limit) break;
+    if (retried) {
+      await stage("REPLANNING", "replanned", { nextApproach: approach.id });
+      await stage("RETRYING", "retrying", { nextApproach: approach.id });
+    }
+    retried = true;
+    await stage("EXECUTING", "attempt_started", {}, approach.id);
+    attempted.add(approach.id);
+    let facts: Record<string, unknown>;
+    try {
+      const candidate = await approach.execute(parameters, context);
+      await stage("VERIFYING", "verification_started", { verifier: capability.verifier.id }, approach.id);
+      facts = await capability.verifier.check(parameters, candidate, context);
+      if (!Object.keys(facts).length) throw new OperationFailure({
+        cause: "verification_failed", code: "EMPTY_PROOF", message: "The independent verifier produced no evidence",
+      });
+    } catch (error) {
+      signal.throwIfAborted();
+      failure = classifyFailure(error);
+      await stage("RECOVERING", "attempt_failed", { ...failure }, approach.id);
+      if (isBoundary(failure)) return stop(failure);
+      continue;
+    }
+    return withTaskLease(db, task, workerId, async (tx, current) => {
+      signal.throwIfAborted();
+      checkTransition(current, "VERIFIED_COMPLETE");
+      const id = (await tx.query<{ id: string }>(
+        "INSERT INTO operation_evidence (task_id, approach, verifier, facts) VALUES ($1, $2, $3, $4) RETURNING id",
+        [task.id, approach.id, capability.verifier.id, JSON.stringify(facts)],
+      )).rows[0]!.id;
+      await tx.query(
+        `UPDATE tasks SET status = 'succeeded', operation_stage = 'VERIFIED_COMPLETE', verified_evidence_id = $2,
+           output = $3, error = NULL, finished_at = clock_timestamp(), lease_owner = NULL, lease_token = NULL,
+           lease_expires_at = NULL WHERE id = $1`,
+        [task.id, id, JSON.stringify({ answer: "Verified against the acceptance criteria", retrieval: "operator", injected: [] })],
+      );
+      await append(tx, task.id, "VERIFIED_COMPLETE", "verified", { evidenceId: id, verifier: capability.verifier.id }, approach.id);
+      await emit(tx, task.tenant_id, "task.succeeded", task.id, { evidenceId: id, verifier: capability.verifier.id });
+    });
+  }
+  if (research.length < policy.research_minimum || attempted.size < policy.attempt_minimum) {
+    failure = { cause: "tool_unavailable", code: "AUTHORIZED_ALTERNATIVES_EXHAUSTED",
+      message: "The capability catalog did not provide enough distinct authorized approaches to continue" };
+  }
+  return stop(failure, { researched: research.length, attempted: attempted.size, minimumResearch: policy.research_minimum, minimumAttempts: policy.attempt_minimum });
+}

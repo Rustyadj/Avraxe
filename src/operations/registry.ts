@@ -1,0 +1,94 @@
+import type { Db } from "../db/pool.ts";
+import { AppError } from "../errors.ts";
+import type { Principal } from "../identity/principals.ts";
+
+export type FailureCause = "missing_knowledge" | "technical" | "tool_unavailable" | "insufficient_context"
+  | "model_limitation" | "security" | "authorization" | "verification_failed";
+
+export interface Failure {
+  cause: FailureCause;
+  code: string;
+  message: string;
+}
+export class OperationFailure extends Error {
+  readonly failure: Failure;
+  constructor(failure: Failure) {
+    super(failure.message);
+    this.failure = failure;
+  }
+}
+
+export function classifyFailure(error: unknown): Failure {
+  if (error instanceof OperationFailure) return error.failure;
+  if (error instanceof AppError) {
+    switch (error.status) {
+      case 401:
+      case 403: return { cause: "authorization", code: error.code, message: "The operation lacks authority" };
+      case 400:
+      case 422: return { cause: "insufficient_context", code: error.code, message: error.message };
+      case 404: return { cause: "missing_knowledge", code: error.code, message: error.message };
+    }
+    if (error.code === "MODEL_UNAVAILABLE") return { cause: "model_limitation", code: error.code, message: "The selected model is unavailable" };
+  }
+  const code = typeof error === "object" && error !== null && "code" in error && typeof error.code === "string"
+    && /^[A-Z0-9_]{3,40}$/.test(error.code) ? error.code : "UNEXPECTED";
+  return { cause: "technical", code, message: "The capability could not complete the operation" };
+}
+
+export interface OperationRequest {
+  capability: string;
+  parameters: Record<string, unknown>;
+  mode: "take_the_wheel";
+}
+export interface OperationContext {
+  db: Db;
+  principal: Principal;
+  agentId: string;
+  signal: AbortSignal;
+}
+export interface Research {
+  available: boolean;
+  reason: string;
+}
+export interface Approach {
+  id: string;
+  description: string;
+  research: (parameters: Record<string, unknown>, context: OperationContext) => Promise<Research>;
+  execute: (parameters: Record<string, unknown>, context: OperationContext) => Promise<Record<string, unknown>>;
+}
+export interface Capability {
+  id: string;
+  description: string;
+  validate: (parameters: Record<string, unknown>) => Record<string, unknown>;
+  approaches: readonly Approach[];
+  verifier: {
+    id: string;
+    check: (parameters: Record<string, unknown>, candidate: Record<string, unknown>, context: OperationContext)
+      => Promise<Record<string, unknown>>;
+  };
+}
+
+/** Only trusted server code installs capabilities. Runtime callers select a published contract. */
+export class CapabilityRegistry {
+  readonly #entries = new Map<string, Capability>();
+
+  register(capability: Capability): this {
+    const keys = capability.approaches.map(({ id }) => id);
+    if (this.#entries.has(capability.id) || new Set(keys).size !== keys.length || keys.includes(capability.verifier.id)) {
+      throw new Error(`Conflicting capability identifiers for ${capability.id}`);
+    }
+    this.#entries.set(capability.id, capability);
+    return this;
+  }
+
+  get(id: string): Capability | undefined {
+    return this.#entries.get(id);
+  }
+
+  list() {
+    return [...this.#entries.values()].map(({ id, description, approaches, verifier }) => ({
+      id, description, approaches: approaches.map((approach) => ({ id: approach.id, description: approach.description })),
+      verifier: verifier.id,
+    }));
+  }
+}
