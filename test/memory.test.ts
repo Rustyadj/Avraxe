@@ -1,3 +1,4 @@
+import { proseContradictions } from "../src/memory/contradictions.ts";
 import { after, before, test } from "node:test";
 import assert from "node:assert/strict";
 import { testDatabase, tenant } from "./helpers.ts";
@@ -141,4 +142,15 @@ test("expired working memory stays available at historical valid time but leaves
   assert.equal(current.length, 0);
   const historical = await snapshot(db, principal, agent.id, { validAt: new Date("2025-01-01T12:00:00Z"), knownAt: note.recorded_from });
   assert.equal(historical[0]?.id, note.id);
+});
+
+test("prose disputes normalize unit equivalence and detect disjoint limits", async () => {
+  const { principal } = await tenant(db);
+  const a = await createAgent(db, principal, { name: "A", role: "R" });
+  await observe(db, principal, a.id, { content: "The cache timeout is at least 2 minutes.", source: "runbook" });
+  const compare = (content: string) => proseContradictions(db, principal, a.id, content, { validAt: null, knownAt: null });
+  assert.equal((await compare("The cache timeout is 120 seconds.")).candidates.length, 0);
+  assert.equal((await compare("The cache timeout is at most 119.5 seconds.")).candidates[0]?.attribute, "duration");
+  assert.equal((await compare("The cache timeout is at most 121 seconds.")).candidates.length, 0);
+  assert.equal((await compare("The cache timeout is 100 bytes.")).candidates.length, 0);
 });

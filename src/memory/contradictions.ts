@@ -3,7 +3,21 @@ import type { Queryable } from "../db/pool.ts";
 import type { Principal } from "../identity/principals.ts";
 import { snapshot, type TimePoint } from "./memory.ts";
 
-type Claim = { subject: string; attribute: string; value: string; quote: string };
+type Assertion = { kind: "boolean"; value: boolean } | { kind: "range"; min: bigint | null; max: bigint | null };
+type Claim = { subject: string; attribute: string; assertion: Assertion; quote: string };
+
+const UNITS: Record<string, [string, bigint]> = {
+  second: ["duration", 1n], minute: ["duration", 60n], hour: ["duration", 3600n], day: ["duration", 86400n],
+  byte: ["size", 1n], kilobyte: ["size", 1000n], megabyte: ["size", 1000000n],
+  kibibyte: ["size", 1024n], mebibyte: ["size", 1048576n],
+};
+
+function incompatible(a: Assertion, b: Assertion): boolean {
+  if (a.kind === "boolean" && b.kind === "boolean") return a.value !== b.value;
+  if (a.kind !== "range" || b.kind !== "range") return false;
+  return (a.max !== null && b.min !== null && a.max < b.min) ||
+    (b.max !== null && a.min !== null && b.max < a.min);
+}
 const POLARITIES: Record<string, [string, boolean]> = {
   enabled: ["enabled", true], disabled: ["enabled", false],
   online: ["online", true], offline: ["online", false],
@@ -25,12 +39,19 @@ function claims(prose: string): Claim[] {
       /\b(?:previously|formerly|reportedly|possibly|nowadays|currently|tomorrow|yesterday|sometimes|usually|only|unless|before|after|when|if)\b/.test(subject + " " + raw)) continue;
     const polarity = Object.hasOwn(POLARITIES, raw) ? POLARITIES[raw] : undefined;
     if (polarity) {
-      results.push({ subject, attribute: polarity[0], value: String(match[2] ? !polarity[1] : polarity[1]), quote });
+      results.push({ subject, attribute: polarity[0], assertion: { kind: "boolean", value: match[2] ? !polarity[1] : polarity[1] }, quote });
       continue;
     }
-    const quantity = /^(\d{1,10}(?:\.\d{1,6})?)\s+(seconds?|minutes?|hours?|days?|bytes?)$/.exec(raw);
-    if (quantity && !match[2] && /\b(?:period|timeout|interval|limit|size|capacity)$/.test(subject)) {
-      results.push({ subject, attribute: quantity[2]!.replace(/s$/, ""), value: String(Number(quantity[1])), quote });
+    const quantity = /^(?:(at least|at most|exactly)\s+)?(\d{1,10})(?:\.(\d{1,6}))?\s+([a-z]+)$/.exec(raw);
+    if (quantity && !match[2] && /\b(?:period|timeout|interval|limit|size|capacity|duration)$/.test(subject)) {
+      const word = quantity[4]!.replace(/s$/, "");
+      if (!Object.hasOwn(UNITS, word)) continue;
+      const [attribute, unit] = UNITS[word]!;
+      const [qualifier, integer, fractional] = quantity.slice(1, 4);
+      const value = (BigInt(integer!) * 1000000n + BigInt((fractional ?? "").padEnd(6, "0"))) * unit;
+      results.push({ subject, attribute, quote, assertion: {
+        kind: "range", min: qualifier === "at most" ? null : value, max: qualifier === "at least" ? null : value,
+      } });
     }
   }
   return results;
@@ -55,7 +76,7 @@ export async function proseContradictions(q: Queryable, principal: Principal, ag
   for (const row of visible) {
     for (const existing of claims(row.content)) {
       const match = bySubject.get(JSON.stringify([existing.subject, existing.attribute]))
-        ?.find((claim) => claim.value !== existing.value);
+        ?.find((claim) => incompatible(claim.assertion, existing.assertion));
       if (!match) continue;
       candidates.push({
         memoryId: row.id, logicalId: row.logical_id, subject: existing.subject, attribute: existing.attribute,

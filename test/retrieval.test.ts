@@ -108,3 +108,19 @@ test("point-in-time and prior-state cues select validity without resurrecting ex
   const noTerms = await recall(db, principal, a.id, "what is it", now);
   assert.equal(noTerms.results.length, 0);
 });
+
+test("indexed candidates exclude private rows from other agents and shared rows from other tenants", async () => {
+  const { principal } = await tenant(db);
+  const outsider = await tenant(db);
+  const agent = await createAgent(db, principal, { name: "Reader", role: "R" });
+  const peer = await createAgent(db, principal, { name: "Peer", role: "R" });
+  const other = await createAgent(db, outsider.principal, { name: "Other", role: "R" });
+  const [shared] = await Promise.all([
+    observe(db, principal, peer.id, { content: "Release readiness confirmed", source: "shared", scope: "organization",
+      relationship: { subject: "cutover-api", predicate: "supports", object: "reporting" } }),
+    observe(db, principal, peer.id, { content: "Cutover API releases are private", source: "peer" }),
+    observe(db, outsider.principal, other.id, { content: "Cutover API releases are confidential", source: "other", scope: "organization" }),
+  ]);
+  const result = await recall(db, principal, agent.id, "cutover-api releases", now);
+  assert.deepEqual(result.results.map(({ memory }) => memory.id), [shared.id]);
+});
