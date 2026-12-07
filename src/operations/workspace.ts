@@ -61,6 +61,7 @@ export function workspaceCapability(config: BrokerOptions): Capability {
   return {
     id: "workspace.file.verify",
     description: "Verify an explicitly granted file in an existing isolated workspace using its expected SHA-256",
+    eligible: (parameters, principal) => Boolean(principal.agentId && allowed.has(key(principal.tenantId, principal.agentId, String(parameters.target)))),
     visible: (principal) => config.grants.some((grant) => grant.tenantId === principal.tenantId && (!principal.agentId || grant.agentId === principal.agentId)),
     validate(parameters) {
       const sha256 = text(parameters.sha256, "sha256", 64);

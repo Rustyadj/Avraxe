@@ -65,6 +65,7 @@ export type Verification = { passed: true; facts: Record<string, unknown> } | { 
 export interface Capability {
   id: string;
   description: string;
+  eligible?: (parameters: Record<string, unknown>, principal: Principal) => boolean;
   visible?: (principal: Principal) => boolean;
   validate: (parameters: Record<string, unknown>) => Record<string, unknown>;
   approaches: readonly Approach[];

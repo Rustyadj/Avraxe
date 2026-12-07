@@ -80,6 +80,7 @@ export function researchCapability(collections: Collection[], request: typeof fe
   return {
     id: "research.verify_quote",
     description: "Find a quotation in configured documentation and corroborate it against a separately configured publisher",
+    eligible: (parameters, principal) => Boolean(principal.agentId && index.has(key(principal.tenantId, principal.agentId, String(parameters.collection)))),
     visible: (principal) => collections.some((item) => item.tenantId === principal.tenantId && (!principal.agentId || item.agentId === principal.agentId)),
     validate(parameters) {
       const quote = canonical(text(parameters.quote, "quote", 500));

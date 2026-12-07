@@ -96,6 +96,7 @@ export function healthCapability(targets: HealthTarget[]): Capability {
   return {
     id: "http.health",
     description: "Probe an explicitly granted service and independently verify its health response",
+    eligible: (parameters, principal) => allowed.has(JSON.stringify([principal.tenantId, principal.agentId, parameters.target])),
     visible: (principal) => targets.some((target) => target.tenantId === principal.tenantId && (!principal.agentId || target.agentId === principal.agentId)),
     validate(parameters) {
       return { target: text(parameters.target, "target", 100) };

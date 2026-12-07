@@ -11,7 +11,7 @@ import { revokePrincipalTokens } from "../src/identity/principals.ts";
 import { observe } from "../src/memory/memory.ts";
 import { createCapabilityRegistry } from "../src/operations/capabilities.ts";
 import { parseResearchCollections, researchCapability } from "../src/operations/research.ts";
-import { enqueueOperation, operationDetails, runOperation } from "../src/operations/kernel.ts";
+import { assignOperation, enqueueOperation, operationDetails, runOperation } from "../src/operations/kernel.ts";
 import { CapabilityRegistry, OperationFailure, type Approach } from "../src/operations/registry.ts";
 import { RuntimeRegistry } from "../src/runtimes/runtime.ts";
 import { tenant, testDatabase } from "./helpers.ts";
@@ -423,4 +423,30 @@ test("research tries another granted publisher and stores independent corroborat
   assert.deepEqual(reads, [sources[0], sources[1], corroboration]);
   assert.equal(view.evidence?.verifier, "independent-publisher");
   assert.deepEqual(view.evidence?.facts.corroboration, { url: corroboration, sha256: createHash("sha256").update(quote).digest("hex") });
+});
+
+test("owner assignment resolves a granted agent and concurrent retries preserve the original assignment", async () => {
+  const { principal } = await tenant(db);
+  const agent = await createAgent(db, principal, { name: "Assigned worker", role: "Operator" });
+  await createAgent(db, principal, { name: "Ineligible peer", role: "Operator" });
+  const fixture = fixtureRegistry([async () => ({ ok: true })], async () => ({ ok: true })).get("fixture")!;
+  const registry = new CapabilityRegistry().register({
+    ...fixture,
+    eligible: (parameters, identity) => parameters.target === "reports" && identity.agentId === agent.id,
+  });
+  const request = { capability: "fixture", objective: "Verify report", mode: "take_the_wheel",
+    idempotencyKey: "auto-report", parameters: { target: "reports" } };
+  await assert.rejects(assignOperation(db, registry, { ...principal, role: "operator" }, request), { status: 403 });
+  const [first, retry] = await Promise.all([
+    assignOperation(db, registry, principal, request),
+    assignOperation(db, registry, principal, request),
+  ]);
+  assert.equal(first.task.agent_id, agent.id);
+  assert.equal(first.task.id, retry.task.id);
+  assert.notEqual(first.created, retry.created);
+  await assert.rejects(assignOperation(db, registry, principal, { ...request, objective: "Something else" }), { status: 409 });
+  await run(registry);
+  const view = await operationDetails(db, principal, first.task.id);
+  assert.equal(view.task.operation_stage, "VERIFIED_COMPLETE");
+  assert.equal(view.history.filter(({ event }) => event === "agent_assigned").length, 1);
 });
