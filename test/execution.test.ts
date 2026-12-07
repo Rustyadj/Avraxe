@@ -208,3 +208,32 @@ test("cancellation, and tenant isolation of tasks", async () => {
   assert.equal((await cancelTask(db, principal, queued.id)).status, "cancelled");
   await assert.rejects(cancelTask(db, principal, queued.id), (e: unknown) => e instanceof AppError && e.status === 409);
 });
+
+test("an explicit provider refusal does not become a successful task or get retried", async () => {
+  const { createServer } = await import("node:http");
+  const { openAiCompatibleRuntime } = await import("../src/runtimes/openai-compatible.ts");
+  let calls = 0;
+  const provider = createServer((_req, res) => {
+    calls++;
+    res.setHeader("content-type", "application/json");
+    res.end(JSON.stringify({ choices: [{ finish_reason: "content_filter", message: { refusal: "Provider policy", content: "Not a result" } }] }));
+  });
+  await new Promise<void>((done) => provider.listen(0, "127.0.0.1", done));
+  try {
+    const address = provider.address();
+    assert.ok(address && typeof address !== "string");
+    const registry = new RuntimeRegistry().register(openAiCompatibleRuntime({
+      url: `http://127.0.0.1:${address.port}/v1/chat/completions`, apiKey: "fixture", defaultModel: "fixture",
+    }));
+    const { principal, agent } = await setup();
+    const { task } = await enqueueChat(db, registry, principal, agent.id, { message: "Will be declined" });
+    await runAll(registry);
+    const done = await reload(task);
+    assert.equal(done.status, "failed");
+    assert.equal(done.output, null);
+    assert.match(done.error ?? "", /provider declined/);
+    assert.equal(calls, 1);
+  } finally {
+    await new Promise<void>((resolve) => provider.close(() => resolve()));
+  }
+});

@@ -63,6 +63,7 @@ async function lockMemoryKey(q: Queryable, parts: (string | null)[]): Promise<vo
 
 export async function observe(
   db: Db, principal: Principal, agentId: string, body: Record<string, unknown>, experienceId: string | null = null,
+  authorizeWrite?: (q: Queryable) => Promise<void>,
 ): Promise<MemoryVersion> {
   requirePermission(principal, "write");
   const content = text(body.content, "Content");
@@ -94,6 +95,7 @@ export async function observe(
   const { tenantId, principalId } = principal;
 
   return withTransaction(db, async (tx) => {
+    await authorizeWrite?.(tx);
     await getAgent(tx, principal, agentId);
     if (requestKey) {
       await lockMemoryKey(tx, ["observation", tenantId, agentId, principalId, requestKey]);

@@ -124,6 +124,10 @@ export async function cancelTask(db: Db, principal: Principal, taskId: string): 
       const task = await getTask(tx, principal, taskId);
       throw new AppError(409, "NOT_CANCELLABLE", `Task is ${task.status}`);
     }
+    if (rows[0].kind === "operation") await tx.query(
+      "INSERT INTO operation_history (task_id, stage, event, detail) VALUES ($1, 'BLOCKED', 'cancelled', jsonb_build_object('actor', $2::uuid))",
+      [taskId, principal.principalId],
+    );
     await emit(tx, principal.tenantId, "task.cancelled", taskId, { by: principal.principalId });
     return rows[0];
   });
@@ -150,6 +154,13 @@ export async function claimNext(db: Db, workerId: string, leaseMs: number): Prom
 }
 
 const OWNED = "id = $1 AND lease_owner = $2 AND lease_token = $3 AND status = 'running' AND lease_expires_at > clock_timestamp()";
+
+/** Protect a mutation on the same transaction as the current task claim. */
+export async function requireOperationDispatch(q: Queryable, task: Task, workerId: string): Promise<void> {
+  const result = await q.query(`SELECT 1 FROM tasks WHERE ${OWNED} AND operation_stage = 'EXECUTING' FOR UPDATE`,
+    [task.id, workerId, task.lease_token]);
+  if (result.rowCount !== 1) throw new LeaseLost();
+}
 
 export async function renewLease(q: Queryable, task: Task, workerId: string, leaseMs: number): Promise<boolean> {
   const result = await q.query(

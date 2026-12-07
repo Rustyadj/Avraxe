@@ -1,4 +1,4 @@
-import { RuntimeError, type Runtime } from "./runtime.ts";
+import { RuntimeDeclined, RuntimeError, type Runtime } from "./runtime.ts";
 
 /**
  * Chat Completions-compatible endpoint. A plain completion has no side effects
@@ -33,9 +33,13 @@ export function openAiCompatibleRuntime(options: {
       }
       const json = (await response.json().catch(() => null)) as {
         model?: unknown;
-        choices?: { message?: { content?: unknown } }[];
+        choices?: { finish_reason?: unknown; message?: { content?: unknown; refusal?: unknown } }[];
       } | null;
-      const text = json?.choices?.[0]?.message?.content;
+      const choice = json?.choices?.[0];
+      if (choice?.finish_reason === "content_filter" || (typeof choice?.message?.refusal === "string" && choice.message.refusal.trim())) {
+        throw new RuntimeDeclined();
+      }
+      const text = choice?.message?.content;
       if (typeof text !== "string") throw new RuntimeError("Invalid provider response", false);
       return { text, actualModel: typeof json?.model === "string" ? json.model : null };
     },

@@ -44,6 +44,14 @@ export class RuntimeError extends Error {
   }
 }
 
+/** Explicit provider refusal. The framework never retries through another tool or model. */
+export class RuntimeDeclined extends RuntimeError {
+  constructor() {
+    super("The provider declined this request", false);
+    this.name = "RuntimeDeclined";
+  }
+}
+
 /** Raised, never silently substituted, when the requested model cannot be used. */
 export function modelUnavailable(runtime: string, requestedModel: string | null, reason: string) {
   return new AppError(503, "MODEL_UNAVAILABLE", `Model unavailable on ${runtime}: ${reason}`, {

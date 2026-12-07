@@ -3,6 +3,7 @@ import { badRequest } from "../errors.ts";
 
 export type Topic =
   | "agent.created"
+  | "agent.model_changed"
   | "memory.observed"
   | "memory.corroborated"
   | "memory.corrected"

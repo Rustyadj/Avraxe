@@ -1,3 +1,5 @@
+import { once } from "node:events";
+import { createServer } from "node:http";
 import assert from "node:assert/strict";
 import { after, before, test } from "node:test";
 import { createAgent } from "../src/agents/agents.ts";
@@ -154,4 +156,124 @@ test("real scoped memory verification falls back to an exact read and never find
   assert.equal(result.evidence?.approach, "exact-snapshot");
   assert.equal((await operationDetails(db, other.principal, other.task.id)).task.operation_stage, "BLOCKED");
   await assert.rejects(operationDetails(db, other.principal, source.task.id), { code: "NOT_FOUND" });
+});
+
+test("authorized HTTP probes replan after a misleading 2xx and verify a fresh JSON assertion", async () => {
+  const paths: string[] = [];
+  let healthy = false;
+  const service = createServer((req, res) => {
+    paths.push(`${req.method} ${req.url}`);
+    if (req.url === "/status") healthy = true;
+    if (req.url === "/ready") res.statusCode = 503;
+    res.setHeader("content-type", "application/json");
+    res.end(JSON.stringify({ healthy }));
+  });
+  service.listen(0, "127.0.0.1");
+  await once(service, "listening");
+  try {
+    const address = service.address();
+    assert.ok(address && typeof address !== "string");
+    const origin = `http://127.0.0.1:${address.port}`;
+    const { principal } = await tenant(db);
+    const agent = await createAgent(db, principal, { name: "Service operator", role: "Check health" });
+    const registry = createCapabilityRegistry({ healthTargets: JSON.stringify([{
+      tenantId: principal.tenantId, agentId: agent.id, id: "staging", liveness: origin + "/health",
+      readiness: origin + "/ready", status: origin + "/status", acceptance: origin + "/proof", field: "healthy",
+    }]) });
+    const request = { mode: "take_the_wheel", capability: "http.health", objective: "Confirm the service is healthy", parameters: { target: "staging" } };
+    const { task } = await enqueueOperation(db, registry, principal, agent.id, request);
+    const outsider = await submit(registry, request, "http.health");
+    await run(registry);
+    const operation = await operationDetails(db, principal, task.id);
+    assert.deepEqual(operation.evidence?.facts, { target: "staging", status: 200, field: "healthy", value: true });
+    assert.deepEqual(paths, ["HEAD /health", "GET /proof", "GET /ready", "GET /status", "GET /proof"]);
+    assert.equal((await operationDetails(db, outsider.principal, outsider.task.id)).task.operation_stage, "AWAITING_AUTHORIZATION");
+  } finally {
+    await new Promise<void>((resolve) => service.close(() => resolve()));
+  }
+});
+
+test("a capture resumes from its committed receipt without writing twice", async () => {
+  const standard = createCapabilityRegistry();
+  const capture = standard.get("memory.capture")!;
+  const direct = capture.approaches[0]!;
+  let captured!: () => void;
+  let finish!: () => void;
+  const started = new Promise<void>((resolve) => { captured = resolve; });
+  const pending = new Promise<void>((resolve) => { finish = resolve; });
+  const interrupted = new CapabilityRegistry().register({ ...capture, approaches: [{
+    ...direct, async execute(parameters, context) {
+      const candidate = await direct.execute(parameters, context);
+      captured();
+      await pending;
+      return candidate;
+    },
+  }, ...capture.approaches.slice(1)] });
+  const { principal, task } = await submit(interrupted, { parameters: { content: "Record the validation method", source: "owner" } }, "memory.capture");
+  const claim = (await claimNext(db, "capture-worker", 30_000))!;
+  const old = runOperation(db, claim, "capture-worker", interrupted, new AbortController().signal);
+  await started;
+  try {
+    await db.query("UPDATE tasks SET lease_expires_at = clock_timestamp() - interval '1 second' WHERE id = $1", [task.id]);
+    await recoverExpiredLeases(db);
+    await run(standard);
+  } finally {
+    finish();
+  }
+  await assert.rejects(old, { name: "LeaseLost" });
+  const result = await operationDetails(db, principal, task.id);
+  assert.equal(result.evidence?.approach, "recover-receipt");
+  assert.equal((await db.query("SELECT 1 FROM memory_versions WHERE tenant_id = $1 AND agent_id = $2", [task.tenant_id, task.agent_id])).rowCount, 1);
+});
+
+test("reauthorization requires an owner and retains the scheduled operation and recorded history", async () => {
+  const { createPrincipal } = await import("../src/identity/principals.ts");
+  const { reauthorizeOperation } = await import("../src/operations/kernel.ts");
+  const registry = fixtureRegistry(Array.from({ length: 3 }, () => async () => ({})), async () => ({ verified: true }));
+  const { principal: owner } = await tenant(db);
+  const agent = await createAgent(db, owner, { name: "Agent", role: "Operator" });
+  const bound = await createPrincipal(db, owner, { name: "Runtime", role: "operator", agentId: agent.id });
+  const actor = { principalId: bound.principalId, tenantId: owner.tenantId, agentId: agent.id, role: "operator", name: "Runtime" } as const;
+  const { task } = await enqueueOperation(db, registry, actor, agent.id, { mode: "take_the_wheel", capability: "fixture", objective: "Verify" });
+  await revokePrincipalTokens(db, owner, actor.principalId);
+  await run(registry);
+  await assert.rejects(reauthorizeOperation(db, actor, task.id), { code: "FORBIDDEN" });
+  await reauthorizeOperation(db, owner, task.id);
+  await run(registry);
+  const result = await operationDetails(db, owner, task.id);
+  assert.equal(result.task.operation_stage, "VERIFIED_COMPLETE");
+  assert.ok(result.history.some(({ event }) => event === "reauthorized"));
+});
+
+test("a long-running operation stays fenced across its initial expiry and verifies once", async () => {
+  const { setTimeout } = await import("node:timers/promises");
+  let entered!: () => void;
+  let finish!: () => void;
+  const started = new Promise<void>((resolve) => { entered = resolve; });
+  const pending = new Promise<void>((resolve) => { finish = resolve; });
+  const registry = fixtureRegistry([
+    async () => { entered(); await pending; return { execution: "finished" }; },
+    async () => ({}),
+    async () => ({}),
+  ], async (candidate) => ({ accepted: candidate.execution === "finished" }));
+  const { task, principal } = await submit(registry);
+  const worker = new Worker({ db, registry: new RuntimeRegistry(), capabilities: registry,
+    workerId: "long-operation", leaseMs: 3500, log: quiet });
+  assert.equal(await worker.tick(), true);
+  await started;
+  try {
+    const initial = await operationDetails(db, principal, task.id);
+    assert.ok(initial.task.lease_expires_at);
+    await setTimeout(Math.max(0, initial.task.lease_expires_at.getTime() - Date.now()) + 100);
+    const live = await operationDetails(db, principal, task.id);
+    assert.ok(live.task.lease_expires_at! > initial.task.lease_expires_at);
+    assert.deepEqual(await recoverExpiredLeases(db), []);
+    assert.equal(await claimNext(db, "other-worker", 30_000), null);
+  } finally {
+    finish();
+    await worker.drain();
+  }
+  const result = await operationDetails(db, principal, task.id);
+  assert.equal(result.task.operation_stage, "VERIFIED_COMPLETE");
+  assert.equal(result.history.filter(({ event }) => event === "attempt_started").length, 1);
 });

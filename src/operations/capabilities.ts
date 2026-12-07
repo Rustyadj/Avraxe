@@ -2,6 +2,8 @@ import { createHash } from "node:crypto";
 import { snapshot, type TimePoint } from "../memory/memory.ts";
 import { recall } from "../memory/retrieval.ts";
 import { instant, optionalText, text, uuid } from "../validate.ts";
+import { captureCapability } from "./capture.ts";
+import { healthCapability, parseHealthTargets } from "./health.ts";
 import { CapabilityRegistry, OperationFailure, type OperationContext } from "./registry.ts";
 
 const digest = (value: string) => createHash("sha256").update(value).digest("hex");
@@ -14,8 +16,8 @@ const missingRecord = () => new OperationFailure({
 });
 const ready = async () => ({ available: true, reason: "The worker has this tenant-scoped database read" });
 
-export function createCapabilityRegistry(): CapabilityRegistry {
-  return new CapabilityRegistry().register({
+export function createCapabilityRegistry(config?: { healthTargets?: string }): CapabilityRegistry {
+  const registry = new CapabilityRegistry().register({
     id: "memory.verify",
     description: "Find and independently verify an exact agent or organization memory, optionally at two historical instants",
     validate(parameters) {
@@ -100,4 +102,8 @@ export function createCapabilityRegistry(): CapabilityRegistry {
       },
     },
   });
+  registry.register(captureCapability);
+  const targets = parseHealthTargets(config?.healthTargets);
+  if (targets.length) registry.register(healthCapability(targets));
+  return registry;
 }

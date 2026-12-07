@@ -1,6 +1,6 @@
 import type { Db, Queryable } from "../db/pool.ts";
 import { withTransaction } from "../db/pool.ts";
-import { notFound } from "../errors.ts";
+import { badRequest, notFound } from "../errors.ts";
 import { emit } from "../events/outbox.ts";
 import type { Principal } from "../identity/principals.ts";
 import { requirePermission, requireTenantWide } from "../identity/principals.ts";
@@ -57,5 +57,27 @@ export async function createAgent(db: Db, principal: Principal, body: Record<str
     const agent = rows[0]!;
     await emit(tx, principal.tenantId, "agent.created", agent.id, { by: principal.principalId });
     return agent;
+  });
+}
+
+/** Update the model preference without changing agent identity or queued task bindings. */
+export async function changeAgentModel(db: Db, principal: Principal, agentId: string, body: Record<string, unknown>): Promise<Agent> {
+  requirePermission(principal, "admin");
+  if (!Object.hasOwn(body, "model")) throw badRequest("Specify model or null to use the runtime default");
+  const model = body.model === null ? null : text(body.model, "Model", 200);
+  return withTransaction(db, async (tx) => {
+    const { rows } = await tx.query<Agent>(
+      `SELECT ${COLUMNS} FROM agents WHERE tenant_id = $1 AND id = $2 FOR UPDATE`,
+      [principal.tenantId, agentId],
+    );
+    const prior = rows[0];
+    if (!prior) throw notFound("Agent");
+    if (prior.model === model) return prior;
+    const saved = (await tx.query<Agent>(
+      `UPDATE agents SET model = $3 WHERE tenant_id = $1 AND id = $2 RETURNING ${COLUMNS}`,
+      [principal.tenantId, agentId, model],
+    )).rows[0]!;
+    await emit(tx, principal.tenantId, "agent.model_changed", agentId, { by: principal.principalId, previousModel: prior.model, model });
+    return saved;
   });
 }

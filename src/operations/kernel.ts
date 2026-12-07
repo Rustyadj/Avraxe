@@ -4,7 +4,7 @@ import type { Db, Queryable } from "../db/pool.ts";
 import { withTransaction } from "../db/pool.ts";
 import { badRequest, conflict, notFound } from "../errors.ts";
 import { emit } from "../events/outbox.ts";
-import { getTask, TASK_NOTIFY_CHANNEL, withTaskLease, type OperationStage, type Task } from "../execution/tasks.ts";
+import { getTask, requireOperationDispatch, TASK_NOTIFY_CHANNEL, withTaskLease, type OperationStage, type Task } from "../execution/tasks.ts";
 import { requirePermission, type Principal } from "../identity/principals.ts";
 import { getCheckpoint, threadKey } from "../intelligence/threads.ts";
 import { instant, object, text } from "../validate.ts";
@@ -117,8 +117,7 @@ function isBoundary(failure: Failure): boolean {
 /** Drives one lease of an operator task. Research, dispatch and proof are durable under that same fenced lease. */
 export async function runOperation(db: Db, task: Task, workerId: string, registry: CapabilityRegistry, signal: AbortSignal) {
   const operation = task.input.operation;
-  const principal: Principal = { tenantId: task.tenant_id, principalId: task.requested_by ?? "", agentId: task.agent_id, role: "viewer", name: "operator-kernel" };
-  const context: OperationContext = { db, principal, agentId: task.agent_id, signal };
+  const principal: Principal = { tenantId: task.tenant_id, principalId: task.requested_by ?? "", agentId: task.agent_id, role: "operator", name: "operator-kernel" };
   const stage = async (next: OperationStage, event: string, detail: Record<string, unknown> = {}, approach?: string) => {
     signal.throwIfAborted();
     await withTaskLease(db, task, workerId, async (tx, current) => {
@@ -142,15 +141,24 @@ export async function runOperation(db: Db, task: Task, workerId: string, registr
     });
   };
 
-  const authorized = await db.query(
+  const hasAuthority = async (q: Queryable = db) => (await q.query(
     `SELECT 1 FROM principals p JOIN agents a ON a.tenant_id = p.tenant_id AND a.id = $3
       WHERE p.id = $1 AND p.tenant_id = $2 AND p.enabled AND p.role IN ('owner','operator') AND a.enabled
         AND (p.agent_id IS NULL OR p.agent_id = a.id)
         AND EXISTS (SELECT 1 FROM api_tokens t WHERE t.principal_id = p.id AND t.revoked_at IS NULL
           AND (t.expires_at IS NULL OR t.expires_at > clock_timestamp()))`,
     [task.requested_by, task.tenant_id, task.agent_id],
-  );
-  if (!authorized.rowCount) return stop({ cause: "authorization", code: "AUTHORITY_EXPIRED", message: "The operation no longer has an authorized principal and agent" });
+  )).rowCount === 1;
+  const authorityExpired: Failure = { cause: "authorization", code: "AUTHORITY_EXPIRED", message: "The operation no longer has an authorized principal and agent" };
+  const context: OperationContext = {
+    db, principal, agentId: task.agent_id, operationId: task.id, signal,
+    async authorizeWrite(q) {
+      signal.throwIfAborted();
+      await requireOperationDispatch(q, task, workerId);
+      if (!(await hasAuthority(q))) throw new OperationFailure(authorityExpired);
+    },
+  };
+  if (!(await hasAuthority())) return stop(authorityExpired);
   const capability = operation && registry.get(operation.capability);
   if (!operation || !capability) return stop({ cause: "tool_unavailable", code: "CAPABILITY_MISSING", message: "The requested capability is unavailable on this worker" });
   const parameters = operation.parameters;
@@ -185,6 +193,7 @@ export async function runOperation(db: Db, task: Task, workerId: string, registr
   let retried = attempted.size > 0;
   for (const approach of available.filter(({ id }) => !attempted.has(id))) {
     if (attempted.size >= policy.approach_limit) break;
+    if (!(await hasAuthority())) return stop(authorityExpired);
     if (retried) {
       await stage("REPLANNING", "replanned", { nextApproach: approach.id });
       await stage("RETRYING", "retrying", { nextApproach: approach.id });
@@ -196,6 +205,7 @@ export async function runOperation(db: Db, task: Task, workerId: string, registr
     try {
       const candidate = await approach.execute(parameters, context);
       await stage("VERIFYING", "verification_started", { verifier: capability.verifier.id }, approach.id);
+      if (!(await hasAuthority())) throw new OperationFailure(authorityExpired);
       facts = await capability.verifier.check(parameters, candidate, context);
       if (!Object.keys(facts).length) throw new OperationFailure({
         cause: "verification_failed", code: "EMPTY_PROOF", message: "The independent verifier produced no evidence",
@@ -229,4 +239,28 @@ export async function runOperation(db: Db, task: Task, workerId: string, registr
       message: "The capability catalog did not provide enough distinct authorized approaches to continue" };
   }
   return stop(failure, { researched: research.length, attempted: attempted.size, minimumResearch: policy.research_minimum, minimumAttempts: policy.attempt_minimum });
+}
+
+/** Reauthorize a blocked operation under an owner in the same tenant. Existing budgets and attempts still apply. */
+export async function reauthorizeOperation(db: Db, principal: Principal, taskId: string): Promise<Task> {
+  requirePermission(principal, "admin");
+  return withTransaction(db, async (tx) => {
+    const current = await getTask(tx, principal, taskId);
+    if (current.kind !== "operation") throw notFound("Operation");
+    const agent = await getAgent(tx, principal, current.agent_id);
+    if (!agent.enabled) throw conflict("Agent is disabled");
+    const { rows } = await tx.query<Task>(
+      `UPDATE tasks SET status = 'queued', operation_stage = 'RECOVERING', requested_by = $3,
+         error = NULL, finished_at = NULL, run_after = clock_timestamp(), updated_at = clock_timestamp()
+        WHERE tenant_id = $1 AND id = $2 AND kind = 'operation' AND operation_stage = 'AWAITING_AUTHORIZATION'
+          AND attempts < max_attempts RETURNING *`,
+      [principal.tenantId, taskId, principal.principalId],
+    );
+    const resumed = rows[0];
+    if (!resumed) throw conflict("The operation is not awaiting authorization or has exhausted its restart budget");
+    await append(tx, taskId, "RECOVERING", "reauthorized", { actor: principal.principalId, previousActor: current.requested_by });
+    await emit(tx, principal.tenantId, "task.queued", taskId, { agentId: resumed.agent_id, reauthorizedBy: principal.principalId });
+    await tx.query("SELECT pg_notify($1, '')", [TASK_NOTIFY_CHANNEL]);
+    return resumed;
+  });
 }

@@ -1,5 +1,6 @@
-import type { Db } from "../db/pool.ts";
+import type { Db, Queryable } from "../db/pool.ts";
 import { AppError } from "../errors.ts";
+import { RuntimeDeclined } from "../runtimes/runtime.ts";
 import type { Principal } from "../identity/principals.ts";
 
 export type FailureCause = "missing_knowledge" | "technical" | "tool_unavailable" | "insufficient_context"
@@ -20,6 +21,7 @@ export class OperationFailure extends Error {
 
 export function classifyFailure(error: unknown): Failure {
   if (error instanceof OperationFailure) return error.failure;
+  if (error instanceof RuntimeDeclined) return { cause: "security", code: "PROVIDER_REFUSAL", message: error.message };
   if (error instanceof AppError) {
     switch (error.status) {
       case 401:
@@ -44,6 +46,8 @@ export interface OperationContext {
   db: Db;
   principal: Principal;
   agentId: string;
+  operationId: string;
+  authorizeWrite: (q: Queryable) => Promise<void>;
   signal: AbortSignal;
 }
 export interface Research {
