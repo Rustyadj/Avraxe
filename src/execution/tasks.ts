@@ -138,12 +138,39 @@ export async function cancelTask(db: Db, principal: Principal, taskId: string): 
 
 export async function claimNext(db: Db, workerId: string, leaseMs: number): Promise<Task | null> {
   return withTransaction(db, async (tx) => {
+    // Do not spend a worker lease on an operation whose prerequisite cannot finish.
+    // Authorization holds stay queued so explicit reauthorization can resume the graph.
+    const blocked = await tx.query<{ id: string; tenant_id: string }>(`WITH doomed AS (
+      SELECT t.id, t.tenant_id FROM tasks t
+      WHERE t.status = 'queued' AND EXISTS (
+        SELECT 1 FROM operation_dependencies d JOIN tasks p
+          ON p.tenant_id = d.tenant_id AND p.id = d.prerequisite_id
+        WHERE d.tenant_id = t.tenant_id AND d.operation_id = t.id AND p.status IN ('failed', 'cancelled')
+      )
+      FOR UPDATE OF t SKIP LOCKED LIMIT 32
+    ), blocked AS (
+      UPDATE tasks t SET status = 'failed', operation_stage = 'BLOCKED',
+         error = 'A prerequisite operation failed or was cancelled',
+         finished_at = clock_timestamp(), updated_at = clock_timestamp()
+      FROM doomed WHERE t.id = doomed.id RETURNING t.id, t.tenant_id
+    ), history AS (
+      INSERT INTO operation_history (task_id, stage, event)
+      SELECT id, 'BLOCKED', 'prerequisite_failed' FROM blocked
+    )
+    SELECT id, tenant_id FROM blocked`);
+    for (const task of blocked.rows) await emit(tx, task.tenant_id, "task.failed", task.id, { code: "PREREQUISITE_FAILED" });
     const { rows } = await tx.query<Task>(
       `UPDATE tasks SET status = 'running', lease_owner = $1, lease_token = gen_random_uuid(),
               lease_expires_at = clock_timestamp() + make_interval(secs => $2::double precision / 1000),
               attempts = attempts + 1, dispatched_at = NULL, updated_at = clock_timestamp()
-        WHERE id = (SELECT id FROM tasks WHERE status = 'queued' AND run_after <= clock_timestamp()
-                     ORDER BY run_after, created_at FOR UPDATE SKIP LOCKED LIMIT 1)
+        WHERE id = (SELECT t.id FROM tasks t WHERE t.status = 'queued' AND t.run_after <= clock_timestamp()
+                     AND NOT EXISTS (
+                       SELECT 1 FROM operation_dependencies d JOIN tasks p
+                         ON p.tenant_id = d.tenant_id AND p.id = d.prerequisite_id
+                       WHERE d.tenant_id = t.tenant_id AND d.operation_id = t.id
+                         AND p.operation_stage IS DISTINCT FROM 'VERIFIED_COMPLETE'
+                     )
+                     ORDER BY t.run_after, t.created_at FOR UPDATE OF t SKIP LOCKED LIMIT 1)
         RETURNING *`,
       [workerId, leaseMs],
     );

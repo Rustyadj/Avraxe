@@ -22,6 +22,7 @@ const tools: Tool[] = [
         parameters: { type: "object" },
         idempotencyKey: { type: "string", maxLength: 200 },
         threadKey: { type: "string", maxLength: 120 },
+        dependsOn: { type: "array", maxItems: 32, items: { type: "string", format: "uuid" } },
         runAt: { type: "string", format: "date-time" },
       },
       required: ["objective", "capability", "parameters", "idempotencyKey"],
@@ -90,6 +91,7 @@ export async function serveOperatorMcp(env: NodeJS.ProcessEnv = process.env): Pr
             idempotencyKey: text(args.idempotencyKey, "idempotencyKey", 200),
             threadKey: args.threadKey,
             runAt: args.runAt,
+            dependsOn: args.dependsOn,
           });
           break;
         case "avraxe_operation_status":

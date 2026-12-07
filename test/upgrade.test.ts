@@ -1,10 +1,14 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { loadMigrations, migrate, schemaIsCurrent } from "../src/db/migrate.ts";
+import { createAgent } from "../src/agents/agents.ts";
+import { recall } from "../src/memory/retrieval.ts";
+import { createCapabilityRegistry } from "../src/operations/capabilities.ts";
+import { enqueueOperation, operationDetails, runOperation } from "../src/operations/kernel.ts";
 import { withTransaction } from "../src/db/pool.ts";
-import { getTask } from "../src/execution/tasks.ts";
+import { claimNext, getTask } from "../src/execution/tasks.ts";
 import { authenticate, bootstrapTenant } from "../src/identity/principals.ts";
-import { experienceCalibration, snapshot } from "../src/memory/memory.ts";
+import { experienceCalibration, observe, snapshot } from "../src/memory/memory.ts";
 import { testDatabase } from "./helpers.ts";
 
 test("additive migrations preserve the original tenant, memory, outcome and running execution", async () => {
@@ -46,6 +50,53 @@ test("additive migrations preserve the original tenant, memory, outcome and runn
     const task = await getTask(db, owner, taskId);
     assert.equal(task.status, "running");
     assert.equal(task.lease_owner, "legacy-worker");
+  } finally {
+    await drop();
+  }
+});
+
+test("Phase 4 upgrades a populated Phase 3 database and preserves verified operation evidence", async () => {
+  const { db, drop } = await testDatabase({ applyMigrations: false });
+  try {
+    const migrations = await loadMigrations();
+    const lastV3 = migrations.findIndex(({ version }) => version === "008_operator_execution");
+    await withTransaction(db, async (tx) => {
+      await tx.query(`CREATE TABLE schema_migrations (
+        version text PRIMARY KEY, checksum text NOT NULL, applied_at timestamptz NOT NULL DEFAULT clock_timestamp()
+      )`);
+      for (const migration of migrations.slice(0, lastV3 + 1)) {
+        await tx.query(migration.sql);
+        await tx.query("INSERT INTO schema_migrations(version, checksum) VALUES ($1, $2)", [migration.version, migration.checksum]);
+      }
+    });
+    const { token } = await bootstrapTenant(db, { tenantName: "Phase 3 tenant", ownerName: "Owner" });
+    const principal = await authenticate(db, "Bearer " + token);
+    const agent = await createAgent(db, principal, { name: "Existing operator", role: "Operator" });
+    const memory = await observe(db, principal, agent.id, { content: "Blue wing release certificate", source: "fixture" });
+    const registry = createCapabilityRegistry();
+    const request = { capability: "memory.verify", objective: "Verify imported certificate", mode: "take_the_wheel",
+      parameters: { content: memory.content } };
+    const { task } = await enqueueOperation(db, registry, principal, agent.id, request);
+    // Phase 3 does not have the full-text projection. The exact snapshot strategy
+    // is the historical path available while exercising the prior schema.
+    await db.query("UPDATE tasks SET status = 'running', operation_stage = 'EXECUTING', lease_owner = 'v3', lease_token = gen_random_uuid(), lease_expires_at = now() + interval '1 hour' WHERE id = $1", [task.id]);
+    const evidence = (await db.query<{ id: string }>(
+      "INSERT INTO operation_evidence(task_id, approach, verifier, facts) VALUES ($1, 'exact-snapshot', 'authoritative-version-read', $2) RETURNING id",
+      [task.id, JSON.stringify({ versionId: memory.id })],
+    )).rows[0]!;
+    await db.query(`UPDATE tasks SET status = 'succeeded', operation_stage = 'VERIFIED_COMPLETE', verified_evidence_id = $2,
+      output = '{}', finished_at = now(), lease_owner = NULL, lease_token = NULL, lease_expires_at = NULL WHERE id = $1`, [task.id, evidence.id]);
+
+    assert.deepEqual(await migrate(db), migrations.slice(lastV3 + 1).map(({ version }) => version));
+    assert.equal(await schemaIsCurrent(db), true);
+    const result = await recall(db, principal, agent.id, "blue wing certificate", { validAt: null, knownAt: null });
+    assert.equal(result.results[0]?.memory.id, memory.id);
+    assert.equal((await operationDetails(db, principal, task.id)).evidence?.facts.versionId, memory.id);
+    const child = await enqueueOperation(db, registry, principal, agent.id, { ...request, dependsOn: [task.id] });
+    const claimed = await claimNext(db, "upgraded", 30_000);
+    assert.equal(claimed?.id, child.task.id);
+    await runOperation(db, claimed!, "upgraded", registry, new AbortController().signal);
+    assert.equal((await operationDetails(db, principal, child.task.id)).task.operation_stage, "VERIFIED_COMPLETE");
   } finally {
     await drop();
   }

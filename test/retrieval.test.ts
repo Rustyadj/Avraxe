@@ -108,3 +108,37 @@ test("point-in-time and prior-state cues select validity without resurrecting ex
   const noTerms = await recall(db, principal, a.id, "what is it", now);
   assert.equal(noTerms.results.length, 0);
 });
+
+test("indexed candidates exclude private rows from other agents and shared rows from other tenants", async () => {
+  const { principal } = await tenant(db);
+  const outsider = await tenant(db);
+  const agent = await createAgent(db, principal, { name: "Reader", role: "R" });
+  const peer = await createAgent(db, principal, { name: "Peer", role: "R" });
+  const other = await createAgent(db, outsider.principal, { name: "Other", role: "R" });
+  const [shared] = await Promise.all([
+    observe(db, principal, peer.id, { content: "Release readiness confirmed", source: "shared", scope: "organization",
+      relationship: { subject: "cutover-api", predicate: "supports", object: "reporting" } }),
+    observe(db, principal, peer.id, { content: "Cutover API releases are private", source: "peer" }),
+    observe(db, outsider.principal, other.id, { content: "Cutover API releases are confidential", source: "other", scope: "organization" }),
+  ]);
+  const result = await recall(db, principal, agent.id, "cutover-api releases", now);
+  assert.deepEqual(result.results.map(({ memory }) => memory.id), [shared.id]);
+});
+
+test("query embedding cache scopes concurrent requests by agent and never caches memory snapshots", async () => {
+  const { principal } = await tenant(db);
+  const first = await createAgent(db, principal, { name: "First", role: "R" });
+  const second = await createAgent(db, principal, { name: "Second", role: "R" });
+  let embeds = 0;
+  const embedder: Embedder = { ...conceptEmbedder, async embed(input) {
+    embeds++;
+    return conceptEmbedder.embed(input);
+  } };
+  const run = (id: string) => recall(db, principal, id, "car", now, { embedder });
+  await Promise.all([run(first.id), run(first.id), run(second.id)]);
+  assert.equal(embeds, 2);
+  const note = await observe(db, principal, first.id, { content: "The car arrived.", source: "fixture" });
+  assert.equal((await run(first.id)).results[0]?.memory.id, note.id);
+  assert.equal((await run(second.id)).results.length, 0);
+  assert.equal(embeds, 2);
+});

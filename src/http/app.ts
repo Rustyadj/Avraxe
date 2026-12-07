@@ -15,7 +15,7 @@ import type { Embedder } from "../memory/embeddings.ts";
 import { readEvents } from "../events/outbox.ts";
 import { cancelTask, enqueueChat, getTask, listTasks, TERMINAL, type Task } from "../execution/tasks.ts";
 import { createCapabilityRegistry } from "../operations/capabilities.ts";
-import { enqueueOperation, operationDetails, promoteOperationProcedure, reauthorizeOperation } from "../operations/kernel.ts";
+import { assignOperation, enqueueOperation, operationDetails, promoteOperationProcedure, reauthorizeOperation } from "../operations/kernel.ts";
 import type { CapabilityRegistry } from "../operations/registry.ts";
 import type { RuntimeRegistry } from "../runtimes/runtime.ts";
 import { instant, object, text, uuid } from "../validate.ts";
@@ -172,7 +172,11 @@ export function createApp(deps: AppDeps): Server {
       handler: async ({ principal, params, body }) => ok(await promoteExperience(db, principal, params[0]!, params[1]!, await body()), 201) },
     { method: "GET", pattern: /^\/api\/operations\/capabilities$/, handler: async ({ principal }) => {
       requirePermission(principal, "read");
-      return ok(capabilities.list());
+      return ok(capabilities.list(principal));
+    } },
+    { method: "POST", pattern: /^\/api\/operations\/assign$/, handler: async ({ principal, body }) => {
+      const { task, created } = await assignOperation(db, capabilities, principal, await body());
+      return ok(publicTask(task), created ? 202 : 200);
     } },
     { method: "POST", pattern: new RegExp(`^/api/agents/${ID}/operations$`), handler: async ({ principal, params, body }) => {
       const { task, created } = await enqueueOperation(db, capabilities, principal, params[0]!, await body());

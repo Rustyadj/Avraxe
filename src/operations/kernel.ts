@@ -5,10 +5,10 @@ import { withTransaction } from "../db/pool.ts";
 import { badRequest, conflict, notFound } from "../errors.ts";
 import { emit } from "../events/outbox.ts";
 import { getTask, requireOperationDispatch, TASK_NOTIFY_CHANNEL, withTaskLease, type OperationStage, type Task } from "../execution/tasks.ts";
-import { requirePermission, type Principal } from "../identity/principals.ts";
+import { requirePermission, requireTenantWide, type Principal } from "../identity/principals.ts";
 import { observe } from "../memory/memory.ts";
 import { getCheckpoint, threadKey } from "../intelligence/threads.ts";
-import { instant, object, text } from "../validate.ts";
+import { instant, object, text, uuid } from "../validate.ts";
 import { classifyFailure, OperationFailure, type CapabilityRegistry, type Failure, type OperationContext } from "./registry.ts";
 
 type Policy = { research_minimum: number; attempt_minimum: number; approach_limit: number };
@@ -32,10 +32,7 @@ async function append(q: Queryable, taskId: string, stage: OperationStage, event
     [taskId, stage, event, approach, JSON.stringify(detail)]);
 }
 
-export async function enqueueOperation(
-  db: Db, registry: CapabilityRegistry, principal: Principal, agentId: string, body: Record<string, unknown>,
-): Promise<{ task: Task; created: boolean }> {
-  requirePermission(principal, "write");
+function prepareOperation(registry: CapabilityRegistry, body: Record<string, unknown>) {
   if (body.mode !== "take_the_wheel") throw badRequest('Operation mode must be "take_the_wheel"');
   const message = text(body.objective, "objective");
   const capabilityId = text(body.capability, "capability", 100);
@@ -43,38 +40,110 @@ export async function enqueueOperation(
   if (!capability) throw notFound("Capability");
   const parameters = capability.validate(object(body.parameters ?? {}));
   const thread = body.threadKey === undefined ? null : threadKey(body.threadKey);
+  const rawDependencies = body.dependsOn ?? [];
+  if (!Array.isArray(rawDependencies) || rawDependencies.length > 32) throw badRequest("dependsOn must contain at most 32 operation IDs");
+  const dependsOn = [...new Set(rawDependencies.map((value: unknown) => uuid(value, "prerequisite operation ID")))].sort();
   const runAt = instant(body.runAt, "runAt");
   const key = body.idempotencyKey === undefined ? crypto.randomUUID() : text(body.idempotencyKey, "idempotencyKey", 200);
-  const idempotencyKey = "operation:" + createHash("sha256").update(JSON.stringify([principal.principalId, agentId, key])).digest("hex");
   const input = { message, operation: { capability: capabilityId, mode: "take_the_wheel", parameters },
-    runAt: runAt?.toISOString() ?? null, ...(thread ? { threadKey: thread } : {}) };
+    runAt: runAt?.toISOString() ?? null, ...(thread ? { threadKey: thread } : {}),
+    ...(dependsOn.length ? { dependsOn } : {}) };
+  return { input, capability, parameters, thread, runAt, key, dependsOn };
+}
+
+const operationKey = (prefix: string, values: string[]) =>
+  prefix + ":" + createHash("sha256").update(JSON.stringify(values)).digest("hex");
+
+export async function enqueueOperation(
+  db: Db, registry: CapabilityRegistry, principal: Principal, agentId: string, body: Record<string, unknown>,
+): Promise<{ task: Task; created: boolean }> {
+  requirePermission(principal, "write");
+  const prepared = prepareOperation(registry, body);
+  const idempotencyKey = operationKey("operation", [principal.principalId, agentId, prepared.key]);
+  return withTransaction(db, (tx) => persistOperation(tx, principal, agentId, prepared, idempotencyKey));
+}
+
+export async function assignOperation(db: Db, registry: CapabilityRegistry, principal: Principal, body: Record<string, unknown>) {
+  requirePermission(principal, "admin");
+  requireTenantWide(principal);
+  if (body.threadKey !== undefined) throw badRequest("Thread operations must be assigned to their existing agent");
+  text(body.idempotencyKey, "idempotencyKey", 200);
+  const prepared = prepareOperation(registry, body);
+  const { capability, input, parameters } = prepared;
+  const key = operationKey("assignment", [principal.principalId, prepared.key]);
   return withTransaction(db, async (tx) => {
-    const agent = await getAgent(tx, principal, agentId);
-    if (!agent.enabled) throw conflict("Agent is disabled");
-    if (thread) await getCheckpoint(tx, principal, agentId, thread);
-    const { rows } = await tx.query<Task>(
-      `INSERT INTO tasks (tenant_id, agent_id, kind, input, idempotency_key, at_most_once, runtime, requested_by,
-                          operation_stage, operation_policy, run_after, max_attempts)
-       VALUES ($1, $2, 'operation', $3, $4, false, 'operator-kernel', $5, 'RECEIVED', 1, coalesce($6, clock_timestamp()), 5)
-       ON CONFLICT (tenant_id, idempotency_key) DO NOTHING RETURNING *`,
-      [principal.tenantId, agentId, JSON.stringify(input), idempotencyKey, principal.principalId, runAt],
-    );
-    const task = rows[0];
-    if (task) {
-      await append(tx, task.id, "RECEIVED", "received", { mode: "take_the_wheel", capability: capabilityId, actor: principal.principalId });
-      await emit(tx, principal.tenantId, "task.queued", task.id, { agentId, capability: capabilityId });
-      await tx.query("SELECT pg_notify($1, '')", [TASK_NOTIFY_CHANNEL]);
-      return { task, created: true };
+    await tx.query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", [key]);
+    const original = (await tx.query<Task & { matches: boolean }>(
+      "SELECT *, input = $3::jsonb AS matches FROM tasks WHERE tenant_id = $1 AND idempotency_key = $2",
+      [principal.tenantId, key, JSON.stringify(input)],
+    )).rows[0];
+    if (original) {
+      if (!original.matches) throw conflict("idempotencyKey was already used for a different assignment");
+      const { matches: _matches, ...task } = original;
+      return { task, created: false };
     }
-    const existing = await tx.query<Task & { matches: boolean }>(
-      `SELECT *, input = $4::jsonb AS matches FROM tasks
-         WHERE tenant_id = $1 AND agent_id = $2 AND idempotency_key = $3 AND kind = 'operation'`,
-      [principal.tenantId, agentId, idempotencyKey, JSON.stringify(input)],
+    const { rows } = await tx.query<{ id: string }>(
+      `SELECT a.id FROM agents a
+        LEFT JOIN LATERAL (
+          SELECT count(*) FILTER (WHERE status IN ('running','queued')) AS active,
+                 count(*) FILTER (WHERE operation_stage = 'VERIFIED_COMPLETE') AS verified,
+                 count(*) FILTER (WHERE status = 'failed') AS failed
+            FROM tasks
+           WHERE tenant_id = a.tenant_id AND agent_id = a.id AND kind = 'operation'
+             AND input#>>'{operation,capability}' = $2
+             AND (finished_at IS NULL OR finished_at > statement_timestamp() - interval '30 days')
+        ) metrics ON true
+        WHERE a.tenant_id = $1 AND a.enabled
+        ORDER BY metrics.active, (metrics.verified + 1.0) / (metrics.verified + metrics.failed + 2) DESC, a.id`,
+      [principal.tenantId, capability.id],
     );
-    if (!existing.rows[0]?.matches) throw conflict("idempotencyKey was already used for a different operation");
-    const { matches: _matches, ...original } = existing.rows[0];
-    return { task: original, created: false };
+    const chosen = rows.find(({ id }) => {
+      const identity = { ...principal, agentId: id };
+      return capability.eligible?.(parameters, identity) ?? !capability.visible;
+    });
+    if (!chosen) throw conflict("No enabled agent has a grant for the requested capability");
+    const assigned = await persistOperation(tx, principal, chosen.id, prepared, key);
+    await append(tx, assigned.task.id, "RECEIVED", "agent_assigned", { capability: capability.id, agentId: chosen.id });
+    return assigned;
   });
+}
+
+async function persistOperation(tx: Queryable, principal: Principal, agentId: string,
+  prepared: ReturnType<typeof prepareOperation>, idempotencyKey: string) {
+  const { input, capability, thread, runAt, dependsOn } = prepared;
+  const capabilityId = capability.id;
+  const agent = await getAgent(tx, principal, agentId);
+  if (!agent.enabled) throw conflict("Agent is disabled");
+  if (thread) await getCheckpoint(tx, principal, agentId, thread);
+  const { rows } = await tx.query<Task>(
+    `INSERT INTO tasks (tenant_id, agent_id, kind, input, idempotency_key, at_most_once, runtime, requested_by,
+                        operation_stage, operation_policy, run_after, max_attempts)
+     VALUES ($1, $2, 'operation', $3, $4, false, 'operator-kernel', $5, 'RECEIVED', 1, coalesce($6, clock_timestamp()), 5)
+     ON CONFLICT (tenant_id, idempotency_key) DO NOTHING RETURNING *`,
+    [principal.tenantId, agentId, JSON.stringify(input), idempotencyKey, principal.principalId, runAt],
+  );
+  const task = rows[0];
+  if (task) {
+    for (const id of dependsOn) {
+      const prerequisite = await getTask(tx, principal, id);
+      if (prerequisite.kind !== "operation") throw notFound("Prerequisite operation");
+      // Only the tenant owner can create a dependency across agents.
+      if (prerequisite.agent_id !== agentId) requirePermission(principal, "admin");
+      await tx.query("INSERT INTO operation_dependencies VALUES ($1, $2, $3)", [principal.tenantId, task.id, id]);
+    }
+    await append(tx, task.id, "RECEIVED", "received", { mode: "take_the_wheel", capability: capabilityId, actor: principal.principalId, dependsOn });
+    await emit(tx, principal.tenantId, "task.queued", task.id, { agentId, capability: capabilityId });
+    await tx.query("SELECT pg_notify($1, '')", [TASK_NOTIFY_CHANNEL]);
+    return { task, created: true };
+  }
+  const existing = await tx.query<Task & { matches: boolean }>(
+    `SELECT *, input = $4::jsonb AS matches FROM tasks
+       WHERE tenant_id = $1 AND agent_id = $2 AND idempotency_key = $3 AND kind = 'operation'`,
+    [principal.tenantId, agentId, idempotencyKey, JSON.stringify(input)],
+  );
+  if (!existing.rows[0]?.matches) throw conflict("idempotencyKey was already used for a different operation");
+  const { matches: _matches, ...original } = existing.rows[0];
+  return { task: original, created: false };
 }
 
 export async function operationDetails(q: Queryable, principal: Principal, taskId: string) {
@@ -95,19 +164,28 @@ function checkTransition(task: Task, stage: OperationStage) {
   }
 }
 
-async function learn(q: Queryable, task: Task, capability: string) {
-  return (await q.query<{ approach: string; verified: number; failed: number }>(
+async function learn(q: Queryable, task: Task, capability: string, parameters: Record<string, unknown>) {
+  // Configured target IDs are stable across tasks. Do not learn from raw
+  // documents, credentials, free-form objectives, or withheld outcomes.
+  const scope = parameters.target ?? parameters.collection ?? null;
+  return (await q.query<{ approach: string; verified: number; failed: number; failureCodes: string[] }>(
     `WITH recent AS (
        SELECT id FROM tasks WHERE tenant_id = $1 AND agent_id = $2 AND kind = 'operation'
          AND (input->'operation'->>'capability') = $3 AND finished_at IS NOT NULL
+         AND coalesce(input#>>'{operation,parameters,target}', input#>>'{operation,parameters,collection}')
+             IS NOT DISTINCT FROM $4::text
        ORDER BY finished_at DESC LIMIT 50
      )
      SELECT h.approach,
             count(*) FILTER (WHERE event = 'verified')::int AS verified,
-            count(*) FILTER (WHERE event = 'attempt_failed')::int AS failed
+            count(*) FILTER (WHERE event = 'attempt_failed')::int AS failed,
+            coalesce(array_agg(DISTINCT h.detail->>'code' ORDER BY h.detail->>'code')
+              FILTER (WHERE event = 'attempt_failed' AND h.detail ? 'code'), '{}') AS "failureCodes"
      FROM recent JOIN operation_history h ON h.task_id = recent.id
-     WHERE h.approach IS NOT NULL AND h.event IN ('verified', 'attempt_failed') GROUP BY h.approach`,
-    [task.tenant_id, task.agent_id, capability],
+     WHERE h.approach IS NOT NULL AND (h.event = 'verified' OR
+       (h.event = 'attempt_failed' AND h.detail->>'cause' NOT IN ('security', 'authorization')))
+     GROUP BY h.approach ORDER BY h.approach`,
+    [task.tenant_id, task.agent_id, capability, typeof scope === "string" ? scope : null],
   )).rows;
 }
 
@@ -166,7 +244,7 @@ export async function runOperation(db: Db, task: Task, workerId: string, registr
   if (task.operation_stage === "RECEIVED") await stage("UNDERSTOOD", "understood", { capability: capability.id });
   const policy = (await db.query<Policy>("SELECT * FROM operator_policy WHERE version = $1", [task.operation_policy])).rows[0]!;
   const checkpoint = task.input.threadKey ? await getCheckpoint(db, principal, task.agent_id, task.input.threadKey) : null;
-  const learned = await learn(db, task, capability.id);
+  const learned = await learn(db, task, capability.id, parameters);
   await stage("RESEARCHING", "discovery_started", { policy: task.operation_policy, learned, checkpointRevision: checkpoint?.revision ?? null });
   const previous = (await db.query<{ approach: string }>(
     "SELECT approach FROM operation_history WHERE task_id = $1 AND event = 'attempt_started' ORDER BY id", [task.id],
@@ -237,11 +315,12 @@ export async function runOperation(db: Db, task: Task, workerId: string, registr
       await emit(tx, task.tenant_id, "task.succeeded", task.id, { evidenceId: id, verifier: capability.verifier.id });
     });
   }
+  const lastFailure = failure;
   if (research.length < policy.research_minimum || attempted.size < policy.attempt_minimum) {
     failure = { cause: "tool_unavailable", code: "AUTHORIZED_ALTERNATIVES_EXHAUSTED",
       message: "The capability catalog did not provide enough distinct authorized approaches to continue" };
   }
-  return stop(failure, { researched: research.length, attempted: attempted.size, minimumResearch: policy.research_minimum, minimumAttempts: policy.attempt_minimum });
+  return stop(failure, { researched: research.length, attempted: attempted.size, minimumResearch: policy.research_minimum, minimumAttempts: policy.attempt_minimum, lastFailure });
 }
 
 /** Reauthorize a blocked operation under an owner in the same tenant. Existing budgets and attempts still apply. */

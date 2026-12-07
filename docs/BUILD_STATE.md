@@ -221,3 +221,8 @@ real embeddings, and tests on a representative production corpus remain
 open. Take the Wheel currently runs installed capability contracts. General
 shell, browser and desktop execution, open-ended external research,
 multi-agent delegation, and broad semantic inference are outside this release.
+
+
+## Phase 4
+
+See [Phase 4 operational intelligence](PHASE4_RESULTS.md) for reproducible held-out retrieval measurements, the earlier benchmark comparison, operation dependency semantics, and the integration contract for the existing sandbox broker.
