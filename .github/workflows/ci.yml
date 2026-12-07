@@ -50,3 +50,39 @@ jobs:
         run: |
           test "$(docker run --rm --entrypoint id avraxe-os:ci -u)" != "0"
           docker run --rm avraxe-os:ci --help
+      - name: No fixable HIGH/CRITICAL vulnerabilities or secrets in the image
+        run: |
+          docker run --rm -v /var/run/docker.sock:/var/run/docker.sock aquasec/trivy:latest image \
+            --quiet --scanners vuln,secret --severity HIGH,CRITICAL --ignore-unfixed --exit-code 1 avraxe-os:ci
+  stack:
+    # The production path end to end: scripts/deploy.sh as root, loopback only.
+    runs-on: ubuntu-latest
+    env:
+      AVRAXE_PROJECT: avraxe-ci
+      AVRAXE_HOST_PORT: "3100"
+      AVRAXE_IMAGE_TAG: ci
+    steps:
+      - uses: actions/checkout@v4
+      - run: shellcheck -x scripts/*.sh
+      - name: Deploy
+        run: sudo --preserve-env=AVRAXE_PROJECT,AVRAXE_HOST_PORT,AVRAXE_IMAGE_TAG AVRAXE_BACKUP_DIR="$RUNNER_TEMP/backups" scripts/deploy.sh
+      - name: Secrets are 0400 in a root-only directory, unreadable by the runner account
+        run: |
+          ! cat secrets/database_url 2>/dev/null
+          test "$(sudo stat -c '%u %a' secrets)" = "0 700"
+          test "$(sudo stat -c '%u %a' secrets/database_url)" = "10001 400"
+          test "$(sudo stat -c '%u %a' secrets/postgres_password)" = "0 400"
+      - name: Authentication, then an idempotent redeploy
+        run: |
+          token="$(sudo docker compose -p "$AVRAXE_PROJECT" run --rm -T --no-deps migrate bootstrap --tenant ci --owner ci 2>/dev/null \
+            | python3 -c 'import sys,json; t=sys.stdin.read(); print(json.loads(t[t.index("{"):])["token"])')"
+          test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:3100/api/me)" = 401
+          test "$(curl -s -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $token" http://127.0.0.1:3100/api/me)" = 200
+          sudo --preserve-env=AVRAXE_PROJECT,AVRAXE_HOST_PORT,AVRAXE_IMAGE_TAG AVRAXE_BACKUP_DIR="$RUNNER_TEMP/backups" scripts/deploy.sh
+          sudo docker compose -p "$AVRAXE_PROJECT" logs --no-log-prefix migrate | grep -F '"ran":[]'
+      - name: Restore drill inside the stack
+        run: |
+          sudo docker compose -p "$AVRAXE_PROJECT" exec -T backup bash -c \
+            'ADMIN_URL="postgresql://avraxe:$(cat /run/secrets/postgres_password)@postgres:5432/postgres" BACKUP_DIR=/backups /scripts/restore-drill.sh'
+      - if: failure()
+        run: sudo docker compose -p "$AVRAXE_PROJECT" logs --tail 50
