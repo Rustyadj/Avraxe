@@ -1,5 +1,6 @@
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
+import { AppError } from "../errors.ts";
 import { object, uuid } from "../validate.ts";
 import { invokeNative } from "./native-client.ts";
 
@@ -8,22 +9,23 @@ const tools = ["avraxe_objective_status", "avraxe_objective_progress", "avraxe_s
 const writes = ["avraxe_objective_progress", "avraxe_submit_objective_plan"];
 
 export async function launchPendingObjective(provider: string, env: NodeJS.ProcessEnv = process.env) {
-  if (provider !== "codex" && provider !== "claude") throw new Error("Select codex or claude");
+  if (provider !== "codex" && provider !== "claude") throw new AppError(400, "NATIVE_PROVIDER_INVALID", "Select codex or claude");
   const origin = new URL(env.AVRAXE_API_URL ?? "http://127.0.0.1:3000");
   const local = origin.protocol === "http:" && ["localhost", "127.0.0.1", "[::1]"].includes(origin.hostname);
   const token = env.AVRAXE_AGENT_TOKEN;
   if ((!local && origin.protocol !== "https:") || origin.username || origin.password ||
       origin.pathname !== "/" || origin.search || origin.hash || !token || !/^avx_[A-Za-z0-9_-]{43}$/.test(token)) {
-    throw new Error("Set an agent-bound token and an HTTPS or loopback API origin");
+    throw new AppError(400, "NATIVE_CONFIG_INVALID", "Set an agent-bound token and an HTTPS or loopback API origin");
   }
   async function call(path: string, method = "GET") {
     return fetch(new URL(path, origin), { method, redirect: "error", signal: AbortSignal.timeout(5000),
       headers: { authorization: `Bearer ${token}` } });
   }
   const me = await call("/api/me");
-  if (!me.ok || !object(await me.json()).agentId) throw new Error("The native launcher requires a live agent-bound credential");
+  if (!me.ok) throw new AppError(me.status, "NATIVE_IDENTITY_UNAVAILABLE", "Could not authenticate the native launcher");
+  if (!object(await me.json()).agentId) throw new AppError(403, "AGENT_TOKEN_REQUIRED", "The launcher requires an agent-bound credential");
   const inbox = await call("/api/objectives");
-  if (!inbox.ok) throw new Error(`Objective inbox returned HTTP ${inbox.status}`);
+  if (!inbox.ok) throw new AppError(inbox.status, "NATIVE_INBOX_UNAVAILABLE", "Could not read the objective inbox");
   const entries: unknown = await inbox.json();
   if (!Array.isArray(entries)) throw new Error("Unexpected objective inbox response");
   for (const entry of entries) {
@@ -35,7 +37,7 @@ export async function launchPendingObjective(provider: string, env: NodeJS.Proce
     const id = uuid(candidate.id, "objective ID");
     const claimed = await call(`/api/objectives/${id}/claim`, "POST");
     if (claimed.status === 409 || claimed.status === 403) continue;
-    if (!claimed.ok) throw new Error(`Objective claim returned HTTP ${claimed.status}`);
+    if (!claimed.ok) throw new AppError(claimed.status, "NATIVE_CLAIM_UNAVAILABLE", "Could not claim the objective");
     const lease = uuid(object(await claimed.json()).leaseToken, "lease token");
     const prompt = `Plan the assigned Avraxe objective ${id} using only the allowlisted Avraxe MCP tools.
 The existing planning lease token is ${lease}. Use the objective status to read the actual goal and prior results.
@@ -46,7 +48,7 @@ Use only the capabilities explicitly permitted by the objective. The kernel perf
     const telemetry = await invokeNative(provider, token, tools, prompt, writes, origin.origin, cli);
     // The launcher never treats process exit status as completion.
     const followup = await call(`/api/objectives/${id}`);
-    if (!followup.ok) throw new Error(`Objective status returned HTTP ${followup.status}`);
+    if (!followup.ok) throw new AppError(followup.status, "NATIVE_STATUS_UNAVAILABLE", "Could not verify the objective state");
     const state = object(object(await followup.json()).objective);
     return { objectiveId: id, stage: state.stage, revision: state.revision, ...telemetry };
   }
@@ -55,6 +57,7 @@ Use only the capabilities explicitly permitted by the objective. The kernel perf
 
 export async function serveNativeAgent(provider: string, once: boolean) {
   let stopping = false;
+  let consecutiveFailures = 0;
   const signal = () => { stopping = true; };
   process.once("SIGTERM", signal);
   process.once("SIGINT", signal);
@@ -62,12 +65,14 @@ export async function serveNativeAgent(provider: string, once: boolean) {
     do {
       try {
         const result = await launchPendingObjective(provider);
+        consecutiveFailures = 0;
         if (result) process.stdout.write(JSON.stringify(result) + "\n");
       } catch (error) {
-        if (once) throw error;
+        consecutiveFailures++;
+        if (once || consecutiveFailures >= 6 || error instanceof AppError && [400, 401, 403].includes(error.status)) throw error;
         process.stderr.write(JSON.stringify({ event: "native_launcher_error", message: error instanceof Error ? error.message : "Unknown error" }) + "\n");
       }
-      if (!once && !stopping) await delay(3000);
+      if (!once && !stopping) await delay(Math.min(60000, 3000 * 2 ** consecutiveFailures));
     } while (!once && !stopping);
   } finally {
     process.off("SIGTERM", signal);
