@@ -14,7 +14,7 @@ Independent cognitive OS. Sentinel is a read-only upstream; nothing here deploys
 - **Fenced memory context.** Stored text cannot pose as instructions.
 - **Console** with the bitemporal timeline graph.
 
-See docs/BUILD_STATE.md for exactly what is verified and what is not.
+See [Build state and benchmark results](docs/BUILD_STATE.md) and the [agent kernel API](docs/AGENT_KERNEL_API.md).
 
 ## Develop
 

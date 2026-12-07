@@ -109,3 +109,69 @@ deploys with `scripts/deploy.sh` as root.
 
 One active editing agent per worktree. Claude Code and Codex follow the same
 architecture; never split tasks without owner authorization.
+
+## Agent intelligence and persistent memory
+
+The kernel audit covered the live API, identity and task code, schemas, worker,
+retrieval and graph modules, tests, console integration, and the upstream
+reference-only extraction. The existing transaction queue, bitemporal storage,
+outbox, hybrid ranking, and timeline UI were retained.
+
+| Area | Gap found | Verified change |
+| --- | --- | --- |
+| Runtime identity | All principals in a tenant could access every agent allowed by their role | Agent-bound runtime credentials across memory, experience, task, graph, and continuity routes |
+| Memory writes | Retries appended duplicate observations and independent writes could assert conflicting keyed values | Four memory kinds, owner-published organization scope, retry replay, serialized fact consolidation, explicit correction, and mutation audit |
+| Temporal graph and retrieval | The graph only represented correction history and retrieval relied on a caller-supplied date | Scoped canonical entity keys and evidence-backed relationships, implicit date and look-back handling, and a shared authorized candidate set for text and vectors |
+| Continuity | Tasks survived restarts, but an agent’s goal, next action and decisions had no dedicated durable history | Versioned checkpoints, prioritized unfinished work, and audited checkpoint injection into worker context |
+| Learning | Experiences persisted without a governed path into retrieval or an evaluation statistic | Owner-attested outcomes, explicit lesson and preference promotion, and Brier calibration |
+| Crash recovery | A worker could still renew or write until another worker swept its expired lease | Each dispatch is fenced by the live lease token and expiry. Tests cover reclaimed worker names and repeated dispatch. |
+
+Still open are learned entity aliases, open-ended contradiction inference over
+unkeyed prose, automatic learning promotion, externally validated model
+calibration, production-scale retrieval and retention, and native runtime
+adapters. Rank decay and working-memory expiry preserve historical reads.
+Hermes, Claude Code, and Codex can use the same bearer-token contract.
+Provider integrations were exercised with test doubles.
+
+### Local verification
+
+- `npm test` passed 35 tests against disposable PostgreSQL 16 with pgvector.
+  It included a populated upgrade from the original schema, simultaneous
+  migration attempts, lease recovery, concurrent writes, and two-tenant and
+  same-tenant agent access checks.
+- `npm run typecheck`, `npm audit`, `npm audit --omit=dev`, shell syntax checks,
+  and `git diff --check origin/main` passed. Both dependency audits found zero
+  reported vulnerabilities.
+
+### Reproducible benchmark
+
+Set `AVRAXE_TEST_DATABASE_URL` to a disposable PostgreSQL 16 server with
+pgvector, then run `npm run benchmark:memory`. For the baseline source, use the
+same script against `7b4514e`. The script creates and drops its own database.
+The figures below came from the baseline measured before implementation and
+the final functional revision `563e3b5` on the same host with Node 22.23.5.
+
+The fixture contains 184 synthetic memories and 36 labeled retrieval queries.
+Each latency percentile covers 180 requests after one warm-up pass. Hybrid
+uses deterministic concept vectors. Temporal checks evaluate three date
+combinations per fact. The contradiction fixture gives equal weight to
+duplicate and conflicting keyed observations. The continuity fixture writes
+with one HTTP server instance and reads by reconnecting to a second instance.
+
+| Metric | Baseline | Feature revision |
+| --- | ---: | ---: |
+| Lexical Recall@5 / Recall@10 | 66.67% / 66.67% | 66.67% / 66.67% |
+| Hybrid Recall@5 / Recall@10 | 100% / 100% | 100% / 100% |
+| Lexical / hybrid MRR | 1.00 / 1.00 | 1.00 / 1.00 |
+| Lexical retrieval p50 / p95 | 3.43 / 4.91 ms | 3.48 / 4.55 ms |
+| Hybrid retrieval p50 / p95 | 4.53 / 6.63 ms | 4.92 / 7.23 ms |
+| Structured contradiction cases | 12 / 24 | 24 / 24 |
+| Temporal retrieval cases | 36 / 36 | 36 / 36 |
+| Cross-session continuity cases | 0 / 12 | 12 / 12 |
+| Mean estimated context tokens, lexical / hybrid | 121.83 / 137.56 | 105.83 / 121.50 |
+| Relevant items per 100 estimated context tokens, lexical / hybrid | 1.0944 / 1.4338 | 1.2598 / 1.4403 |
+| Contexts exceeding the 160-estimated-token limit | 0 | 0 |
+
+The hybrid p95 increased in this run. These measurements reflect a small
+synthetic corpus and local database round trips. Real model embeddings,
+provider latency, and production-scale search were outside the benchmark.
