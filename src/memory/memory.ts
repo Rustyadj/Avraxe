@@ -117,7 +117,7 @@ export async function observe(
     const stamp = (await tx.query<{ stamp: Date }>(`SELECT ${NOW_MS} AS stamp`)).rows[0]!.stamp;
     const from = validFrom ?? stamp;
     const to = validTo ?? (kind === "working" ? new Date(from.getTime() + 86_400_000) : null);
-    if (to && to <= from) throw badRequest("validTo must be after validFrom");
+    if (to && (!Number.isFinite(to.getTime()) || to <= from)) throw badRequest("validTo must be after validFrom");
 
     let row: MemoryVersion | undefined;
     if (factKey) {

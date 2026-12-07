@@ -26,6 +26,7 @@ export interface Task {
   max_attempts: number;
   run_after: Date;
   lease_owner: string | null;
+  lease_token: string | null;
   lease_expires_at: Date | null;
   dispatched_at: Date | null;
   runtime: string;
@@ -121,14 +122,13 @@ export async function cancelTask(db: Db, principal: Principal, taskId: string): 
   });
 }
 
-// ── Worker-side transitions. Every one is fenced on (status = running AND
-// lease_owner = me): a worker that lost its lease can never overwrite the
-// outcome recorded by whoever holds the task now.
+// Worker-side transitions require the live claim token. A stale process
+// cannot renew or finish a claim, even if a different process reused its name.
 
 export async function claimNext(db: Db, workerId: string, leaseMs: number): Promise<Task | null> {
   return withTransaction(db, async (tx) => {
     const { rows } = await tx.query<Task>(
-      `UPDATE tasks SET status = 'running', lease_owner = $1,
+      `UPDATE tasks SET status = 'running', lease_owner = $1, lease_token = gen_random_uuid(),
               lease_expires_at = clock_timestamp() + make_interval(secs => $2::double precision / 1000),
               attempts = attempts + 1, dispatched_at = NULL, updated_at = clock_timestamp()
         WHERE id = (SELECT id FROM tasks WHERE status = 'queued' AND run_after <= clock_timestamp()
@@ -142,13 +142,13 @@ export async function claimNext(db: Db, workerId: string, leaseMs: number): Prom
   });
 }
 
-const OWNED = "id = $1 AND lease_owner = $2 AND status = 'running'";
+const OWNED = "id = $1 AND lease_owner = $2 AND lease_token = $3 AND status = 'running' AND lease_expires_at > clock_timestamp()";
 
 export async function renewLease(q: Queryable, task: Task, workerId: string, leaseMs: number): Promise<boolean> {
   const result = await q.query(
-    `UPDATE tasks SET lease_expires_at = clock_timestamp() + make_interval(secs => $3::double precision / 1000), updated_at = clock_timestamp()
+    `UPDATE tasks SET lease_expires_at = clock_timestamp() + make_interval(secs => $4::double precision / 1000), updated_at = clock_timestamp()
       WHERE ${OWNED}`,
-    [task.id, workerId, leaseMs],
+    [task.id, workerId, task.lease_token, leaseMs],
   );
   return result.rowCount === 1;
 }
@@ -160,10 +160,11 @@ export class LeaseLost extends Error {
   }
 }
 
-async function owned(tx: Tx, task: Task, workerId: string, sql: string, params: unknown[]): Promise<Task> {
-  const { rows } = await tx.query<Task>(`UPDATE tasks SET ${sql}, updated_at = clock_timestamp() WHERE ${OWNED} RETURNING *`, [
+async function owned(tx: Tx, task: Task, workerId: string, sql: string, params: unknown[], undispatched = false): Promise<Task> {
+  const { rows } = await tx.query<Task>(`UPDATE tasks SET ${sql}, updated_at = clock_timestamp() WHERE ${OWNED}${undispatched ? " AND dispatched_at IS NULL" : ""} RETURNING *`, [
     task.id,
     workerId,
+    task.lease_token,
     ...params,
   ]);
   if (!rows[0]) throw new LeaseLost();
@@ -179,7 +180,7 @@ export async function recordContextAndDispatch(
   continuity?: { threadKey: string; revision: number },
 ): Promise<void> {
   await withTransaction(db, async (tx) => {
-    await owned(tx, task, workerId, "dispatched_at = clock_timestamp()", []);
+    await owned(tx, task, workerId, "dispatched_at = clock_timestamp()", [], true);
     if (continuity) await emit(tx, task.tenant_id, "task.continuity_injected", task.id, { ...continuity, attempt: task.attempts });
     for (const c of context) {
       await tx.query("INSERT INTO task_context (task_id, attempt, memory_id, rank, injected) VALUES ($1, $2, $3, $4, $5)", [
@@ -199,7 +200,7 @@ export async function completeTask(db: Db, task: Task, workerId: string, output:
       tx,
       task,
       workerId,
-      "status = 'succeeded', output = $3, actual_model = $4, error = NULL, lease_owner = NULL, lease_expires_at = NULL, finished_at = clock_timestamp()",
+      "status = 'succeeded', output = $4, actual_model = $5, error = NULL, lease_owner = NULL, lease_token = NULL, lease_expires_at = NULL, finished_at = clock_timestamp()",
       [JSON.stringify(output), actualModel],
     );
     await emit(tx, task.tenant_id, "task.succeeded", task.id, { attempt: task.attempts, actualModel });
@@ -207,13 +208,13 @@ export async function completeTask(db: Db, task: Task, workerId: string, output:
   });
 }
 
-const RELEASE = "lease_owner = NULL, lease_expires_at = NULL";
+const RELEASE = "lease_owner = NULL, lease_token = NULL, lease_expires_at = NULL";
 
 /** Back to the queue after `delayMs`, or failed when attempts are exhausted. */
 export async function retryOrFail(db: Db, task: Task, workerId: string, error: string, delayMs: number) {
   return withTransaction(db, async (tx) => {
     if (task.attempts >= task.max_attempts) {
-      const failed = await owned(tx, task, workerId, `status = 'failed', error = $3, ${RELEASE}, finished_at = clock_timestamp()`, [error]);
+      const failed = await owned(tx, task, workerId, `status = 'failed', error = $4, ${RELEASE}, finished_at = clock_timestamp()`, [error]);
       await emit(tx, task.tenant_id, "task.failed", task.id, { attempt: task.attempts, error });
       return failed;
     }
@@ -221,7 +222,7 @@ export async function retryOrFail(db: Db, task: Task, workerId: string, error: s
       tx,
       task,
       workerId,
-      `status = 'queued', error = $3, ${RELEASE}, run_after = clock_timestamp() + make_interval(secs => $4::double precision / 1000)`,
+      `status = 'queued', error = $4, ${RELEASE}, run_after = clock_timestamp() + make_interval(secs => $5::double precision / 1000)`,
       [error, delayMs],
     );
     await emit(tx, task.tenant_id, "task.retrying", task.id, { attempt: task.attempts, error, delayMs });
@@ -231,7 +232,7 @@ export async function retryOrFail(db: Db, task: Task, workerId: string, error: s
 
 export async function failTask(db: Db, task: Task, workerId: string, error: string) {
   return withTransaction(db, async (tx) => {
-    const failed = await owned(tx, task, workerId, `status = 'failed', error = $3, ${RELEASE}, finished_at = clock_timestamp()`, [error]);
+    const failed = await owned(tx, task, workerId, `status = 'failed', error = $4, ${RELEASE}, finished_at = clock_timestamp()`, [error]);
     await emit(tx, task.tenant_id, "task.failed", task.id, { attempt: task.attempts, error });
     return failed;
   });
@@ -240,7 +241,7 @@ export async function failTask(db: Db, task: Task, workerId: string, error: stri
 /** Park a task whose side effects may already have happened. A person decides. */
 export async function parkForReview(db: Db, task: Task, workerId: string, error: string) {
   return withTransaction(db, async (tx) => {
-    const parked = await owned(tx, task, workerId, `status = 'needs_review', error = $3, ${RELEASE}, finished_at = clock_timestamp()`, [error]);
+    const parked = await owned(tx, task, workerId, `status = 'needs_review', error = $4, ${RELEASE}, finished_at = clock_timestamp()`, [error]);
     await emit(tx, task.tenant_id, "task.needs_review", task.id, { attempt: task.attempts, error });
     return parked;
   });
@@ -267,7 +268,7 @@ export async function releaseTask(db: Db, task: Task, workerId: string) {
 export async function recoverExpiredLeases(db: Db): Promise<{ id: string; status: TaskStatus }[]> {
   const { rows } = await db.query<{ id: string; status: TaskStatus }>(
     `WITH expired AS (
-       SELECT id FROM tasks WHERE status = 'running' AND lease_expires_at < clock_timestamp() FOR UPDATE SKIP LOCKED
+       SELECT id FROM tasks WHERE status = 'running' AND lease_expires_at <= clock_timestamp() FOR UPDATE SKIP LOCKED
      ), recovered AS (
        UPDATE tasks t SET
          status = (CASE
@@ -275,7 +276,7 @@ export async function recoverExpiredLeases(db: Db): Promise<{ id: string; status
            WHEN t.attempts >= t.max_attempts THEN 'failed'
            ELSE 'queued' END)::task_status,
          error = 'Worker lease expired during attempt ' || t.attempts,
-         lease_owner = NULL, lease_expires_at = NULL,
+         lease_owner = NULL, lease_token = NULL, lease_expires_at = NULL,
          finished_at = CASE WHEN (t.dispatched_at IS NOT NULL AND t.at_most_once) OR t.attempts >= t.max_attempts
                             THEN clock_timestamp() END,
          run_after = clock_timestamp(), updated_at = clock_timestamp()

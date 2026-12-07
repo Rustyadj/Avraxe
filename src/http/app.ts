@@ -59,6 +59,7 @@ interface Route {
 const ID = "([0-9a-fA-F-]{36})";
 const THREAD = `(?<thread>${THREAD_KEY_PATTERN})`;
 const ok = (body: unknown, status = 200) => ({ status, body });
+const publicTask = ({ lease_token: _token, ...task }: Task) => task;
 
 async function readJson(req: IncomingMessage): Promise<Record<string, unknown>> {
   const type = req.headers["content-type"] ?? "";
@@ -156,13 +157,13 @@ export function createApp(deps: AppDeps): Server {
       handler: async ({ principal, params }) => ok(await experienceCalibration(db, principal, params[0]!)) },
     { method: "POST", pattern: new RegExp(`^/api/agents/${ID}/experiences/${ID}/promote$`),
       handler: async ({ principal, params, body }) => ok(await promoteExperience(db, principal, params[0]!, params[1]!, await body()), 201) },
-    { method: "GET", pattern: new RegExp(`^/api/agents/${ID}/tasks$`), handler: async ({ principal, params }) => ok(await listTasks(db, principal, params[0]!)) },
+    { method: "GET", pattern: new RegExp(`^/api/agents/${ID}/tasks$`), handler: async ({ principal, params }) => ok((await listTasks(db, principal, params[0]!)).map(publicTask)) },
     {
       method: "POST",
       pattern: new RegExp(`^/api/agents/${ID}/tasks$`),
       handler: async ({ principal, params, body }) => {
         const { task, created } = await enqueueChat(db, registry, principal, params[0]!, await body());
-        return ok(task, created ? 202 : 200);
+        return ok(publicTask(task), created ? 202 : 200);
       },
     },
     {
@@ -177,8 +178,8 @@ export function createApp(deps: AppDeps): Server {
         return ok({ agentId: done.agent_id, taskId: done.id, status: done.status }, 202);
       },
     },
-    { method: "GET", pattern: new RegExp(`^/api/tasks/${ID}$`), handler: async ({ principal, params }) => ok(await getTask(db, principal, params[0]!)) },
-    { method: "POST", pattern: new RegExp(`^/api/tasks/${ID}/cancel$`), handler: async ({ principal, params }) => ok(await cancelTask(db, principal, params[0]!)) },
+    { method: "GET", pattern: new RegExp(`^/api/tasks/${ID}$`), handler: async ({ principal, params }) => ok(publicTask(await getTask(db, principal, params[0]!))) },
+    { method: "POST", pattern: new RegExp(`^/api/tasks/${ID}/cancel$`), handler: async ({ principal, params }) => ok(publicTask(await cancelTask(db, principal, params[0]!))) },
     {
       method: "GET",
       pattern: /^\/api\/events$/,
