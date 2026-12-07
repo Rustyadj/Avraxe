@@ -5,7 +5,7 @@ import { createAgent } from "../src/agents/agents.ts";
 import { assembleContext } from "../src/lib/neural-engine/context-assembly.ts";
 import { correct, observe } from "../src/memory/memory.ts";
 import { backfillEmbeddings, recall } from "../src/memory/retrieval.ts";
-import type { Embedder } from "../src/memory/embeddings.ts";
+import { toVectorLiteral, type Embedder } from "../src/memory/embeddings.ts";
 import { testDatabase, tenant } from "../test/helpers.ts";
 import { fakeRuntime } from "../test/fake-runtime.ts";
 
@@ -26,6 +26,29 @@ const embedder: Embedder = {
     });
   },
 };
+function integerOption(name: string, fallback: number, maximum: number) {
+  const value = process.env[name] === undefined ? fallback : Number(process.env[name]);
+  if (!Number.isInteger(value) || value < 1 || value > maximum) throw new Error(`${name} must be from 1 to ${maximum}`);
+  return value;
+}
+
+const distractors = integerOption("AVRAXE_BENCH_DISTRACTORS", 160, 100_000);
+const passes = integerOption("AVRAXE_BENCH_PASSES", 5, 20);
+const concurrency = integerOption("AVRAXE_BENCH_CONCURRENCY", 1, 16);
+const workload = process.env.AVRAXE_BENCH_PROFILE ?? "concept";
+if (workload !== "concept" && workload !== "operational") throw new Error("AVRAXE_BENCH_PROFILE must be concept or operational");
+const teams = ["billing", "dispatch", "support", "identity", "backup", "platform", "release", "inventory"];
+const notes = [
+  "Incident review recorded a transient timeout and confirmed successful rollback after the retry window.",
+  "Runbook checkpoint recorded the expected endpoint, database migration, and verification checklist.",
+  "The team marked the request blocked pending approval and assigned review to the next shift.",
+  "A workstation audit observed a queue delay, safe recovery, and a normal readback after restart.",
+  "The service owner updated the retention policy and asked for a second review of the evidence.",
+  "A prior workflow attached logs and reported inconsistent status after the first execution.",
+  "An operator found the authoritative record and verified the transition using a separate check.",
+  "The handoff preserved the unresolved goal, last decision, and evidence needed to continue.",
+];
+
 const now = { validAt: null, knownAt: null };
 const fixed = (date: string) => new Date(date + "T00:00:00Z");
 const average = (values: number[]) => values.reduce((sum, v) => sum + v, 0) / values.length;
@@ -47,8 +70,36 @@ try {
       cases.push({ query, ids: records.map((record) => record.id) });
     }
   }
-  for (let index = 0; index < 160; index++) {
-    await observe(db, principal, agent.id, { content: `Daily archive reference entry ${index} recorded under general operations.`, source: "synthetic distractor" });
+  // Batch-scale fixtures keep test setup from being dominated by per-row
+  // logging. The small profile keeps the original observation path.
+  if (workload === "concept" && distractors === 160) {
+    for (let index = 0; index < distractors; index++) {
+      await observe(db, principal, agent.id, { content: `Daily archive reference entry ${index} recorded under general operations.`, source: "synthetic distractor" });
+    }
+  } else {
+    for (let offset = 0; offset < distractors; offset += 500) {
+      const documents = Array.from({ length: Math.min(500, distractors - offset) }, (_, i) => {
+        const index = offset + i;
+        const topic = topics[index % topics.length]![index % 3];
+        const team = teams[index % teams.length]!;
+        const note = notes[Math.floor(index / teams.length) % notes.length]!;
+        return workload === "concept" ? `Daily archive reference entry ${index} recorded under general operations.`
+          : `Case OPS-${100_000 + index} for ${team}. ${note} The ${topic} label appears in the routing index; track follow-up against this case.`;
+      });
+      const vectors = await embedder.embed(documents);
+      await db.query(
+        `INSERT INTO memory_versions (id, logical_id, tenant_id, agent_id, content, source, reason,
+           valid_from, recorded_from, recorded_by, embedding, embedding_model)
+         SELECT id, id, $1, $2, content, 'synthetic operations fixture', 'Fixture',
+                statement_timestamp(), statement_timestamp(), $3, embedding::vector, $4
+           FROM (
+             SELECT gen_random_uuid() AS id, content, embedding FROM jsonb_to_recordset($5) AS f(content text, embedding text)
+           ) records`,
+        [principal.tenantId, agent.id, principal.principalId, embedder.model, JSON.stringify(documents.map((content, i) => ({
+          content, embedding: toVectorLiteral(vectors[i]!),
+        })))],
+      );
+    }
   }
   while (await backfillEmbeddings(db, embedder, 100)) { /* drain synthetic embeddings */ }
 
@@ -62,26 +113,30 @@ try {
     let contextTokens = 0;
     let overBudget = 0;
     const budget = 160;
-    for (let pass = -1; pass < 5; pass++) {
-      for (const fixture of cases) {
-        const started = performance.now();
-        const result = await recall(db, principal, agent.id, fixture.query, now, { embedder: model });
-        const elapsed = performance.now() - started;
+    for (let pass = -1; pass < passes; pass++) {
+      for (let offset = 0; offset < cases.length; offset += concurrency) {
+        const measurements = await Promise.all(cases.slice(offset, offset + concurrency).map(async (fixture) => {
+          const started = performance.now();
+          const result = await recall(db, principal, agent.id, fixture.query, now, { embedder: model });
+          return { fixture, result, elapsed: performance.now() - started };
+        }));
         if (pass < 0) continue;
-        latency.push(elapsed);
-        if (pass > 0) continue;
-        const ids = result.results.map((item) => item.memory.id);
-        const correct = (id: string) => fixture.ids.includes(id);
-        const first = ids.findIndex(correct);
-        recall5.push(ids.slice(0, 5).filter(correct).length / fixture.ids.length);
-        recall10.push(ids.filter(correct).length / fixture.ids.length);
-        rr.push(first < 0 ? 0 : 1 / (first + 1));
-        const context = assembleContext({ memories: result.results.map(({ memory }) => ({
-          id: memory.id, content: memory.content, source: memory.source, scope: memory.scope, validFrom: memory.valid_from,
-        })) }, { tokenBudget: budget });
-        contextHits += context.injected.filter(({ memoryId }) => correct(memoryId)).length;
-        contextTokens += context.estimatedTokens;
-        overBudget += Number(context.estimatedTokens > budget);
+        for (const { fixture, result, elapsed } of measurements) {
+          latency.push(elapsed);
+          if (pass > 0) continue;
+          const ids = result.results.map((item) => item.memory.id);
+          const correct = (id: string) => fixture.ids.includes(id);
+          const first = ids.findIndex(correct);
+          recall5.push(ids.slice(0, 5).filter(correct).length / fixture.ids.length);
+          recall10.push(ids.filter(correct).length / fixture.ids.length);
+          rr.push(first < 0 ? 0 : 1 / (first + 1));
+          const context = assembleContext({ memories: result.results.map(({ memory }) => ({
+            id: memory.id, content: memory.content, source: memory.source, scope: memory.scope, validFrom: memory.valid_from,
+          })) }, { tokenBudget: budget });
+          contextHits += context.injected.filter(({ memoryId }) => correct(memoryId)).length;
+          contextTokens += context.estimatedTokens;
+          overBudget += Number(context.estimatedTokens > budget);
+        }
       }
     }
     latency.sort((a, b) => a - b);
@@ -160,7 +215,7 @@ try {
   });
   console.log(JSON.stringify({
     revision: execFileSync("git", ["rev-parse", "--short", "HEAD"], { encoding: "utf8" }).trim(),
-    fixtures: { retrievalQueries: cases.length, retrievalMemories: 184, timedPasses: 5, warmupPasses: 1 },
+    fixtures: { retrievalQueries: cases.length, retrievalMemories: distractors + topics.length * 2, timedPasses: passes, warmupPasses: 1, concurrency, profile: workload },
     retrieval: modes, contradiction: precision(contradictions), temporal: precision(temporal),
     crossSessionContinuity: precision(continuity),
   }, null, 2));
