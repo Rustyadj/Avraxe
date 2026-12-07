@@ -1,4 +1,5 @@
 import { once } from "node:events";
+import { createHash } from "node:crypto";
 import { createServer } from "node:http";
 import assert from "node:assert/strict";
 import { after, before, test } from "node:test";
@@ -9,6 +10,7 @@ import { Worker } from "../src/execution/worker.ts";
 import { revokePrincipalTokens } from "../src/identity/principals.ts";
 import { observe } from "../src/memory/memory.ts";
 import { createCapabilityRegistry } from "../src/operations/capabilities.ts";
+import { parseResearchCollections, researchCapability } from "../src/operations/research.ts";
 import { enqueueOperation, operationDetails, runOperation } from "../src/operations/kernel.ts";
 import { CapabilityRegistry, OperationFailure, type Approach } from "../src/operations/registry.ts";
 import { RuntimeRegistry } from "../src/runtimes/runtime.ts";
@@ -306,4 +308,119 @@ test("a reusable procedure requires an owner and verified provenance; repeated p
   assert.equal(lesson.source, `operation:${task.id}`);
   assert.equal(lesson.kind, "procedural");
   assert.equal((await promoteOperationProcedure(db, principal, task.id)).id, lesson.id);
+});
+
+test("cross-agent dependency requires owner visibility and verified proof before claim", async () => {
+  const registry = fixtureRegistry([async () => ({ valid: true })], async () => ({ valid: true }));
+  const { principal, task, request } = await submit(registry);
+  const peer = await createAgent(db, principal, { name: "Delegate", role: "Operator" });
+  const dependent = { ...request, dependsOn: [task.id], idempotencyKey: "dependent" };
+  const [{ task: child }, retry] = await Promise.all([
+    enqueueOperation(db, registry, principal, peer.id, dependent),
+    enqueueOperation(db, registry, principal, peer.id, dependent),
+  ]);
+  assert.equal(child.id, retry.task.id);
+  const other = await tenant(db);
+  const outsider = await createAgent(db, other.principal, { name: "Outsider", role: "Operator" });
+  await assert.rejects(enqueueOperation(db, registry, other.principal, outsider.id, dependent), { status: 404 });
+  await assert.rejects(enqueueOperation(db, registry, { ...principal, role: "operator" }, peer.id, { ...dependent, idempotencyKey: "non-owner" }), { status: 403 });
+
+  const claimed = await claimNext(db, "dependency-worker", 30_000);
+  assert.equal(claimed?.id, task.id);
+  assert.equal(await claimNext(db, "other-worker", 30_000), null);
+  await runOperation(db, claimed!, "dependency-worker", registry, new AbortController().signal);
+  await run(registry);
+  assert.equal((await operationDetails(db, principal, child.id)).task.operation_stage, "VERIFIED_COMPLETE");
+});
+
+test("an unsuccessful prerequisite blocks descendants without dispatching them", async () => {
+  let calls = 0;
+  const registry = fixtureRegistry([async () => { calls++; throw refusal("security"); }], async () => ({ valid: true }));
+  const { principal, agent, task, request } = await submit(registry);
+  const { task: child } = await enqueueOperation(db, registry, principal, agent.id, { ...request, dependsOn: [task.id] });
+  await run(registry);
+  const blocked = await operationDetails(db, principal, child.id);
+  assert.equal(blocked.task.operation_stage, "BLOCKED");
+  assert.equal(blocked.task.attempts, 0);
+  assert.equal(blocked.history.at(-1)?.event, "prerequisite_failed");
+  assert.equal(calls, 1);
+});
+
+test("workspace broker verifies readback and denies grants belonging to other agents", async () => {
+  const { principal } = await tenant(db);
+  const agent = await createAgent(db, principal, { name: "File reader", role: "Operator" });
+  const peer = await createAgent(db, principal, { name: "Peer", role: "Operator" });
+  const file = Buffer.from("verification fixture");
+  const session = { sessionId: crypto.randomUUID(), tenantId: principal.tenantId, agentId: agent.id, workspace: "reports" };
+  const requests: string[] = [];
+  const server = createServer((req, res) => {
+    const url = new URL(req.url!, "http://localhost");
+    requests.push(url.pathname);
+    if (req.method !== "GET" || req.headers.authorization !== "Bearer fixture-broker"
+      || url.searchParams.get("tenantId") !== principal.tenantId) {
+      res.writeHead(403).end();
+      return;
+    }
+    if (url.pathname === "/v1/sessions") return res.end(JSON.stringify([session]));
+    if (url.pathname === `/v1/sessions/${session.sessionId}`) return res.end(JSON.stringify(session));
+    if (url.pathname === `/v1/sessions/${session.sessionId}/files` && url.searchParams.get("path") === "verified.txt") {
+      return res.end(JSON.stringify({ path: "/workspace/verified.txt", contentBase64: file.toString("base64"), bytes: file.length }));
+    }
+    res.writeHead(404).end();
+  }).listen(0, "127.0.0.1");
+  await once(server, "listening");
+  try {
+    const address = server.address();
+    assert.ok(address && typeof address !== "string");
+    const registry = createCapabilityRegistry({ workspace: { url: `http://127.0.0.1:${address.port}`, token: "fixture-broker",
+      grants: [{ tenantId: principal.tenantId, agentId: agent.id, id: "report", workspace: "reports", file: "verified.txt" }] } });
+    const sha256 = createHash("sha256").update(file).digest("hex");
+    const params = { capability: "workspace.file.verify", objective: "Verify report", mode: "take_the_wheel",
+      parameters: { target: "report", sha256 } };
+    const { task } = await enqueueOperation(db, registry, principal, agent.id, params);
+    const { task: denied } = await enqueueOperation(db, registry, principal, peer.id, params);
+    const { task: wrongDigest } = await enqueueOperation(db, registry, principal, agent.id, {
+      ...params, parameters: { target: "report", sha256: "0".repeat(64) },
+    });
+    await run(registry);
+    const view = await operationDetails(db, principal, task.id);
+    assert.equal(view.task.operation_stage, "VERIFIED_COMPLETE");
+    assert.deepEqual(view.evidence?.facts, { target: "report", sha256, bytes: file.length });
+    assert.equal((await operationDetails(db, principal, wrongDigest.id)).task.operation_stage, "BLOCKED");
+    assert.equal((await operationDetails(db, principal, denied.id)).task.operation_stage, "AWAITING_AUTHORIZATION");
+    assert.equal(requests.length, 6);
+  } finally {
+    await new Promise<void>((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
+  }
+});
+
+test("research tries another granted publisher and stores independent corroboration", async () => {
+  const { principal } = await tenant(db);
+  const agent = await createAgent(db, principal, { name: "Researcher", role: "Operator" });
+  const peer = await createAgent(db, principal, { name: "Peer", role: "Operator" });
+  const quote = "The durable record is the source of truth.";
+  const sources = ["https://docs.example.com/one", "https://docs.example.com/two", "https://docs.example.com/three"];
+  const corroboration = "https://publisher.example.org/guide";
+  const reads: string[] = [];
+  const provider: typeof fetch = async (uri) => {
+    const url = String(uri);
+    reads.push(url);
+    return new Response(url === sources[0] ? "Different wording." : quote, { headers: { "content-type": "text/plain" } });
+  };
+  const collections = parseResearchCollections(JSON.stringify([
+    { tenantId: principal.tenantId, agentId: agent.id, id: "documentation", sources, corroboration },
+  ]));
+  const registry = new CapabilityRegistry().register(researchCapability(collections, provider));
+  assert.equal(registry.list({ ...principal, agentId: peer.id }).length, 0);
+  const request = { capability: "research.verify_quote", objective: "Check the statement",
+    mode: "take_the_wheel", parameters: { collection: "documentation", quote } };
+  const { task } = await enqueueOperation(db, registry, principal, agent.id, request);
+  await run(registry);
+  const view = await operationDetails(db, principal, task.id);
+  assert.equal(view.task.operation_stage, "VERIFIED_COMPLETE");
+  assert.equal(view.history.filter(({ event }) => event === "approach_researched").length, 3);
+  assert.equal(view.history.find(({ event }) => event === "attempt_failed")?.detail.code, "QUOTE_NOT_FOUND");
+  assert.deepEqual(reads, [sources[0], sources[1], corroboration]);
+  assert.equal(view.evidence?.verifier, "independent-publisher");
+  assert.deepEqual(view.evidence?.facts.corroboration, { url: corroboration, sha256: createHash("sha256").update(quote).digest("hex") });
 });

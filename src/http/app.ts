@@ -172,7 +172,7 @@ export function createApp(deps: AppDeps): Server {
       handler: async ({ principal, params, body }) => ok(await promoteExperience(db, principal, params[0]!, params[1]!, await body()), 201) },
     { method: "GET", pattern: /^\/api\/operations\/capabilities$/, handler: async ({ principal }) => {
       requirePermission(principal, "read");
-      return ok(capabilities.list());
+      return ok(capabilities.list(principal));
     } },
     { method: "POST", pattern: new RegExp(`^/api/agents/${ID}/operations$`), handler: async ({ principal, params, body }) => {
       const { task, created } = await enqueueOperation(db, capabilities, principal, params[0]!, await body());

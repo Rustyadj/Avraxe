@@ -65,6 +65,7 @@ export type Verification = { passed: true; facts: Record<string, unknown> } | { 
 export interface Capability {
   id: string;
   description: string;
+  visible?: (principal: Principal) => boolean;
   validate: (parameters: Record<string, unknown>) => Record<string, unknown>;
   approaches: readonly Approach[];
   verifier: {
@@ -91,8 +92,8 @@ export class CapabilityRegistry {
     return this.#entries.get(id);
   }
 
-  list() {
-    return [...this.#entries.values()].map(({ id, description, approaches, verifier }) => ({
+  list(principal?: Principal) {
+    return [...this.#entries.values()].filter((entry) => !principal || !entry.visible || entry.visible(principal)).map(({ id, description, approaches, verifier }) => ({
       id, description, approaches: approaches.map((approach) => ({ id: approach.id, description: approach.description })),
       verifier: verifier.id,
     }));
