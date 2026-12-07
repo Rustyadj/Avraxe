@@ -29,7 +29,7 @@ export function openAiCompatibleRuntime(options: {
       if (!response.ok) {
         // 408/429/5xx are transient; anything else (bad model, auth) will not fix itself.
         const retryable = response.status === 408 || response.status === 429 || response.status >= 500;
-        throw new RuntimeError(`Model request failed: HTTP ${response.status}`, retryable);
+        throw new RuntimeError(`Model request failed: HTTP ${response.status}`, retryable, response.status);
       }
       const json = (await response.json().catch(() => null)) as {
         model?: unknown;
