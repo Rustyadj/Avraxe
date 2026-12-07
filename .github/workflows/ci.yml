@@ -101,8 +101,8 @@ jobs:
           mkdir -p "$RUNNER_TEMP/offsite"
           sudo --preserve-env=AVRAXE_PROJECT,AVRAXE_HOST_PORT AVRAXE_BACKUP_DIR="$RUNNER_TEMP/backups" \
             AVRAXE_OFFSITE_REMOTE="$RUNNER_TEMP/offsite" scripts/offsite.sh run
-          ls "$RUNNER_TEMP/offsite/$AVRAXE_PROJECT" | grep -q '\.dump\.cms$'
-          ! sudo grep -l PGDMP "$RUNNER_TEMP/offsite/$AVRAXE_PROJECT"/*.cms
+          sudo ls "$RUNNER_TEMP/offsite/$AVRAXE_PROJECT" | grep -q '\.dump\.cms$'
+          ! sudo sh -c "grep -l PGDMP $RUNNER_TEMP/offsite/$AVRAXE_PROJECT/*.cms"
       - name: Monitor reports healthy, then heals a stopped worker and a killed stack
         run: |
           sudo --preserve-env=AVRAXE_PROJECT,AVRAXE_HOST_PORT AVRAXE_BACKUP_DIR="$RUNNER_TEMP/backups" scripts/monitor.sh || test $? = 1
