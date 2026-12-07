@@ -45,8 +45,10 @@ backup_now() {
   compose exec -T backup bash /scripts/backup.sh | sed -n 's/.*"file":"\([^"]*\)".*/\1/p'
 }
 
+# record_state <current> [<previous>]: a redeploy of the same release keeps the
+# recorded previous release, so rollback still has somewhere to go.
 record_state() {
   mkdir -p "$STATE_DIR"
-  [[ -n "${2:-}" ]] && printf '%s\n' "$2" > "$STATE_DIR/previous_tag"
+  if [[ -n "${2:-}" && "$2" != "$1" ]]; then printf '%s\n' "$2" > "$STATE_DIR/previous_tag"; fi
   printf '%s\n' "$1" > "$STATE_DIR/current_tag"
 }

@@ -108,7 +108,9 @@ services:
       BACKUP_RETENTION_DAYS: ${AVRAXE_BACKUP_RETENTION_DAYS:-14}
     secrets: [postgres_password]
     volumes:
-      - ./scripts/backup.sh:/scripts/backup.sh:ro
+      # Whole directory, read-only: backup.sh runs the loop; restore-drill.sh and
+      # rollback.sh --restore use this container's client tools and credentials.
+      - ./scripts:/scripts:ro
       - ${AVRAXE_BACKUP_DIR:-/var/backups/avraxe}:/backups
     networks: [data]
     depends_on:
