@@ -8,14 +8,14 @@ import { authenticate, createPrincipal, revokePrincipalTokens, requirePermission
 import { changeAgentModel, createAgent, getAgent, listAgents } from "../agents/agents.ts";
 import { proseContradictions } from "../memory/contradictions.ts";
 import { correct, entityKey, experienceCalibration, history, listExperiences, observe, promoteExperience, recordExperience, snapshot } from "../memory/memory.ts";
-import { recall } from "../memory/retrieval.ts";
+import { recall, type RetrievalProfile } from "../memory/retrieval.ts";
 import { checkpoint, checkpointHistory, getCheckpoint, THREAD_KEY_PATTERN, unfinishedThreads } from "../intelligence/threads.ts";
 import { graphView, knowledgeGraph } from "../memory/graph.ts";
 import type { Embedder } from "../memory/embeddings.ts";
 import { readEvents } from "../events/outbox.ts";
 import { cancelTask, enqueueChat, getTask, listTasks, TERMINAL, type Task } from "../execution/tasks.ts";
 import { createCapabilityRegistry } from "../operations/capabilities.ts";
-import { assignOperation, enqueueOperation, operationDetails, promoteOperationProcedure, reauthorizeOperation } from "../operations/kernel.ts";
+import { assignOperation, enqueueOperation, operationDetails, operationSchedules, pauseOperationSchedule, scheduleOperation, promoteOperationProcedure, reauthorizeOperation, unfinishedOperations } from "../operations/kernel.ts";
 import type { CapabilityRegistry } from "../operations/registry.ts";
 import type { RuntimeRegistry } from "../runtimes/runtime.ts";
 import { instant, object, text, uuid } from "../validate.ts";
@@ -26,6 +26,7 @@ export interface AppDeps {
   capabilities?: CapabilityRegistry;
   embedder: Embedder | null;
   vectorMaxDistance: number;
+  retrievalProfile?: RetrievalProfile;
   chatWaitMs: number;
   log?: (message: string, fields?: Record<string, unknown>) => void;
   /** True once shutdown has begun: /readyz reports 503 so load balancers stop routing here. */
@@ -93,7 +94,7 @@ export function createApp(deps: AppDeps): Server {
   const { db, registry } = deps;
   const capabilities = deps.capabilities ?? createCapabilityRegistry();
   const log = deps.log ?? ((message, fields) => console.log(JSON.stringify({ level: "info", message, ...fields })));
-  const retrievalOptions = { embedder: deps.embedder, maxVectorDistance: deps.vectorMaxDistance };
+  const retrievalOptions = { embedder: deps.embedder, maxVectorDistance: deps.vectorMaxDistance, profile: deps.retrievalProfile ?? "balanced" };
 
   async function awaitTask(principal: Principal, task: Task, waitMs: number): Promise<Task> {
     const deadline = Date.now() + waitMs;
@@ -184,6 +185,14 @@ export function createApp(deps: AppDeps): Server {
       const { task, created } = await enqueueOperation(db, capabilities, principal, params[0]!, await body());
       return ok(publicTask(task), created ? 202 : 200);
     } },
+    { method: "POST", pattern: new RegExp(`^/api/agents/${ID}/operation-schedules$`), handler: async ({ principal, params, body }) =>
+      ok(await scheduleOperation(db, capabilities, principal, params[0]!, await body()), 201) },
+    { method: "GET", pattern: new RegExp(`^/api/agents/${ID}/operation-schedules$`), handler: async ({ principal, params }) =>
+      ok(await operationSchedules(db, principal, params[0]!)) },
+    { method: "POST", pattern: new RegExp(`^/api/operation-schedules/${ID}/pause$`), handler: async ({ principal, params }) =>
+      ok(await pauseOperationSchedule(db, principal, params[0]!)) },
+    { method: "GET", pattern: new RegExp(`^/api/agents/${ID}/operations/unfinished$`), handler: async ({ principal, params }) =>
+      ok(await unfinishedOperations(db, principal, params[0]!)) },
     { method: "GET", pattern: new RegExp(`^/api/operations/${ID}$`), handler: async ({ principal, params }) =>
       ok(await operationDetails(db, principal, params[0]!)) },
     { method: "POST", pattern: new RegExp(`^/api/operations/${ID}/promote$`), handler: async ({ principal, params }) =>

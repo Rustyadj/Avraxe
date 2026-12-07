@@ -36,7 +36,7 @@ const canonical = (input: string) => input.normalize("NFKC").replace(/\s+/gu, " 
 async function examine(url: URL, quote: string, signal: AbortSignal, request: typeof fetch) {
   const response = await request(url, { redirect: "error", cache: "no-store",
     headers: { accept: "text/plain, text/markdown" }, signal: AbortSignal.any([signal, AbortSignal.timeout(5000)]) })
-    .catch(() => { throw new OperationFailure({ cause: "tool_unavailable", code: "SOURCE_UNREACHABLE", message: "Research source could not be read" }); });
+    .catch(() => { throw new OperationFailure({ cause: "tool_unavailable", code: "SOURCE_UNREACHABLE", retryable: true, message: "Research source could not be read" }); });
   if (response.status === 401 || response.status === 403) {
     await response.body?.cancel();
     throw new OperationFailure({ cause: "authorization", code: "SOURCE_DENIED", message: "Research source denied access" });

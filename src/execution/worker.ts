@@ -5,10 +5,10 @@ import type { Principal } from "../identity/principals.ts";
 import { getCheckpoint } from "../intelligence/threads.ts";
 import { assembleContext, DEFAULT_CONTEXT_TOKEN_BUDGET } from "../lib/neural-engine/context-assembly.ts";
 import type { Embedder } from "../memory/embeddings.ts";
-import { backfillEmbeddings, recall } from "../memory/retrieval.ts";
+import { backfillEmbeddings, recall, type RetrievalProfile } from "../memory/retrieval.ts";
 import { createCapabilityRegistry } from "../operations/capabilities.ts";
-import { runOperation } from "../operations/kernel.ts";
-import type { CapabilityRegistry } from "../operations/registry.ts";
+import { dispatchDueOperation, runOperation } from "../operations/kernel.ts";
+import { classifyFailure, type CapabilityRegistry } from "../operations/registry.ts";
 import { RuntimeError, type RuntimeRegistry } from "../runtimes/runtime.ts";
 import {
   claimNext,
@@ -31,6 +31,7 @@ export interface WorkerOptions {
   capabilities?: CapabilityRegistry;
   embedder?: Embedder | null;
   maxVectorDistance?: number;
+  retrievalProfile?: RetrievalProfile;
   contextTokenBudget?: number;
   workerId: string;
   leaseMs?: number;
@@ -66,6 +67,7 @@ export class Worker {
       concurrency: 2,
       recoverEveryMs: 30_000,
       maxVectorDistance: 0.35,
+      retrievalProfile: "balanced",
       contextTokenBudget: DEFAULT_CONTEXT_TOKEN_BUDGET,
       log: (message, fields) => console.log(JSON.stringify({ level: "info", message, ...fields })),
       ...options,
@@ -121,6 +123,8 @@ export class Worker {
 
   /** Claim one task and start it. Resolves once claimed, not when finished. */
   async tick(): Promise<boolean> {
+    await dispatchDueOperation(this.#o.db, this.#o.capabilities).catch((error) => this.#o.log("operation schedule dispatch failed",
+      { code: classifyFailure(error).code }));
     const task = await claimNext(this.#o.db, this.#o.workerId, this.#o.leaseMs);
     if (!task) return false;
     const abort = new AbortController();
@@ -183,6 +187,7 @@ export class Worker {
         recall(db, principal, agent.id, task.input.message, { validAt: null, knownAt: null }, {
           embedder: this.#o.embedder,
           maxVectorDistance: this.#o.maxVectorDistance,
+          profile: this.#o.retrievalProfile,
         }),
         task.input.threadKey ? getCheckpoint(db, principal, agent.id, task.input.threadKey) : null,
       ]);

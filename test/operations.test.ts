@@ -1,5 +1,5 @@
 import { once } from "node:events";
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { createServer } from "node:http";
 import assert from "node:assert/strict";
 import { after, before, test } from "node:test";
@@ -11,7 +11,8 @@ import { revokePrincipalTokens } from "../src/identity/principals.ts";
 import { observe } from "../src/memory/memory.ts";
 import { createCapabilityRegistry } from "../src/operations/capabilities.ts";
 import { parseResearchCollections, researchCapability } from "../src/operations/research.ts";
-import { assignOperation, enqueueOperation, operationDetails, runOperation } from "../src/operations/kernel.ts";
+import { parseRepositoryCollections, repositoryResearchCapability } from "../src/operations/repository-research.ts";
+import { assignOperation, dispatchDueOperation, operationSchedules, pauseOperationSchedule, scheduleOperation, enqueueOperation, operationDetails, runOperation } from "../src/operations/kernel.ts";
 import { CapabilityRegistry, OperationFailure, type Approach } from "../src/operations/registry.ts";
 import { RuntimeRegistry } from "../src/runtimes/runtime.ts";
 import { tenant, testDatabase } from "./helpers.ts";
@@ -351,7 +352,7 @@ test("workspace broker verifies readback and denies grants belonging to other ag
   const agent = await createAgent(db, principal, { name: "File reader", role: "Operator" });
   const peer = await createAgent(db, principal, { name: "Peer", role: "Operator" });
   const file = Buffer.from("verification fixture");
-  const session = { sessionId: crypto.randomUUID(), tenantId: principal.tenantId, agentId: agent.id, workspace: "reports" };
+  const session = { sessionId: randomBytes(12).toString("hex"), tenantId: principal.tenantId, agentId: agent.id, workspace: "reports" };
   const requests: string[] = [];
   const server = createServer((req, res) => {
     const url = new URL(req.url!, "http://localhost");
@@ -449,4 +450,91 @@ test("owner assignment resolves a granted agent and concurrent retries preserve 
   const view = await operationDetails(db, principal, first.task.id);
   assert.equal(view.task.operation_stage, "VERIFIED_COMPLETE");
   assert.equal(view.history.filter(({ event }) => event === "agent_assigned").length, 1);
+});
+
+test("transient discovery failure is requeued durably with unused approaches", async () => {
+  let unavailable = true;
+  const registry = new CapabilityRegistry().register({
+    id: "fixture", description: "Recover a transient discovery outage", validate: (parameters) => parameters,
+    approaches: [0, 1, 2].map((idx) => ({
+      id: `network-${idx}`, description: "Probe a configured provider",
+      async research() {
+        if (unavailable) throw new OperationFailure({
+          cause: "tool_unavailable", code: "OFFLINE", message: "Tool discovery temporarily unavailable", retryable: true,
+        });
+        return { available: true, reason: "Provider recovered" };
+      },
+      async execute() { return { found: true }; },
+    })),
+    verifier: { id: "fixture-proof", async check() { return { passed: true, facts: { accepted: true } }; },
+    },
+  });
+  const { principal, task } = await submit(registry);
+  await run(registry);
+  const queued = await operationDetails(db, principal, task.id);
+  assert.equal(queued.task.status, "queued");
+  assert.equal(queued.task.operation_stage, "RECOVERING");
+  assert.equal(queued.history.at(-1)?.event, "research_retry_scheduled");
+  assert.equal(queued.history.filter(({ event }) => event === "approach_researched").length, 3);
+  assert.equal(queued.history.filter(({ event }) => event === "attempt_started").length, 0);
+  unavailable = false;
+  await db.query("UPDATE tasks SET run_after = clock_timestamp() WHERE id = $1", [task.id]);
+  await run(registry);
+  assert.equal((await operationDetails(db, principal, task.id)).task.operation_stage, "VERIFIED_COMPLETE");
+});
+
+test("repository research discovers a scoped file and verifies its canonical Git blob", async () => {
+  const { principal } = await tenant(db);
+  const agent = await createAgent(db, principal, { name: "Researcher", role: "Operator" });
+  const quote = "The job queue uses transactional writes.";
+  const body = Buffer.from(quote);
+  const sha = createHash("sha1").update(`blob ${body.length}\0`).update(body).digest("hex");
+  const revision = "c".repeat(40);
+  const repositories = [{ owner: "example", repository: "repository", revision }];
+  const calls: string[] = [];
+  const request: typeof fetch = async (input) => {
+    const url = String(input);
+    calls.push(url);
+    if (url.includes("/trees/")) return Response.json({ truncated: false, tree: [
+      { type: "blob", mode: "100644", path: "docs/queue.md", sha, size: body.length },
+      { type: "blob", mode: "120000", path: "docs/queue-redirect.md", sha, size: 20 },
+      { type: "blob", mode: "100644", path: "private/queue.md", sha, size: body.length },
+    ] });
+    if (url.endsWith("/docs/queue.md")) return new Response(quote);
+    if (url.endsWith(`/blobs/${sha}`)) return Response.json({ encoding: "base64", content: body.toString("base64"), sha });
+    return new Response(null, { status: 404 });
+  };
+  const grants = parseRepositoryCollections(JSON.stringify([{ tenantId: principal.tenantId, agentId: agent.id, id: "docs",
+    sources: ["empty", "docs", "third"].map((directory) => ({ ...repositories[0], directory })) }]));
+  const registry = new CapabilityRegistry().register(repositoryResearchCapability(grants, request));
+  const { task } = await enqueueOperation(db, registry, principal, agent.id, { mode: "take_the_wheel",
+    objective: "Check the queue behavior", capability: "research.repository.inspect", parameters: { collection: "docs", query: "queue documentation", quote } });
+  await run(registry);
+  const completed = await operationDetails(db, principal, task.id);
+  assert.equal(completed.task.operation_stage, "VERIFIED_COMPLETE");
+  assert.equal(completed.evidence?.approach, "repository-scope-2");
+  assert.equal(completed.evidence?.facts.blob, sha);
+  assert.deepEqual(calls.map((url) => new URL(url).hostname),
+    ["api.github.com", "api.github.com", "raw.githubusercontent.com", "api.github.com"]);
+});
+
+test("a durable recurring grant dispatches one verified task across competing workers and honors pause", async () => {
+  const { principal } = await tenant(db);
+  const agent = await createAgent(db, principal, { name: "Recurring worker", role: "operator" });
+  const registry = fixtureRegistry([async () => ({ inspected: true })], async () => ({ verified: true }));
+  const recurring = { capability: "fixture", objective: "Recheck known work", mode: "take_the_wheel",
+    parameters: {}, intervalSeconds: 60, idempotencyKey: "recurring-fixture" };
+  const scheduled = await scheduleOperation(db, registry, principal, agent.id, recurring);
+  assert.equal((await scheduleOperation(db, registry, principal, agent.id, recurring)).id, scheduled.id);
+  await assert.rejects(scheduleOperation(db, registry, { ...principal, role: "operator" }, agent.id, recurring), { status: 403 });
+  await Promise.all([dispatchDueOperation(db, registry), dispatchDueOperation(db, registry)]);
+  await db.query("UPDATE operation_schedules SET next_run_at = now() WHERE id = $1", [scheduled.id]);
+  await dispatchDueOperation(db, registry);
+  assert.equal(Number((await db.query("SELECT count(*) AS n FROM tasks WHERE agent_id = $1", [agent.id])).rows[0].n), 1);
+  await pauseOperationSchedule(db, principal, scheduled.id);
+  await run(registry);
+  const recorded = (await operationSchedules(db, principal, agent.id))[0];
+  assert.ok(recorded?.last_task_id);
+  assert.equal((await operationDetails(db, principal, recorded.last_task_id)).task.operation_stage, "VERIFIED_COMPLETE");
+  assert.equal(Number((await db.query("SELECT count(*) AS n FROM tasks WHERE agent_id = $1", [agent.id])).rows[0].n), 1);
 });

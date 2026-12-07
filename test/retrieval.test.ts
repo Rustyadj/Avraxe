@@ -142,3 +142,23 @@ test("query embedding cache scopes concurrent requests by agent and never caches
   assert.equal((await run(second.id)).results.length, 0);
   assert.equal(embeds, 2);
 });
+
+test("semantic-first retrieval keeps vector candidates scoped to the authorized agent and tenant", async () => {
+  const { principal } = await tenant(db);
+  const outsider = await tenant(db);
+  const agent = await createAgent(db, principal, { name: "Consumer", role: "R" });
+  const peer = await createAgent(db, principal, { name: "Peer", role: "R" });
+  const other = await createAgent(db, outsider.principal, { name: "Other", role: "R" });
+  const [shared, privatePeer, privateTenant] = await Promise.all([
+    observe(db, principal, peer.id, { content: "The car is parked outside.", source: "team", scope: "organization" }),
+    observe(db, principal, peer.id, { content: "The other car is for a personal project.", source: "peer" }),
+    observe(db, outsider.principal, other.id, { content: "A car is at our business site.", source: "separate org", scope: "organization" }),
+  ]);
+  for (const entry of [shared, privatePeer, privateTenant]) {
+    await db.query("UPDATE memory_versions SET embedding = '[1,0.01,0.01,0.01]'::vector, embedding_model = $1 WHERE id = $2",
+      [conceptEmbedder.model, entry.id]);
+  }
+  const hits = await recall(db, principal, agent.id, "automobile", now, { profile: "semantic-first", embedder: conceptEmbedder, limit: 1 });
+  assert.equal(hits.mode, "hybrid");
+  assert.deepEqual(hits.results.map(({ memory }) => memory.id), [shared.id]);
+});

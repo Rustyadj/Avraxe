@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { getAgent } from "../agents/agents.ts";
 import type { Db, Queryable } from "../db/pool.ts";
 import { withTransaction } from "../db/pool.ts";
-import { badRequest, conflict, notFound } from "../errors.ts";
+import { AppError, badRequest, conflict, notFound } from "../errors.ts";
 import { emit } from "../events/outbox.ts";
 import { getTask, requireOperationDispatch, TASK_NOTIFY_CHANNEL, withTaskLease, type OperationStage, type Task } from "../execution/tasks.ts";
 import { requirePermission, requireTenantWide, type Principal } from "../identity/principals.ts";
@@ -19,10 +19,10 @@ const TRANSITIONS: Partial<Record<OperationStage, readonly OperationStage[]>> = 
   RECEIVED: ["UNDERSTOOD", "AWAITING_AUTHORIZATION", "BLOCKED"],
   UNDERSTOOD: ["RESEARCHING", "AWAITING_AUTHORIZATION", "BLOCKED"],
   RESEARCHING: ["RESEARCHING", "PLANNED", "AWAITING_AUTHORIZATION", "BLOCKED"],
-  PLANNED: ["EXECUTING", "REPLANNING", "AWAITING_AUTHORIZATION", "BLOCKED"],
+  PLANNED: ["EXECUTING", "REPLANNING", "RECOVERING", "AWAITING_AUTHORIZATION", "BLOCKED"],
   EXECUTING: ["VERIFYING", "RECOVERING", "AWAITING_AUTHORIZATION", "BLOCKED"],
   VERIFYING: ["VERIFIED_COMPLETE", "RECOVERING", "AWAITING_AUTHORIZATION", "BLOCKED"],
-  RECOVERING: ["RESEARCHING", "REPLANNING", "AWAITING_AUTHORIZATION", "BLOCKED"],
+  RECOVERING: ["RECOVERING", "RESEARCHING", "REPLANNING", "AWAITING_AUTHORIZATION", "BLOCKED"],
   REPLANNING: ["RETRYING", "AWAITING_AUTHORIZATION", "BLOCKED"],
   RETRYING: ["EXECUTING", "AWAITING_AUTHORIZATION", "BLOCKED"],
 };
@@ -146,6 +146,24 @@ async function persistOperation(tx: Queryable, principal: Principal, agentId: st
   return { task: original, created: false };
 }
 
+/** Return actionable operation state without returning inputs, evidence or prerequisite contents. */
+export async function unfinishedOperations(q: Queryable, principal: Principal, agentId: string) {
+  await getAgent(q, principal, agentId);
+  const { rows } = await q.query(
+    `SELECT t.id, t.status, t.operation_stage, t.input->>'message' AS objective,
+            t.input#>>'{operation,capability}' AS capability, t.run_after, t.updated_at, t.attempts,
+            (SELECT count(*)::int FROM operation_dependencies d JOIN tasks p
+              ON p.tenant_id = d.tenant_id AND p.id = d.prerequisite_id
+              WHERE d.tenant_id = t.tenant_id AND d.operation_id = t.id
+                AND p.operation_stage IS DISTINCT FROM 'VERIFIED_COMPLETE') AS outstanding_prerequisites
+       FROM tasks t WHERE tenant_id = $1 AND agent_id = $2 AND kind = 'operation'
+          AND status IN ('queued', 'running', 'needs_review')
+       ORDER BY CASE WHEN status = 'needs_review' THEN 0 WHEN status = 'running' THEN 1 ELSE 2 END, run_after, id
+       LIMIT 100`, [principal.tenantId, agentId],
+  );
+  return rows;
+}
+
 export async function operationDetails(q: Queryable, principal: Principal, taskId: string) {
   const task = await getTask(q, principal, taskId);
   if (task.kind !== "operation") throw notFound("Operation");
@@ -251,6 +269,7 @@ export async function runOperation(db: Db, task: Task, workerId: string, registr
   )).rows.map(({ approach }) => approach);
   const attempted = new Set(previous);
   const research = [];
+  const interruptedResearch = new Set<string>();
   for (const approach of capability.approaches.slice(0, policy.approach_limit)) {
     signal.throwIfAborted();
     try {
@@ -259,6 +278,7 @@ export async function runOperation(db: Db, task: Task, workerId: string, registr
       await stage("RESEARCHING", "approach_researched", { description: approach.description, ...check }, approach.id);
     } catch (error) {
       const failure = classifyFailure(error);
+      if (failure.retryable && !attempted.has(approach.id)) interruptedResearch.add(approach.id);
       research.push({ approach, available: false });
       await stage("RESEARCHING", "approach_researched", { available: false, ...failure }, approach.id);
       if (isBoundary(failure)) return stop(failure);
@@ -315,6 +335,22 @@ export async function runOperation(db: Db, task: Task, workerId: string, registr
       await emit(tx, task.tenant_id, "task.succeeded", task.id, { evidenceId: id, verifier: capability.verifier.id });
     });
   }
+  if (interruptedResearch.size && attempted.size < policy.approach_limit && task.attempts < task.max_attempts) {
+    const backoffSeconds = Math.min(60, 2 ** task.attempts);
+    return withTaskLease(db, task, workerId, async (tx, current) => {
+      signal.throwIfAborted();
+      checkTransition(current, "RECOVERING");
+      await tx.query(
+        `UPDATE tasks SET status = 'queued', operation_stage = 'RECOVERING', updated_at = clock_timestamp(),
+            run_after = clock_timestamp() + make_interval(secs => $2), lease_owner = NULL, lease_token = NULL,
+            lease_expires_at = NULL WHERE id = $1`, [task.id, backoffSeconds],
+      );
+      await append(tx, task.id, "RECOVERING", "research_retry_scheduled", {
+        approaches: [...interruptedResearch], claim: task.attempts, backoffSeconds,
+      });
+      await emit(tx, task.tenant_id, "task.queued", task.id, { reason: "RESEARCH_RETRY" });
+    });
+  }
   const lastFailure = failure;
   if (research.length < policy.research_minimum || attempted.size < policy.attempt_minimum) {
     failure = { cause: "tool_unavailable", code: "AUTHORIZED_ALTERNATIVES_EXHAUSTED",
@@ -364,5 +400,111 @@ export async function promoteOperationProcedure(db: Db, principal: Principal, ta
   return observe(db, principal, task.agent_id, {
     content, source: `operation:${task.id}`, kind: "procedural", factKey: `operation:${task.id}:procedure`,
     idempotencyKey: `operation:${task.id}:procedure`,
+  });
+}
+
+type Schedule = {
+  id: string; tenant_id: string; agent_id: string; requested_by: string; next_run_at: Date;
+  definition: Record<string, unknown>; interval_seconds: number; last_task_id: string | null;
+};
+export async function scheduleOperation(db: Db, registry: CapabilityRegistry, principal: Principal, agentId: string, body: Record<string, unknown>) {
+  requirePermission(principal, "admin");
+  requireTenantWide(principal);
+  if (body.runAt !== undefined || body.dependsOn !== undefined) throw badRequest("Recurring operations use firstRunAt and intervalSeconds");
+  const registrationKey = text(body.idempotencyKey, "idempotencyKey", 200);
+  const interval = body.intervalSeconds;
+  if (typeof interval !== "number" || !Number.isSafeInteger(interval) || interval < 60 || interval > 2678400) {
+    throw badRequest("intervalSeconds must be an integer from 60 through 2678400");
+  }
+  const first = instant(body.firstRunAt, "firstRunAt");
+  const prepared = prepareOperation(registry, body);
+  const { capability, parameters, thread } = prepared;
+  const definition = { objective: prepared.input.message, capability: capability.id, mode: "take_the_wheel", parameters, ...(thread ? { threadKey: thread } : {}) };
+  return withTransaction(db, async (tx) => {
+    const agent = await getAgent(tx, principal, agentId);
+    if (!agent.enabled) throw conflict("Agent is disabled");
+    if (capability.eligible && !capability.eligible(parameters, { ...principal, agentId })) throw notFound("Capability grant");
+    if (thread) await getCheckpoint(tx, principal, agentId, thread);
+    const args = [principal.tenantId, agentId, principal.principalId, registrationKey, JSON.stringify(definition), interval, first];
+    const { rows } = await tx.query<Schedule>(
+      `INSERT INTO operation_schedules (tenant_id, agent_id, requested_by, registration_key, definition, interval_seconds, first_run_at, next_run_at)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, coalesce($7, clock_timestamp()))
+       ON CONFLICT (tenant_id, agent_id, requested_by, registration_key) DO NOTHING RETURNING *`, args,
+    );
+    if (rows[0]) return rows[0];
+    const recorded = (await tx.query<Schedule>(
+      `SELECT * FROM operation_schedules WHERE tenant_id = $1 AND agent_id = $2 AND requested_by = $3
+         AND registration_key = $4 AND definition = $5::jsonb AND interval_seconds = $6
+         AND first_run_at IS NOT DISTINCT FROM $7::timestamptz`, args,
+    )).rows[0];
+    if (!recorded) throw conflict("idempotencyKey was already used for a different schedule");
+    return recorded;
+  });
+}
+
+export async function pauseOperationSchedule(q: Queryable, principal: Principal, value: string) {
+  requirePermission(principal, "admin");
+  requireTenantWide(principal);
+  const id = uuid(value, "schedule ID");
+  const { rows } = await q.query<Schedule>(
+    `UPDATE operation_schedules SET paused_at = coalesce(paused_at, clock_timestamp())
+      WHERE tenant_id = $1 AND id = $2 RETURNING *`, [principal.tenantId, id],
+  );
+  if (!rows[0]) throw notFound("Schedule");
+  return rows[0];
+}
+
+export async function operationSchedules(q: Queryable, principal: Principal, agentId: string) {
+  requirePermission(principal, "admin");
+  requireTenantWide(principal);
+  await getAgent(q, principal, agentId);
+  return (await q.query<Schedule>(
+    "SELECT * FROM operation_schedules WHERE tenant_id = $1 AND agent_id = $2 ORDER BY next_run_at, id LIMIT 100",
+    [principal.tenantId, agentId],
+  )).rows;
+}
+
+/** Competing workers lock one due schedule. The occurrence and its task are committed together. */
+export async function dispatchDueOperation(db: Db, registry: CapabilityRegistry) {
+  return withTransaction(db, async (tx) => {
+    const entry = (await tx.query<Schedule>(
+      `SELECT s.* FROM operation_schedules s WHERE s.paused_at IS NULL AND s.next_run_at <= statement_timestamp()
+       AND (s.retry_after IS NULL OR s.retry_after <= statement_timestamp())
+       AND NOT EXISTS (SELECT 1 FROM tasks t WHERE t.tenant_id = s.tenant_id AND t.id = s.last_task_id
+         AND t.status IN ('queued', 'running', 'needs_review'))
+       ORDER BY s.next_run_at, s.id FOR UPDATE OF s SKIP LOCKED LIMIT 1`,
+    )).rows[0];
+    if (!entry) return;
+    const pause = (reason: string) => tx.query("UPDATE operation_schedules SET paused_at = clock_timestamp(), last_error = $2 WHERE id = $1", [entry.id, reason]);
+    const auth = (await tx.query(
+      `SELECT 1 FROM principals p JOIN agents a ON a.tenant_id = p.tenant_id AND a.id = $3 AND a.enabled
+        WHERE p.tenant_id = $1 AND p.id = $2 AND p.role = 'owner' AND p.enabled AND p.agent_id IS NULL
+        AND EXISTS (SELECT 1 FROM api_tokens t WHERE t.principal_id = p.id AND t.revoked_at IS NULL
+          AND (t.expires_at IS NULL OR t.expires_at > clock_timestamp()))`, [entry.tenant_id, entry.requested_by, entry.agent_id],
+    )).rowCount === 1;
+    if (!auth) { await pause("Schedule authority or agent is unavailable"); return; }
+    if (!registry.get(String(entry.definition.capability))) {
+      await tx.query("UPDATE operation_schedules SET retry_after = clock_timestamp() + interval '1 minute', last_error = $2 WHERE id = $1",
+        [entry.id, "Capability is unavailable on the worker"]);
+      return;
+    }
+    const principal: Principal = { tenantId: entry.tenant_id, principalId: entry.requested_by, role: "owner", name: "schedule" };
+    let prepared;
+    try { prepared = prepareOperation(registry, entry.definition); }
+    catch (error) {
+      if (!(error instanceof AppError) || error.status >= 500) throw error;
+      await pause("Schedule parameters no longer match the capability contract");
+      return;
+    }
+    if (prepared.capability.eligible && !prepared.capability.eligible(prepared.parameters, { ...principal, agentId: entry.agent_id })) {
+      await pause("Scheduled capability grant is unavailable"); return;
+    }
+    const key = operationKey("schedule", [entry.id, entry.next_run_at.toISOString()]);
+    const { task } = await persistOperation(tx, principal, entry.agent_id, prepared, key);
+    await tx.query(
+      `UPDATE operation_schedules SET last_task_id = $2, last_error = NULL, retry_after = NULL,
+         next_run_at = greatest(next_run_at, clock_timestamp()) + make_interval(secs => interval_seconds)
+       WHERE id = $1`, [entry.id, task.id],
+    );
   });
 }

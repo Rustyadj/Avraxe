@@ -62,24 +62,27 @@ export interface SandboxClientOptions {
   url: string;
   token: string;
   timeoutMs?: number;
+  maxResponseBytes?: number;
 }
 
 export class SandboxClient {
   readonly #url: string;
   readonly #token: string;
   readonly #timeoutMs: number;
+  readonly #maxResponseBytes: number;
 
   constructor(options: SandboxClientOptions) {
     this.#url = options.url.replace(/\/$/, "");
     this.#token = options.token;
     this.#timeoutMs = options.timeoutMs ?? 30_000;
+    this.#maxResponseBytes = options.maxResponseBytes ?? 16_000_000;
   }
 
   async #call<T>(method: string, path: string, body?: unknown, timeoutMs = this.#timeoutMs, signal?: AbortSignal): Promise<T> {
     let res: Response;
     try {
       res = await fetch(this.#url + path, {
-        method,
+        method, redirect: "error",
         headers: { Authorization: `Bearer ${this.#token}`, ...(body ? { "Content-Type": "application/json" } : {}) },
         body: body ? JSON.stringify(body) : undefined,
         signal: AbortSignal.any([AbortSignal.timeout(timeoutMs), ...(signal ? [signal] : [])]),
@@ -87,7 +90,24 @@ export class SandboxClient {
     } catch (error) {
       throw new SandboxError(0, "BROKER_UNREACHABLE", `Sandbox broker unreachable: ${error instanceof Error ? error.message : error}`);
     }
-    const json = (await res.json().catch(() => ({}))) as Record<string, unknown>;
+    const chunks: Uint8Array[] = [];
+    const reader = res.body?.getReader();
+    let size = 0;
+    try {
+      while (reader) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        size += value.length;
+        if (size > this.#maxResponseBytes) throw new SandboxError(502, "BROKER_RESPONSE_LIMIT", "Broker response exceeded the read budget");
+        chunks.push(value);
+      }
+    } finally {
+      await reader?.cancel().catch(() => {});
+      reader?.releaseLock();
+    }
+    let json: Record<string, unknown>;
+    try { json = JSON.parse(Buffer.concat(chunks).toString("utf8")) as Record<string, unknown>; }
+    catch { throw new SandboxError(res.status, "BROKER_INVALID_RESPONSE", "Broker returned invalid JSON"); }
     if (!res.ok) throw new SandboxError(res.status, String(json.code ?? "ERROR"), String(json.error ?? `HTTP ${res.status}`));
     return json as T;
   }

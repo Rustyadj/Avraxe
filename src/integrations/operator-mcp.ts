@@ -1,7 +1,7 @@
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { CallToolRequestSchema, ListToolsRequestSchema, type Tool } from "@modelcontextprotocol/sdk/types.js";
-import { AppError } from "../errors.ts";
+import { AppError, badRequest } from "../errors.ts";
 import { object, text, uuid } from "../validate.ts";
 
 const tools: Tool[] = [
@@ -19,16 +19,33 @@ const tools: Tool[] = [
       properties: {
         objective: { type: "string", maxLength: 4000 },
         capability: { type: "string", maxLength: 100 },
-        parameters: { type: "object" },
+        parameters: { type: "object", additionalProperties: true },
+        parametersJson: { type: "string", maxLength: 12000, description: "JSON object alternative for clients that cannot pass arbitrary structured keys" },
         idempotencyKey: { type: "string", maxLength: 200 },
         threadKey: { type: "string", maxLength: 120 },
         dependsOn: { type: "array", maxItems: 32, items: { type: "string", format: "uuid" } },
         runAt: { type: "string", format: "date-time" },
       },
-      required: ["objective", "capability", "parameters", "idempotencyKey"],
+      required: ["objective", "capability", "idempotencyKey"],
       additionalProperties: false,
     },
     annotations: { readOnlyHint: false, idempotentHint: true },
+  },
+  {
+    name: "avraxe_memory_recall",
+    description: "Retrieve authorized private and organizational memories, optionally at historical valid and known instants.",
+    inputSchema: {
+      type: "object", properties: { query: { type: "string", maxLength: 4000 },
+        validAt: { type: "string", format: "date-time" }, knownAt: { type: "string", format: "date-time" } },
+      required: ["query"], additionalProperties: false,
+    },
+    annotations: { readOnlyHint: true },
+  },
+  {
+    name: "avraxe_unfinished_operations",
+    description: "Find this agent's queued, running, or authorization-blocked operations and outstanding prerequisites.",
+    inputSchema: { type: "object", additionalProperties: false },
+    annotations: { readOnlyHint: true },
   },
   {
     name: "avraxe_operation_status",
@@ -45,6 +62,18 @@ function apiOrigin(value: string | undefined): URL {
     throw new Error("AVRAXE_API_URL must be an HTTPS origin or a loopback HTTP origin");
   }
   return url;
+}
+
+function operationParameters(args: Record<string, unknown>): Record<string, unknown> {
+  if ((args.parameters === undefined) === (args.parametersJson === undefined)) {
+    throw badRequest("Provide exactly one of parameters and parametersJson");
+  }
+  if (args.parametersJson === undefined) return object(args.parameters);
+  const serialized = text(args.parametersJson, "parametersJson", 12000);
+  let value: unknown;
+  try { value = JSON.parse(serialized); }
+  catch { throw badRequest("parametersJson must be a JSON object"); }
+  return object(value);
 }
 
 export async function serveOperatorMcp(env: NodeJS.ProcessEnv = process.env): Promise<void> {
@@ -87,12 +116,20 @@ export async function serveOperatorMcp(env: NodeJS.ProcessEnv = process.env): Pr
             mode: "take_the_wheel",
             objective: text(args.objective, "objective"),
             capability: text(args.capability, "capability", 100),
-            parameters: object(args.parameters),
+            parameters: operationParameters(args),
             idempotencyKey: text(args.idempotencyKey, "idempotencyKey", 200),
             threadKey: args.threadKey,
             runAt: args.runAt,
             dependsOn: args.dependsOn,
           });
+          break;
+        case "avraxe_memory_recall":
+          result = await request(`/api/agents/${agentId}/recall`, signal, {
+            query: text(args.query, "query", 4000), validAt: args.validAt, knownAt: args.knownAt,
+          });
+          break;
+        case "avraxe_unfinished_operations":
+          result = { operations: await request(`/api/agents/${agentId}/operations/unfinished`, signal) };
           break;
         case "avraxe_operation_status":
           result = await request(`/api/operations/${uuid(args.taskId, "taskId")}`, signal);

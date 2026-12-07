@@ -227,6 +227,7 @@ multi-agent delegation, and broad semantic inference are outside this release.
 
 See [Phase 4 operational intelligence](PHASE4_RESULTS.md) for reproducible held-out retrieval measurements, the earlier benchmark comparison, operation dependency semantics, and the integration contract for the existing sandbox broker.
 
+
 # Operational readiness (infrastructure)
 
 _Branch `infra/operational-readiness`, 2026-12-07. Infrastructure only: the execution
@@ -283,3 +284,12 @@ existed; rolling deploys dropped ~0.25 % of requests until drain-before-close.
 3. **Owner backup certificate** in `config/backup-recipients/` so backups can be decrypted without this server.
 4. **gVisor** (`runsc`) for stronger sandbox isolation: requires installing a runtime and reloading Docker's configuration on the shared host.
 5. **Sandbox grants**: which tenants get `egress`, `browser`, or tool credentials (default: none).
+
+## Phase 5
+
+See [Phase 5 intelligence quality and execution](PHASE5_RESULTS.md) for the real-provider retrieval comparison, live broker and research evaluation, and remaining integration limits.
+
+
+## Phase 6
+
+See [Phase 6 live operations and evaluation](PHASE6_RESULTS.md) for published-broker acceptance, native client results, recurring authorization, and full-scale memory measurements.

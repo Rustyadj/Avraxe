@@ -1,0 +1,103 @@
+import { readFile } from "node:fs/promises";
+import { createAgent } from "../src/agents/agents.ts";
+import { openAiCompatibleEmbedder, toVectorLiteral } from "../src/memory/embeddings.ts";
+import { recall, type RetrievalProfile } from "../src/memory/retrieval.ts";
+import { tenant, testDatabase } from "../test/helpers.ts";
+
+interface History {
+  question_id: string;
+  question_type: string;
+  question: string;
+  question_date: string;
+  answer_session_ids: string[];
+  haystack_dates: string[];
+  haystack_session_ids: string[];
+  haystack_sessions: { role: string; content: string }[][];
+}
+
+const dataset = process.env.AVRAXE_LONGMEMEVAL_PATH;
+const provider = process.env.AVRAXE_BEIR_EMBEDDING_URL;
+if (!dataset || !provider) throw new Error("Provide AVRAXE_LONGMEMEVAL_PATH and the local embedding endpoint");
+const model = process.env.AVRAXE_BEIR_EMBEDDING_MODEL ?? "minishlab/potion-base-8M";
+const input = JSON.parse(await readFile(dataset, "utf8")) as History[];
+const counts = new Map<string, number>();
+const cases = input.filter((sample) => {
+  const count = counts.get(sample.question_type) ?? 0;
+  if (count >= 5 || !sample.answer_session_ids.length || sample.question_id.endsWith("_abs")) return false;
+  counts.set(sample.question_type, count + 1);
+  return true;
+});
+const fits = (record: string) => record.match(/^\d{4}\/\d{2}\/\d{2} \([a-z]{3}\) \d{2}:\d{2}$/i);
+function instant(value: string) {
+  if (!fits(value)) throw new Error("Unexpected LongMemEval timestamp format");
+  return new Date(value.replaceAll("/", "-").replace(/ \([a-z]{3}\) /i, "T") + ":00Z");
+}
+function chunks(whole: string): string[] {
+  // Keep full evidence in all windows, with overlap near chunk boundaries.
+  return Array.from({ length: Math.max(1, Math.ceil((whole.length - 250) / 1750)) }, (_, i) =>
+    whole.slice(i * 1750, i * 1750 + 2000)).filter((part) => part.trim().length > 0);
+}
+
+const embedder = openAiCompatibleEmbedder({ url: provider, apiKey: "loopback-benchmark", model });
+const profiles = ["lexical", "balanced", "dense"] as const;
+const { db, drop } = await testDatabase();
+const results: { profile: string; type: string; recall: number; reciprocalRank: number; elapsed: number }[] = [];
+let documents = 0;
+try {
+  const { principal } = await tenant(db, "LongMemEval");
+  for (const sample of cases) {
+    const agent = await createAgent(db, principal, { name: sample.question_id, role: "benchmark" });
+    const passages = sample.haystack_sessions.flatMap((turns, idx) => {
+      const session = sample.haystack_session_ids[idx]!;
+      const date = instant(sample.haystack_dates[idx]!);
+      return chunks(turns.map(({ role, content }) => role + ": " + content).join("\n"))
+        .map((content) => ({ content, session, date }));
+    });
+    documents += passages.length;
+    for (let i = 0; i < passages.length; i += 64) {
+      const batch = passages.slice(i, i + 64);
+      const vectors = await embedder.embed(batch.map(({ content }) => content));
+      await db.query(
+        `INSERT INTO memory_versions (id, logical_id, tenant_id, agent_id, content, source, reason,
+                                       valid_from, recorded_from, recorded_by, embedding, embedding_model)
+          SELECT id, id, $1, $2, content, session, 'Public LongMemEval history',
+                 date, statement_timestamp(), $3, vector::vector, $5
+            FROM (SELECT gen_random_uuid() AS id, content, session, date, vector
+                    FROM jsonb_to_recordset($4) AS f(content text, session text, date timestamptz, vector text)) docs`,
+        [principal.tenantId, agent.id, principal.principalId, JSON.stringify(batch.map((row, j) => ({
+          ...row, vector: toVectorLiteral(vectors[j]!),
+        }))), embedder.model],
+      );
+    }
+    const gold = new Set(sample.answer_session_ids);
+    for (const profile of profiles) {
+      // A single query per profile with a separate embedder object includes uncached inference.
+      const queryEmbedder = profile === "lexical" ? null : openAiCompatibleEmbedder({ url: provider, apiKey: "loopback-benchmark", model });
+      const start = performance.now();
+      const hit = await recall(db, principal, agent.id, sample.question,
+        { validAt: instant(sample.question_date), knownAt: null },
+        { embedder: queryEmbedder, profile: (profile === "lexical" ? "balanced" : profile) as RetrievalProfile,
+          limit: 80, maxVectorDistance: 0.8 });
+      const elapsed = performance.now() - start;
+      if (queryEmbedder && hit.vectorUnavailable?.startsWith("query embedding failed")) throw new Error(hit.vectorUnavailable);
+      const sessions = [...new Set(hit.results.map(({ memory }) => memory.source))].slice(0, 10);
+      const position = sessions.findIndex((id) => gold.has(id));
+      results.push({ profile, type: sample.question_type, elapsed,
+        recall: sessions.filter((id) => gold.has(id)).length / gold.size,
+        reciprocalRank: position < 0 ? 0 : 1 / (position + 1) });
+    }
+  }
+  const summary = profiles.map((profile) => {
+    const rows = results.filter((row) => row.profile === profile);
+    const latencies = rows.map(({ elapsed }) => elapsed).sort((a, b) => a - b);
+    const perType = Object.fromEntries([...counts].map(([type, n]) =>
+      [type, rows.filter((row) => row.type === type).reduce((total, row) => total + row.recall, 0) / n]));
+    return { profile, recallAt10: rows.reduce((total, row) => total + row.recall, 0) / rows.length,
+      mrr: rows.reduce((total, row) => total + row.reciprocalRank, 0) / rows.length,
+      p95ms: latencies[Math.ceil(latencies.length * 0.95) - 1], perTypeRecallAt10: perType };
+  });
+  console.log(JSON.stringify({ dataset: "LongMemEval-S, first five non-abstention cases per question type",
+    candidatePassages: 80, casesPerType: Object.fromEntries(counts), cases: cases.length, documents, model, results: summary }, null, 2));
+} finally {
+  await drop();
+}
