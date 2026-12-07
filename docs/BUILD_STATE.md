@@ -338,3 +338,26 @@ the authoritative version read passed, and the recovery produced a
 persisted procedure. Hermes CLI flags and zero available tool schemas
 were checked in the agents image. Hermes provider calls require an
 authorized credential grant and were not verified in this run.
+
+The live broker evaluation ran with
+`AVRAXE_BROKER_CHECKOUT=/root/avraxe-infra node --experimental-strip-types scripts/evaluate-broker.ts`
+against broker v2 commit `114d163`. Ten of eleven operations passed
+independent verification and the remaining operation was correctly
+rejected. The repair tried health confirmation, restore, and reconciliation.
+Its recorded failure codes were `HEALTH_ASSERTION_FAILED` and
+`PROBE_HTTP_503`. The independent health assertion passed after
+reconciliation. An interrupted claim recovered, a follow-up used the
+promoted shell strategy, and the agent retained its identity across a
+model change. Git's merge simulation reported a clean result with PR #15.
+
+The synthetic memory benchmark at `103b134` passed 24/24 contradiction
+cases, 36/36 temporal cases, and 12/12 cross-session continuity cases.
+
+The full LongMemEval-S rerun used the dataset checksum from Phase 6,
+the cached Potion model with a 192-token input limit, and a disposable
+database. At 470 answerable cases and 140,640 passages, balanced
+session Recall@10 was 90.96%, MRR was 0.862, and p95 was 65.55 ms.
+The previous balanced values were 90.87%, 0.864, and 72.75 ms.
+Balanced evidence recall for temporal reasoning, knowledge updates,
+and multi-session questions was 72.02%, 98.61%, and 96.74%.
+The run measured retrieval and did not score generated answers.
