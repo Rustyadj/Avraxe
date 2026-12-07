@@ -24,9 +24,9 @@ before(async () => {
   await worker.start();
 });
 after(async () => {
-  await worker.stop(1_000);
-  await new Promise((r) => server.close(r));
-  await drop();
+  await worker?.stop(1_000);
+  if (server?.listening) await new Promise((r) => server.close(r));
+  await drop?.();
 });
 
 const call = async (token: string | null, method: string, path: string, body?: unknown) => {

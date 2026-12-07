@@ -7,7 +7,7 @@ import { authenticate, recoverOwner } from "../src/identity/principals.ts";
 let db: Db;
 let drop: () => Promise<void>;
 before(async () => ({ db, drop } = await testDatabase()));
-after(() => drop());
+after(() => drop?.());
 
 test("break-glass recovery issues a working owner token and can revoke the lost ones", async () => {
   const a = await tenant(db, "Recovery A");

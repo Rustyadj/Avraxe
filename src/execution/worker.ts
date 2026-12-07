@@ -45,6 +45,7 @@ export interface WorkerOptions {
 type ResolvedOptions = Required<Omit<WorkerOptions, "embedder">> & { embedder: Embedder | null };
 
 class Shutdown extends Error {}
+const MANAGED_PLANNER = "managed-objective-planner";
 
 export const retryDelayMs = (attempt: number) => Math.min(60_000, 2_000 * 2 ** Math.max(0, attempt - 1));
 
@@ -96,7 +97,7 @@ export class Worker {
   async #run(): Promise<void> {
     while (!this.#stopping) {
       let claimed = false;
-      if (this.#inFlight.size < this.#o.concurrency) {
+      if (this.#inFlight.size < this.#o.concurrency + Number(this.#inFlight.has(MANAGED_PLANNER))) {
         try {
           claimed = await this.tick();
         } catch (error) {
@@ -130,8 +131,15 @@ export class Worker {
       { code: classifyFailure(error).code }));
     const task = await claimNext(this.#o.db, this.#o.workerId, this.#o.leaseMs);
     if (!task) {
-      return planWithModel(this.#o.db, this.#o.capabilities, this.#o.registry, this.#o.embedder)
-        .catch((error) => { this.#o.log("managed objective planning failed", { code: classifyFailure(error).code }); return false; });
+      if (!this.#stopping && !this.#inFlight.has(MANAGED_PLANNER)) {
+        const abort = new AbortController();
+        const promise = planWithModel(this.#o.db, this.#o.capabilities, this.#o.registry, this.#o.embedder, abort.signal)
+          .then((started) => { if (started) this.#wake?.(); })
+          .catch((error) => this.#o.log("managed objective planning failed", { code: classifyFailure(error).code }))
+          .finally(() => { this.#inFlight.delete(MANAGED_PLANNER); });
+        this.#inFlight.set(MANAGED_PLANNER, { promise, abort });
+      }
+      return false;
     }
     const abort = new AbortController();
     const promise = this.#execute(task, abort).finally(() => {
