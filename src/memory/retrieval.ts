@@ -7,8 +7,11 @@ import { text } from "../validate.ts";
 import { embedQuery, toVectorLiteral, type Embedder } from "./embeddings.ts";
 import { MEMORY_COLUMNS, type MemoryVersion, type TimePoint } from "./memory.ts";
 
+export type RetrievalProfile = "balanced" | "semantic-first" | "dense";
+
 export interface RecallOptions {
   limit?: number;
+  profile?: RetrievalProfile;
   embedder?: Embedder | null;
   /** Cosine distance above which a vector match is not considered relevant. Not yet benchmarked. */
   maxVectorDistance?: number;
@@ -81,7 +84,10 @@ export async function recall(
     }
   }
 
-  const hasTerms = tokenize(q).length > 0;
+  const tokens = tokenize(q);
+  const profile = options.profile ?? "balanced";
+  const identifiers = new Set(tokens.filter((token) => /[a-z]/.test(token) && /[._:-]|[0-9]/.test(token)));
+  const runLexical = tokens.length > 0 && (profile !== "dense" || !vector);
   const { rows } = await db.query<MemoryVersion & { text_rank: number | null; distance: number | null }>(
     `WITH terms AS (
        SELECT quote_literal(lexeme) AS word,
@@ -129,7 +135,7 @@ export async function recall(
        FROM matches JOIN memory_versions USING (id)`,
     [principal.tenantId, agentId, validAt, temporal.knownAt, mode === "historical",
       // Keep original forms for PostgreSQL's stemmer. The normalized tokens only detect empty queries.
-      hasTerms ? q : "", vector, options.embedder?.model ?? null, dimensions, options.maxVectorDistance ?? 0.35],
+      runLexical ? q : "", vector, options.embedder?.model ?? null, dimensions, options.maxVectorDistance ?? 0.35],
   );
 
   const byId = new Map<string, RankableVersion>();
@@ -151,9 +157,14 @@ export async function recall(
     entry.factors.push({ name, weight, score: contribution, detail });
     fused.set(id, entry);
   };
-  exact.forEach((r, i) => add(r.memory.id, i, "lexical_rank", 1, `rank ${i + 1}, score ${r.score.toFixed(3)}`));
-  stemmed.forEach((r, i) => add(r.id, i, "full_text_rank", 0.7, `rank ${i + 1}`));
   const crowded = semantic.length >= CANDIDATES && semantic[9]!.distance! - semantic[0]!.distance! < 0.01;
+  // One semantic signal can compete with two correlated lexical rankings.
+  // Explicit identifiers and dated queries keep their lexical evidence weight.
+  const preferSemantic = profile === "semantic-first" && semantic.length >= limit && !crowded
+    && !identifiers.size && mode === "current" && !temporal.knownAt;
+  const lexicalWeight = preferSemantic ? 0.4 : 1;
+  exact.forEach((r, i) => add(r.memory.id, i, "lexical_rank", lexicalWeight, `rank ${i + 1}, score ${r.score.toFixed(3)}`));
+  stemmed.forEach((r, i) => add(r.id, i, "full_text_rank", 0.7 * lexicalWeight, `rank ${i + 1}`));
   const semanticWeight = exact.length && crowded ? 0.25 : 1;
   // Equal cosine scores carry equal evidence. Stable IDs break final ties only.
   let vectorRank = 0;

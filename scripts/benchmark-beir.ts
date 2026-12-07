@@ -5,16 +5,36 @@ import { cpus, totalmem } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { createAgent } from "../src/agents/agents.ts";
-import { recall } from "../src/memory/retrieval.ts";
+import { openAiCompatibleEmbedder, toVectorLiteral } from "../src/memory/embeddings.ts";
+import { recall, type RetrievalProfile } from "../src/memory/retrieval.ts";
 import { tenant, testDatabase } from "../test/helpers.ts";
 
 type Document = { _id: string; title?: string; text: string };
 const dir = process.env.AVRAXE_BEIR_DIR;
+const vectorsPath = process.env.AVRAXE_BEIR_VECTORS;
+const url = process.env.AVRAXE_BEIR_EMBEDDING_URL;
+const profiles = (process.env.AVRAXE_BEIR_PROFILES ?? (vectorsPath ? "lexical,balanced,semantic-first,dense" : "lexical")).split(",");
+if (profiles.some((profile) => !["lexical", "balanced", "semantic-first", "dense"].includes(profile)) ||
+  (profiles.some((profile) => profile !== "lexical") && (!url || !vectorsPath)) || Boolean(url) !== Boolean(vectorsPath)) {
+  throw new Error("Provide a vector file and a matching embedding URL for semantic profiles");
+}
+const model = "BAAI/bge-small-en-v1.5";
+const vectorD = 384;
 const sizes = (process.env.AVRAXE_BEIR_SIZES ?? "25000,100000,250000").split(",").map(Number);
-if (!dir || sizes.some((n, i) => !Number.isSafeInteger(n) || n < 25_000 || n > 250_000 || (i > 0 && n <= sizes[i - 1]!))) {
-  throw new Error("Set AVRAXE_BEIR_DIR to the extracted datasets and choose ascending sizes from 25000 to 250000");
+if (!dir || sizes.some((n, i) => !Number.isSafeInteger(n) || n < 5_183 || n > 250_000 || (i > 0 && n <= sizes[i - 1]!))) {
+  throw new Error("Set AVRAXE_BEIR_DIR to the extracted datasets and choose ascending sizes from 5183 to 250000");
 }
 const corpusDir = dir;
+async function* vectors(file: string) {
+  const input = createReadStream(file);
+  try {
+    for await (const line of createInterface({ input, crlfDelay: Infinity })) {
+      if (line.trim()) yield JSON.parse(line) as { source: string; vector: number[] };
+    }
+  } finally {
+    input.destroy();
+  }
+}
 async function* documents(dataset: string, file = "corpus.jsonl") {
   const input = createReadStream(join(corpusDir, dataset, file));
   try {
@@ -41,67 +61,86 @@ for await (const query of documents("scifact", "queries.jsonl")) {
 }
 if (cases.length !== 300) throw new Error(`Expected all 300 held-out SciFact queries, found ${cases.length}`);
 
+const embeddingRows = vectorsPath ? vectors(vectorsPath) : null;
 const { db, drop } = await testDatabase();
 try {
   const { principal } = await tenant(db, "BEIR retrieval benchmark");
   const agent = await createAgent(db, principal, { name: "Benchmark agent", role: "benchmark" });
   const now = { validAt: null, knownAt: null };
-  const batch: { content: string; source: string }[] = [];
+  const batch: { content: string; source: string; vector: string | null }[] = [];
   let count = 0;
   async function flush() {
     if (!batch.length) return;
     await db.query(
       `INSERT INTO memory_versions (id, logical_id, tenant_id, agent_id, content, source, reason,
-                                    valid_from, recorded_from, recorded_by)
+                                    valid_from, recorded_from, recorded_by, embedding, embedding_model)
        SELECT id, id, $1, $2, left(content, 2000), source, 'BEIR fixture',
-              statement_timestamp(), statement_timestamp(), $3
-       FROM (SELECT gen_random_uuid() AS id, content, source
-             FROM jsonb_to_recordset($4) AS f(content text, source text)) AS docs`,
-      [principal.tenantId, agent.id, principal.principalId, JSON.stringify(batch)],
+              statement_timestamp(), statement_timestamp(), $3, vector::vector,
+              CASE WHEN vector IS NOT NULL THEN $5 END
+       FROM (SELECT md5(source)::uuid AS id, content, source, vector
+             FROM jsonb_to_recordset($4) AS f(content text, source text, vector text)) AS docs`,
+      [principal.tenantId, agent.id, principal.principalId, JSON.stringify(batch), model],
     );
     batch.length = 0;
   }
-  const results: { memories: number; recallAt5: number; recallAt10: number; mrr: number; p50ms: number | undefined; p95ms: number | undefined }[] = [];
+  const results: { profile: string; memories: number; recallAt5: number; recallAt10: number; mrr: number; p50ms: number | undefined; p95ms: number | undefined }[] = [];
+  let scale = 0;
   for (const dataset of ["scifact", "trec-covid", "scidocs", "fiqa"]) {
     for await (const document of documents(dataset)) {
       const content = [document.title, document.text].filter(Boolean).join("\n");
       if (!content.trim()) continue;
-      batch.push({ content, source: `${dataset}/${document._id}` });
+      const source = `${dataset}/${document._id}`;
+      const row = embeddingRows ? (await embeddingRows.next()).value : undefined;
+      if (embeddingRows && (!row || row.source !== source || row.vector.length !== vectorD ||
+        !row.vector.every((value: unknown) => typeof value === "number" && Number.isFinite(value)))) {
+        throw new Error(`Missing or invalid vector for ${source}`);
+      }
+      batch.push({ content, source, vector: row ? toVectorLiteral(row.vector) : null });
       count++;
       if (batch.length === 500) await flush();
-      if (count !== sizes[results.length]) continue;
+      if (count !== sizes[scale]) continue;
 
       await flush();
       await db.query("VACUUM ANALYZE memory_versions");
-      const measurements: { elapsed: number; recall5: number; recall10: number; rr: number }[] = [];
-      // Batches of four model concurrent query traffic. No result caching or repeated timed runs.
-      for (let offset = 0; offset < cases.length; offset += 4) {
-        measurements.push(...await Promise.all(cases.slice(offset, offset + 4).map(async ({ query, relevant }) => {
-          const start = performance.now();
-          const result = await recall(db, principal, agent.id, query, now);
-          const elapsed = performance.now() - start;
-          const ranked = result.results.map(({ memory }) => memory.source);
-          const first = ranked.findIndex((id) => relevant.has(id));
-          return { elapsed, recall5: ranked.slice(0, 5).filter((id) => relevant.has(id)).length / relevant.size,
-            recall10: ranked.filter((id) => relevant.has(id)).length / relevant.size, rr: first < 0 ? 0 : 1 / (first + 1) };
-        })));
+      for (const profile of profiles) {
+        const embedder = profile === "lexical" ? null : openAiCompatibleEmbedder({
+          url: url!, model, apiKey: "loopback-benchmark",
+          queryPrefix: "Represent this sentence for searching relevant passages: ",
+        });
+        const measurements: { elapsed: number; recall5: number; recall10: number; rr: number; semantic: boolean }[] = [];
+        // Batches of four model concurrent query traffic. No result caching or repeated timed runs.
+        for (let offset = 0; offset < cases.length; offset += 4) {
+          measurements.push(...await Promise.all(cases.slice(offset, offset + 4).map(async ({ query, relevant }) => {
+            const start = performance.now();
+            const result = await recall(db, principal, agent.id, query, now, {
+              profile: profile === "lexical" ? "balanced" : profile as RetrievalProfile, embedder, maxVectorDistance: 0.8,
+            });
+            if (embedder && result.vectorUnavailable?.startsWith("query embedding failed")) throw new Error(result.vectorUnavailable);
+            const elapsed = performance.now() - start;
+            const ranked = result.results.map(({ memory }) => memory.source);
+            const first = ranked.findIndex((id) => relevant.has(id));
+            return { elapsed, semantic: result.mode === "hybrid", recall5: ranked.slice(0, 5).filter((id) => relevant.has(id)).length / relevant.size,
+              recall10: ranked.filter((id) => relevant.has(id)).length / relevant.size, rr: first < 0 ? 0 : 1 / (first + 1) };
+          })));
+        }
+        const mean = (key: "recall5" | "recall10" | "rr") => measurements.reduce((sum, row) => sum + row[key], 0) / measurements.length;
+        const latencies = measurements.map(({ elapsed }) => elapsed).sort((a, b) => a - b);
+        const result = { profile, memories: count, semanticQueries: measurements.filter((row) => row.semantic).length, recallAt5: mean("recall5"), recallAt10: mean("recall10"), mrr: mean("rr"),
+          p50ms: latencies[Math.ceil(latencies.length * 0.5) - 1], p95ms: latencies[Math.ceil(latencies.length * 0.95) - 1] };
+        results.push(result);
+        console.error(JSON.stringify(result));
       }
-      const mean = (key: "recall5" | "recall10" | "rr") => measurements.reduce((sum, row) => sum + row[key], 0) / measurements.length;
-      const latencies = measurements.map(({ elapsed }) => elapsed).sort((a, b) => a - b);
-      const result = { memories: count, recallAt5: mean("recall5"), recallAt10: mean("recall10"), mrr: mean("rr"),
-        p50ms: latencies[Math.ceil(latencies.length * 0.5) - 1], p95ms: latencies[Math.ceil(latencies.length * 0.95) - 1] };
-      results.push(result);
-      console.error(JSON.stringify(result));
-      if (results.length === sizes.length) break;
+      if (++scale === sizes.length) break;
     }
-    if (results.length === sizes.length) break;
+    if (scale === sizes.length) break;
   }
-  if (results.length !== sizes.length) throw new Error(`Only found ${count} usable documents`);
+  if (scale !== sizes.length) throw new Error(`Only found ${count} usable documents`);
   const versions = (await db.query("SELECT version() AS postgres, extversion AS vector FROM pg_extension WHERE extname = 'vector'")).rows[0];
   console.log(JSON.stringify({ revision: execFileSync("git", ["rev-parse", "--short", "HEAD"], { encoding: "utf8" }).trim(),
     workload: "BEIR SciFact test judgments; distractors in corpus order from TREC-COVID, SciDocs and FiQA",
-    mode: "lexical", queries: cases.length, concurrency: 4, node: process.version, versions,
+    embeddingModel: vectorsPath ? model : null, queries: cases.length, concurrency: 4, node: process.version, versions,
     host: { cpu: cpus()[0]?.model, logicalCpus: cpus().length, memoryBytes: totalmem() }, results }, null, 2));
 } finally {
+  await embeddingRows?.return(undefined);
   await drop();
 }
