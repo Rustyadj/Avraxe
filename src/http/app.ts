@@ -28,6 +28,8 @@ export interface AppDeps {
   vectorMaxDistance: number;
   chatWaitMs: number;
   log?: (message: string, fields?: Record<string, unknown>) => void;
+  /** True once shutdown has begun: /readyz reports 503 so load balancers stop routing here. */
+  isDraining?: () => boolean;
 }
 
 const MAX_BODY = 64 * 1024;
@@ -239,6 +241,7 @@ export function createApp(deps: AppDeps): Server {
 
     if (method === "GET" && url.pathname === "/healthz") return send(res, 200, { ok: true }, requestId);
     if (method === "GET" && url.pathname === "/readyz") {
+      if (deps.isDraining?.()) return send(res, 503, { ready: false, draining: true }, requestId);
       const ready = await db.query("SELECT 1").then(() => schemaIsCurrent(db)).catch(() => false);
       return send(res, ready ? 200 : 503, { ready }, requestId);
     }

@@ -67,6 +67,31 @@ export async function bootstrapTenant(db: Db, input: { tenantName: string; owner
   });
 }
 
+/**
+ * Break-glass owner recovery, for when every owner token is lost. Not reachable over
+ * HTTP: only someone who can run the CLI with the database credentials (host root)
+ * can call it. Issues a new token for the tenant's earliest enabled owner and, with
+ * revokeExisting, revokes every other token that owner holds. The token is returned
+ * once; the label records that it came from recovery.
+ */
+export async function recoverOwner(db: Db, input: { tenantId: string; revokeExisting: boolean }) {
+  if (!/^[0-9a-f-]{36}$/i.test(input.tenantId)) throw new Error("Tenant id must be a UUID");
+  return withTransaction(db, async (tx) => {
+    const owner = await tx.query<{ id: string; name: string }>(
+      `SELECT id, name FROM principals WHERE tenant_id = $1 AND role = 'owner' AND enabled
+        ORDER BY created_at, id LIMIT 1 FOR UPDATE`, [input.tenantId]);
+    const principal = owner.rows[0];
+    if (!principal) throw new Error("No enabled owner in that tenant");
+    let revoked = 0;
+    if (input.revokeExisting) {
+      const r = await tx.query("UPDATE api_tokens SET revoked_at = clock_timestamp() WHERE principal_id = $1 AND revoked_at IS NULL", [principal.id]);
+      revoked = r.rowCount ?? 0;
+    }
+    const token = await issueToken(tx, principal.id, `owner-recovery ${new Date().toISOString()}`, null);
+    return { tenantId: input.tenantId, principalId: principal.id, ownerName: principal.name, revokedTokens: revoked, token };
+  });
+}
+
 /** Owner-only: add a principal to the caller's tenant and issue its first token. */
 export async function createPrincipal(db: Db, caller: Principal, input: Record<string, unknown>) {
   requirePermission(caller, "admin");

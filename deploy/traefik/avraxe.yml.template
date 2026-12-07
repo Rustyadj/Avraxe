@@ -42,5 +42,6 @@ http:
           - url: "http://__AVRAXE_UPSTREAM_HOST__:__AVRAXE_HOST_PORT_B__"
         healthCheck:
           path: /readyz
-          interval: 5s
-          timeout: 3s
+          # A replica being replaced reports 503 here for 5 s before it closes (AVRAXE_DRAIN_MS).
+          interval: 2s
+          timeout: 1s

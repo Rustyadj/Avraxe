@@ -44,6 +44,8 @@ x-serve: &serve
     AVRAXE_HOST: 0.0.0.0
     AVRAXE_BEHIND_PROXY: "true"
     AVRAXE_PORT: "3000"
+    # On SIGTERM, /readyz turns 503 for this long first (> Traefik's 2 s health interval).
+    AVRAXE_DRAIN_MS: "5000"
   healthcheck:
     test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/readyz').then(r=>process.exit(r.ok?0:1),()=>process.exit(1))"]
     interval: 15s

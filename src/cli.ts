@@ -1,7 +1,7 @@
 import { loadConfig } from "./config.ts";
 import { createPool } from "./db/pool.ts";
 import { migrate } from "./db/migrate.ts";
-import { bootstrapTenant } from "./identity/principals.ts";
+import { bootstrapTenant, recoverOwner } from "./identity/principals.ts";
 import { createApp } from "./http/app.ts";
 import { Worker } from "./execution/worker.ts";
 import { RuntimeRegistry } from "./runtimes/runtime.ts";
@@ -13,6 +13,8 @@ import { openAiCompatibleEmbedder } from "./memory/embeddings.ts";
 const USAGE = `Usage: avraxe <command>
   migrate                                   apply pending database migrations
   bootstrap --tenant <name> --owner <name>  create a tenant and print its owner token once
+  recover-owner --tenant <uuid> [--revoke-existing]
+                                            break-glass: print a new owner token once
   serve                                     run the HTTP API and console
   worker                                    run the durable task worker
   operator-mcp                              serve the agent-bound operator tools over stdio`;
@@ -75,12 +77,24 @@ async function main(argv: string[]) {
       console.log(JSON.stringify(result, null, 2));
       return db.end();
     }
+    case "recover-owner": {
+      const result = await recoverOwner(db, { tenantId: flag(args, "tenant"), revokeExisting: args.includes("--revoke-existing") });
+      log("warn")("owner token issued by break-glass recovery", { tenantId: result.tenantId, principalId: result.principalId, revokedTokens: result.revokedTokens });
+      console.log(JSON.stringify(result, null, 2));
+      return db.end();
+    }
     case "serve": {
-      const server = createApp({ db, registry, capabilities, embedder, vectorMaxDistance: config.vectorMaxDistance, chatWaitMs: config.chatWaitMs, log: log("info") });
+      let draining = false;
+      const server = createApp({ db, registry, capabilities, embedder, vectorMaxDistance: config.vectorMaxDistance, chatWaitMs: config.chatWaitMs, log: log("info"), isDraining: () => draining });
       server.headersTimeout = 30_000;
       server.requestTimeout = config.chatWaitMs + 30_000;
       server.listen(config.port, config.host, () => log("info")("listening", { host: config.host, port: config.port, runtimes: config.model ? ["openai-compatible"] : [], semanticRecall: Boolean(embedder) }));
       onShutdown(async () => {
+        // Report not-ready and keep serving for AVRAXE_DRAIN_MS, so a load balancer's health
+        // check takes this replica out of rotation before it stops accepting connections.
+        draining = true;
+        const drainMs = Math.min(Math.max(Number(process.env.AVRAXE_DRAIN_MS ?? 0) || 0, 0), 60_000);
+        if (drainMs > 0) await new Promise((r) => setTimeout(r, drainMs));
         await new Promise<void>((resolve) => server.close(() => resolve()));
         await db.end();
       });
