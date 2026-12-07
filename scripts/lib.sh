@@ -21,6 +21,7 @@ command -v docker >/dev/null || die "docker is required"
 
 # Every long-running service. The API replicas are rolled one at a time.
 API_SERVICES=(app app-b)
+# shellcheck disable=SC2034  # used by the scripts that source this file
 SUPPORT_SERVICES=(postgres backup sandbox-egress sandbox-broker)
 
 # Image tag of the running app container, or nothing.

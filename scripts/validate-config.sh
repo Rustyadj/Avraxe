@@ -38,4 +38,4 @@ check docker run --rm --network none -v "$(realpath "$policy"):/policy.json:ro" 
 for s in postgres_password database_url sandbox_token egress_key; do
   [[ -s "secrets/$s" ]] || { log "secrets/$s is missing or empty"; fail=1; }
 done
-[[ "$fail" == 0 ]] && log "configuration valid for $image" || die "configuration invalid"
+if [[ "$fail" == 0 ]]; then log "configuration valid for $image"; else die "configuration invalid"; fi
