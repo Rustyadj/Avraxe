@@ -35,7 +35,7 @@ if [[ -n "$restore" ]]; then
   compose exec -T backup test -f "/backups/$restore" || die "dump /backups/$restore not found"
   safety="$(backup_now)" || die "safety backup failed; nothing changed"
   log "safety backup of the current database: $safety"
-  compose stop app worker
+  compose stop app app-b worker
   # Connect to the maintenance database, recreate avraxe, restore into it.
   # shellcheck disable=SC2016 # $1 is expanded by the inner shell, passed as an argument
   compose exec -T backup bash -c '
@@ -46,7 +46,7 @@ if [[ -n "$restore" ]]; then
   log "database restored from $restore"
 fi
 
-AVRAXE_IMAGE_TAG="$target" compose up -d --no-deps app worker
-wait_ready 60 || die "release $target did not become ready"
+AVRAXE_IMAGE_TAG="$target" compose up -d --no-deps sandbox-egress sandbox-broker
+if ! { roll "$target" && wait_ready 60; }; then die "release $target did not become ready"; fi
 record_state "$target" "$current"
 log "release $target is serving on 127.0.0.1:$HOST_PORT${current:+ (was $current)}"

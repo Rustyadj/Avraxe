@@ -1,0 +1,8 @@
+#!/bin/sh
+# PID 1 of every sandbox (under Docker's init). Starts the loopback forwarder to
+# the egress proxy socket when the broker mounted one, then idles; commands
+# arrive through the broker as docker exec.
+if [ -S /run/egress/proxy.sock ]; then
+  socat TCP-LISTEN:3128,bind=127.0.0.1,fork,reuseaddr UNIX-CONNECT:/run/egress/proxy.sock &
+fi
+exec sleep infinity

@@ -1,0 +1,19 @@
+version: 2
+updates:
+  # Base images are pinned by digest; these propose digest and version bumps as PRs,
+  # which run the full CI (tests, Trivy, stack deploy) before anyone merges them.
+  - package-ecosystem: docker
+    directory: /
+    schedule: { interval: weekly }
+  - package-ecosystem: docker
+    directory: /deploy/sandbox
+    schedule: { interval: weekly }
+  - package-ecosystem: docker-compose
+    directory: /
+    schedule: { interval: weekly }
+  - package-ecosystem: npm
+    directory: /
+    schedule: { interval: weekly }
+  - package-ecosystem: github-actions
+    directory: /
+    schedule: { interval: weekly }

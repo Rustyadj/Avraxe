@@ -1,0 +1,11 @@
+[Unit]
+Description=Avraxe OS volume snapshot, encrypted backup shipping and restore verification
+After=docker.service
+Requires=docker.service
+
+[Service]
+Type=oneshot
+WorkingDirectory=__AVRAXE_DIR__
+ExecStart=__AVRAXE_DIR__/scripts/offsite.sh run
+Nice=15
+IOSchedulingClass=idle

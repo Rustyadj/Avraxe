@@ -1,0 +1,131 @@
+import { readFileSync } from "node:fs";
+
+/**
+ * Who may run what in a sandbox. Default-deny for everything that widens the
+ * blast radius: no network, no tool credentials, shell profile only. The owner
+ * grants more per tenant in the policy file; the broker re-reads it on SIGHUP.
+ */
+export type Network = "none" | "egress";
+
+export interface Limits {
+  profiles: string[];
+  network: Network[];
+  maxSessions: number;
+  maxMemoryMb: number;
+  maxCpus: number;
+  maxPids: number;
+  maxTimeoutMs: number;
+  maxOutputBytes: number;
+  maxFileBytes: number;
+  maxWorkspaceMb: number;
+  secrets: string[];
+}
+
+export interface Profile {
+  image: string;
+  description: string;
+  shmMb: number;
+}
+
+export interface Policy {
+  global: { maxSessions: number; idleTtlSeconds: number; maxTtlSeconds: number };
+  profiles: Record<string, Profile>;
+  default: Limits;
+  tenants: Record<string, Partial<Limits>>;
+}
+
+export const DEFAULT_POLICY: Policy = {
+  global: { maxSessions: 16, idleTtlSeconds: 1800, maxTtlSeconds: 86_400 },
+  profiles: {
+    shell: { image: "avraxe-sandbox-shell:1", description: "Debian with bash, coreutils, git, curl, jq, python3", shmMb: 64 },
+    browser: { image: "avraxe-sandbox-browser:1", description: "Headless Chromium with Playwright for Node", shmMb: 512 },
+  },
+  default: {
+    profiles: ["shell"],
+    network: ["none"],
+    maxSessions: 4,
+    maxMemoryMb: 1024,
+    maxCpus: 1,
+    maxPids: 256,
+    maxTimeoutMs: 600_000,
+    maxOutputBytes: 1_048_576,
+    maxFileBytes: 10_485_760,
+    maxWorkspaceMb: 2048,
+    secrets: [],
+  },
+  tenants: {},
+};
+
+const LIMIT_KEYS = Object.keys(DEFAULT_POLICY.default) as (keyof Limits)[];
+const SECRET_NAME = /^[A-Z][A-Z0-9_]{0,63}$/;
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+
+function positive(value: unknown, where: string, max: number): number {
+  if (typeof value !== "number" || !Number.isFinite(value) || value <= 0 || value > max) throw new Error(`${where} must be a number in (0, ${max}]`);
+  return value;
+}
+
+function strings(value: unknown, where: string, check: (s: string) => boolean): string[] {
+  if (!Array.isArray(value) || !value.every((v) => typeof v === "string" && check(v))) throw new Error(`${where} has an invalid entry`);
+  return [...new Set(value as string[])];
+}
+
+function limits(raw: Record<string, unknown>, where: string, profiles: Record<string, Profile>, partial: boolean): Partial<Limits> {
+  const out: Partial<Limits> = {};
+  for (const key of Object.keys(raw)) if (!LIMIT_KEYS.includes(key as keyof Limits)) throw new Error(`${where}.${key} is not a known limit`);
+  for (const key of LIMIT_KEYS) {
+    const value = raw[key];
+    if (value === undefined) {
+      if (!partial) throw new Error(`${where}.${key} is required`);
+      continue;
+    }
+    switch (key) {
+      case "profiles": out.profiles = strings(value, `${where}.profiles`, (p) => p in profiles); break;
+      case "network": out.network = strings(value, `${where}.network`, (n) => n === "none" || n === "egress") as Network[]; break;
+      case "secrets": out.secrets = strings(value, `${where}.secrets`, (s) => SECRET_NAME.test(s)); break;
+      case "maxCpus": out.maxCpus = positive(value, `${where}.maxCpus`, 16); break;
+      case "maxMemoryMb": out.maxMemoryMb = positive(value, `${where}.maxMemoryMb`, 16_384); break;
+      case "maxSessions": out.maxSessions = Math.floor(positive(value, `${where}.maxSessions`, 256)); break;
+      case "maxPids": out.maxPids = Math.floor(positive(value, `${where}.maxPids`, 32_768)); break;
+      case "maxTimeoutMs": out.maxTimeoutMs = Math.floor(positive(value, `${where}.maxTimeoutMs`, 3_600_000)); break;
+      case "maxOutputBytes": out.maxOutputBytes = Math.floor(positive(value, `${where}.maxOutputBytes`, 16_777_216)); break;
+      case "maxFileBytes": out.maxFileBytes = Math.floor(positive(value, `${where}.maxFileBytes`, 104_857_600)); break;
+      case "maxWorkspaceMb": out.maxWorkspaceMb = Math.floor(positive(value, `${where}.maxWorkspaceMb`, 102_400)); break;
+    }
+  }
+  return out;
+}
+
+/** Validates a policy document; unknown keys are errors, so a typo never silently widens access. */
+export function parsePolicy(doc: unknown): Policy {
+  if (typeof doc !== "object" || doc === null) throw new Error("policy must be a JSON object");
+  const raw = doc as Record<string, unknown>;
+  for (const key of Object.keys(raw)) if (!["global", "profiles", "default", "tenants", "$comment"].includes(key)) throw new Error(`policy.${key} is not a known key`);
+  const profiles: Record<string, Profile> = { ...DEFAULT_POLICY.profiles };
+  for (const [id, p] of Object.entries((raw.profiles ?? {}) as Record<string, Record<string, unknown>>)) {
+    if (!/^[a-z][a-z0-9-]{0,30}$/.test(id) || typeof p?.image !== "string" || !/^[a-z0-9][a-z0-9._/:@-]{0,200}$/.test(p.image)) throw new Error(`policy.profiles.${id} is invalid`);
+    profiles[id] = { image: p.image, description: String(p.description ?? id), shmMb: Math.floor(positive(p.shmMb ?? 64, `policy.profiles.${id}.shmMb`, 4096)) };
+  }
+  const g = (raw.global ?? {}) as Record<string, unknown>;
+  const global = {
+    maxSessions: Math.floor(positive(g.maxSessions ?? DEFAULT_POLICY.global.maxSessions, "policy.global.maxSessions", 1024)),
+    idleTtlSeconds: Math.floor(positive(g.idleTtlSeconds ?? DEFAULT_POLICY.global.idleTtlSeconds, "policy.global.idleTtlSeconds", 604_800)),
+    maxTtlSeconds: Math.floor(positive(g.maxTtlSeconds ?? DEFAULT_POLICY.global.maxTtlSeconds, "policy.global.maxTtlSeconds", 2_592_000)),
+  };
+  const base = { ...DEFAULT_POLICY.default, ...limits((raw.default ?? {}) as Record<string, unknown>, "policy.default", profiles, true) } as Limits;
+  const tenants: Record<string, Partial<Limits>> = {};
+  for (const [tenant, t] of Object.entries((raw.tenants ?? {}) as Record<string, Record<string, unknown>>)) {
+    if (!UUID.test(tenant)) throw new Error(`policy.tenants key ${tenant} must be a tenant UUID`);
+    tenants[tenant] = limits(t, `policy.tenants.${tenant}`, profiles, true);
+  }
+  return { global, profiles, default: base, tenants };
+}
+
+export function loadPolicy(file: string | undefined): Policy {
+  if (!file) return DEFAULT_POLICY;
+  return parsePolicy(JSON.parse(readFileSync(file, "utf8")));
+}
+
+export function limitsFor(policy: Policy, tenantId: string): Limits {
+  return { ...policy.default, ...(policy.tenants[tenantId] ?? {}) };
+}

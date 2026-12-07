@@ -7,7 +7,8 @@ host's Traefik. Everything else is separate.
 |---|---|---|
 | Compose project | `sentinel-os` | `avraxe` (`AVRAXE_PROJECT`, only `avraxe-<suffix>` allowed) |
 | Database | `sentinel-os-postgres-1` / `hermesos` | `avraxe-postgres-1` / `avraxe`, own volume, internal network |
-| Host port (loopback) | Sentinel's own | 3100 (`AVRAXE_HOST_PORT`) |
+| Host ports (loopback) | Sentinel's own | 3100 and 3101, one per API replica (`AVRAXE_HOST_PORT`, `AVRAXE_HOST_PORT_B`) |
+| Sandboxes | — | containers and volumes labelled `avraxe.sandbox.project=avraxe`, no network |
 | Traefik file | `sentinel.yml` | `avraxe.yml`, same directory |
 | Router/service names | `sentinel*` | `avraxe*` |
 
@@ -27,9 +28,13 @@ sees:
 | `secrets/` | root | 0700 | nobody on the host but root |
 | `postgres_password` | root | 0400 | postgres entrypoint, backup service (both root) |
 | `database_url`, `model_key`, `embedding_key` | 10001 | 0400 | migrate, app, worker |
+| `sandbox_token` | 10001 | 0400 | app, worker (client) and sandbox-broker |
+| `egress_key` | 10001 | 0400 | sandbox-broker and sandbox-egress (per-session proxy credentials) |
+| `tools/<NAME>` | 10001 | 0400 in a 0500 dir | sandbox-broker only; injected per exec when policy allows |
+| `backup/server.key` | root | 0400 | `scripts/offsite.sh` (host) |
 
-`deploy.sh` must run as root. It generates the database password once and never
-prints it. Provider keys: write them into `secrets/model_key` / `secrets/embedding_key`
+`deploy.sh` must run as root. It generates the database password, sandbox token and
+egress key once and never prints them. Provider keys: write them into `secrets/model_key` / `secrets/embedding_key`
 (root may need `chmod u+w` first), then redeploy; `deploy.sh` re-applies ownership.
 
 ## Traefik
@@ -60,6 +65,13 @@ stay on the host. On a running stack `deploy.sh` first takes a verified backup
 become ready (migration failure, failing `/readyz`, worker not running), the previous
 release's app and worker are started again and the deploy exits non-zero.
 
+Order of a deploy: build the release image and the sandbox image → secrets →
+`scripts/validate-config.sh` (Compose, `.env` keys, `loadConfig()` and the sandbox
+policy, all with the release's own code; nothing changes if it fails) → pre-deploy
+backup → support services → migrations once → `app`, then `app-b`, each healthy before
+the next (zero downtime behind Traefik) → worker. Only release-tag images beyond the
+current, previous and one older are pruned.
+
 `scripts/rollback.sh` returns to `.deploy/previous_tag` (or `--to <tag>`):
 
 - Code only (default). Migrations are additive, so older code runs on a newer schema.
@@ -71,20 +83,9 @@ release's app and worker are started again and the deploy exits non-zero.
 
 ## Operations
 
-- Health: `GET /healthz` (process), `GET /readyz` (database + migrations current).
-- Logs: JSON lines, `docker compose -p avraxe logs -f app worker`.
-- Worker shutdown: the worker drains for 90 s; Compose waits 120 s before SIGKILL.
-  Interrupted work is released (not yet dispatched) or recovered by lease expiry.
-  A crashed worker is restarted by Docker (`unless-stopped`); a `docker kill` /
-  `docker stop` is a manual stop and is not.
-- Backups: the `backup` service writes a verified `pg_dump` every 6 h to
-  `/var/backups/avraxe`, kept 14 days. **Copies stay on the same host** — an off-host
-  destination still has to be chosen. Restore drill against the running stack:
-
-  ```
-  docker compose -p avraxe exec -T backup bash -c \
-    'ADMIN_URL="postgresql://avraxe:$(cat /run/secrets/postgres_password)@postgres:5432/postgres" BACKUP_DIR=/backups /scripts/restore-drill.sh'
-  ```
+Monitoring, self-healing, encrypted off-site backups, restore verification, disaster
+recovery and owner-token recovery: [OPERATIONS.md](OPERATIONS.md). Health endpoints:
+`GET /healthz` (process), `GET /readyz` (database + migrations current; 503 while draining).
 
 ## Risks to know
 

@@ -1,0 +1,12 @@
+[Unit]
+Description=Avraxe OS health monitor and self-healing (one run)
+After=docker.service
+Requires=docker.service
+
+[Service]
+Type=oneshot
+WorkingDirectory=__AVRAXE_DIR__
+ExecStart=__AVRAXE_DIR__/scripts/monitor.sh
+# 1 = warning, 2 = critical: reported in the status file and journal, not a unit failure.
+SuccessExitStatus=1 2
+Nice=10

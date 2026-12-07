@@ -1,0 +1,10 @@
+[Unit]
+Description=Run the Avraxe OS monitor every minute (also brings the stack back after a reboot)
+
+[Timer]
+OnBootSec=90s
+OnUnitActiveSec=60s
+AccuracySec=10s
+
+[Install]
+WantedBy=timers.target

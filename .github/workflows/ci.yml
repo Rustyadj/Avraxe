@@ -54,6 +54,12 @@ jobs:
         run: |
           docker run --rm -v /var/run/docker.sock:/var/run/docker.sock aquasec/trivy:latest image \
             --quiet --scanners vuln,secret --severity HIGH,CRITICAL --ignore-unfixed --exit-code 1 avraxe-os:ci
+      - name: Sandbox shell image builds, runs unprivileged and has no fixable HIGH/CRITICAL vulnerabilities
+        run: |
+          docker build -t avraxe-sandbox-shell:ci -f deploy/sandbox/shell.Dockerfile deploy/sandbox
+          test "$(docker run --rm --entrypoint id avraxe-sandbox-shell:ci -u)" = 10002
+          docker run --rm -v /var/run/docker.sock:/var/run/docker.sock aquasec/trivy:latest image \
+            --quiet --scanners vuln,secret --severity HIGH,CRITICAL --ignore-unfixed --exit-code 1 avraxe-sandbox-shell:ci
   stack:
     # The production path end to end: scripts/deploy.sh as root, loopback only.
     runs-on: ubuntu-latest
@@ -72,6 +78,8 @@ jobs:
           test "$(sudo stat -c '%u %a' secrets)" = "0 700"
           test "$(sudo stat -c '%u %a' secrets/database_url)" = "10001 400"
           test "$(sudo stat -c '%u %a' secrets/postgres_password)" = "0 400"
+          test "$(sudo stat -c '%u %a' secrets/sandbox_token)" = "10001 400"
+          test "$(sudo stat -c '%u %a' secrets/egress_key)" = "10001 400"
       - name: Authentication, then an idempotent redeploy
         run: |
           token="$(sudo docker compose -p "$AVRAXE_PROJECT" run --rm -T --no-deps migrate bootstrap --tenant ci --owner ci 2>/dev/null \
@@ -79,10 +87,41 @@ jobs:
           test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:3100/api/me)" = 401
           test "$(curl -s -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $token" http://127.0.0.1:3100/api/me)" = 200
           sudo --preserve-env=AVRAXE_PROJECT,AVRAXE_HOST_PORT,AVRAXE_IMAGE_TAG AVRAXE_BACKUP_DIR="$RUNNER_TEMP/backups" scripts/deploy.sh
-          sudo docker compose -p "$AVRAXE_PROJECT" logs --no-log-prefix migrate | grep -F '"ran":[]'
+          # Migrations are idempotent: a further run applies nothing.
+          sudo docker compose -p "$AVRAXE_PROJECT" run --rm --no-deps -T migrate | grep -F '"ran":[]'
+          test "$(curl -s -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $token" http://127.0.0.1:3100/api/me)" = 200
       - name: Restore drill inside the stack
         run: |
           sudo docker compose -p "$AVRAXE_PROJECT" exec -T backup bash -c \
             'ADMIN_URL="postgresql://avraxe:$(cat /run/secrets/postgres_password)@postgres:5432/postgres" BACKUP_DIR=/backups /scripts/restore-drill.sh'
+      - name: Execution sandbox isolation, policy and persistence
+        run: sudo docker compose -p "$AVRAXE_PROJECT" exec -T app node --experimental-strip-types --input-type=module - < test/e2e/sandbox-smoke.mjs
+      - name: Encrypted off-site copy comes back, decrypts and restores
+        run: |
+          mkdir -p "$RUNNER_TEMP/offsite"
+          sudo --preserve-env=AVRAXE_PROJECT,AVRAXE_HOST_PORT AVRAXE_BACKUP_DIR="$RUNNER_TEMP/backups" \
+            AVRAXE_OFFSITE_REMOTE="$RUNNER_TEMP/offsite" scripts/offsite.sh run
+          sudo ls "$RUNNER_TEMP/offsite/$AVRAXE_PROJECT" | grep -q '\.dump\.cms$'
+          ! sudo sh -c "grep -l PGDMP $RUNNER_TEMP/offsite/$AVRAXE_PROJECT/*.cms"
+      - name: Monitor reports healthy, then heals a stopped worker and a killed stack
+        run: |
+          sudo --preserve-env=AVRAXE_PROJECT,AVRAXE_HOST_PORT AVRAXE_BACKUP_DIR="$RUNNER_TEMP/backups" scripts/monitor.sh || test $? = 1
+          sudo docker compose -p "$AVRAXE_PROJECT" stop worker
+          sudo docker kill $(sudo docker compose -p "$AVRAXE_PROJECT" ps -q)
+          for i in $(seq 1 20); do
+            sudo --preserve-env=AVRAXE_PROJECT,AVRAXE_HOST_PORT AVRAXE_BACKUP_DIR="$RUNNER_TEMP/backups" scripts/monitor.sh >/dev/null && break
+            sleep 5
+          done
+          sudo --preserve-env=AVRAXE_PROJECT,AVRAXE_HOST_PORT AVRAXE_BACKUP_DIR="$RUNNER_TEMP/backups" scripts/monitor.sh
+      - name: Deploy a second release, then roll back to the first
+        run: |
+          sudo --preserve-env=AVRAXE_PROJECT,AVRAXE_HOST_PORT AVRAXE_IMAGE_TAG=ci2 AVRAXE_BACKUP_DIR="$RUNNER_TEMP/backups" scripts/deploy.sh
+          sudo --preserve-env=AVRAXE_PROJECT,AVRAXE_HOST_PORT AVRAXE_BACKUP_DIR="$RUNNER_TEMP/backups" scripts/rollback.sh
+          test "$(sudo docker inspect -f '{{.Config.Image}}' "$(sudo docker compose -p "$AVRAXE_PROJECT" ps -q app)")" = avraxe-os:ci
+          curl -fsS http://127.0.0.1:3100/readyz && curl -fsS http://127.0.0.1:3101/readyz
+      - name: Diagnostics never print credentials
+        run: |
+          sudo --preserve-env=AVRAXE_PROJECT,AVRAXE_HOST_PORT scripts/diagnose.sh > "$RUNNER_TEMP/diag.txt"
+          ! grep -F -f <(sudo cat secrets/postgres_password secrets/sandbox_token secrets/egress_key) "$RUNNER_TEMP/diag.txt"
       - if: failure()
         run: sudo docker compose -p "$AVRAXE_PROJECT" logs --tail 50
