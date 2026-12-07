@@ -53,34 +53,8 @@ export function repositoryResearchCapability(grants: Grant[], http: typeof fetch
     if (!grant) throw fault("authorization", "REPOSITORY_NOT_GRANTED", "The agent has no grant for this public repository collection");
     return grant;
   }
-  async function read(url: string, max: number, context: OperationContext): Promise<Buffer> {
-    const response = await http(url, { redirect: "error", signal: AbortSignal.any([context.signal, AbortSignal.timeout(6000)]) })
-      .catch(() => { throw fault("tool_unavailable", "PUBLIC_SOURCE_UNREACHABLE", "Public source could not be reached", true); });
-    if (!response.ok || !response.body) {
-      await response.body?.cancel();
-      if (response.status === 401 || (response.status === 403 && response.headers.get("x-ratelimit-remaining") !== "0")) {
-        throw fault("authorization", "PUBLIC_SOURCE_DENIED", "The public source rejected access");
-      }
-      const retryable = [403, 408, 429, 502, 503, 504].includes(response.status);
-      throw fault("tool_unavailable", "PUBLIC_SOURCE_HTTP_" + response.status, "The public source did not return usable content", retryable);
-    }
-    const reader = response.body.getReader();
-    const parts: Uint8Array[] = [];
-    let size = 0;
-    try {
-      for (;;) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        size += value.length;
-        if (size > max) throw fault("tool_unavailable", "PUBLIC_SOURCE_LIMIT", "Public source exceeded the read budget");
-        parts.push(value);
-      }
-      return Buffer.concat(parts);
-    } finally {
-      await reader.cancel().catch(() => {});
-      reader.releaseLock();
-    }
-  }
+
+  const read = (url: string, max: number, context: OperationContext) => readPublicGithub(url, max, context.signal, http);
 
   return {
     id: "research.repository.inspect",
@@ -142,4 +116,36 @@ export function repositoryResearchCapability(grants: Grant[], http: typeof fetch
       },
     },
   };
+}
+
+export async function readPublicGithub(url: string, max: number, signal: AbortSignal, http: typeof fetch = fetch): Promise<Buffer> {
+  const external = new URL(url);
+  if (external.protocol !== "https:" || !["api.github.com", "raw.githubusercontent.com"].includes(external.host) ||
+    external.username || external.password) throw badRequest("Invalid GitHub source URL");
+  const response = await http(url, { redirect: "error", signal: AbortSignal.any([signal, AbortSignal.timeout(6000)]) })
+    .catch(() => { throw fault("tool_unavailable", "PUBLIC_SOURCE_UNREACHABLE", "Public source could not be reached", true); });
+  if (!response.ok || !response.body) {
+    await response.body?.cancel();
+    if (response.status === 401 || (response.status === 403 && response.headers.get("x-ratelimit-remaining") !== "0")) {
+      throw fault("authorization", "PUBLIC_SOURCE_DENIED", "The public source rejected access");
+    }
+    const retryable = [403, 408, 429, 502, 503, 504].includes(response.status);
+    throw fault("tool_unavailable", "PUBLIC_SOURCE_HTTP_" + response.status, "The public source did not return usable content", retryable);
+  }
+  const reader = response.body.getReader();
+  const parts: Uint8Array[] = [];
+  let size = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      size += value.length;
+      if (size > max) throw fault("tool_unavailable", "PUBLIC_SOURCE_LIMIT", "Public source exceeded the read budget");
+      parts.push(value);
+    }
+    return Buffer.concat(parts);
+  } finally {
+    await reader.cancel().catch(() => {});
+    reader.releaseLock();
+  }
 }

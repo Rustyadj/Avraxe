@@ -6,6 +6,10 @@ import { captureCapability } from "./capture.ts";
 import { healthCapability, parseHealthTargets } from "./health.ts";
 import { parseRepositoryCollections, repositoryResearchCapability } from "./repository-research.ts";
 import { parseResearchCollections, researchCapability } from "./research.ts";
+import { SandboxClient } from "../sandbox/client.ts";
+import { browserPageCapability, parseBrowserPages } from "./browser-page.ts";
+import { githubSearch, parseGithubSearchGrants } from "./github-search.ts";
+import { artifactInspection } from "./artifact-inspection.ts";
 import { artifactCapability, workspaceCapability } from "./workspace.ts";
 import { CapabilityRegistry, OperationFailure, type OperationContext } from "./registry.ts";
 
@@ -19,7 +23,7 @@ const missingRecord = () => new OperationFailure({
 });
 const ready = async () => ({ available: true, reason: "The worker has this tenant-scoped database read" });
 
-export function createCapabilityRegistry(config?: { healthTargets?: string; researchCollections?: string; repositoryCollections?: string; workspace?: Parameters<typeof workspaceCapability>[0] | undefined }): CapabilityRegistry {
+export function createCapabilityRegistry(config?: { healthTargets?: string; researchCollections?: string; repositoryCollections?: string; githubSearchGrants?: string; browserPages?: string; workspace?: Parameters<typeof workspaceCapability>[0] | undefined }): CapabilityRegistry {
   const registry = new CapabilityRegistry().register({
     id: "memory.verify",
     description: "Find and independently verify an exact agent or organization memory, optionally at two historical instants",
@@ -108,11 +112,21 @@ export function createCapabilityRegistry(config?: { healthTargets?: string; rese
   registry.register(captureCapability);
   const targets = parseHealthTargets(config?.healthTargets);
   if (targets.length) registry.register(healthCapability(targets));
+  if (targets.some((target) => target.repair)) registry.register(healthCapability(targets, true));
+  const pages = parseBrowserPages(config?.browserPages);
+  if (pages.length && config?.workspace) registry.register(browserPageCapability(pages,
+    new SandboxClient({ url: config.workspace.url, token: config.workspace.token, timeoutMs: 5000, maxResponseBytes: 96_000 })));
+  const search = parseGithubSearchGrants(config?.githubSearchGrants);
+  if (search.length) registry.register(githubSearch(search));
   const repositories = parseRepositoryCollections(config?.repositoryCollections);
   if (repositories.length) registry.register(repositoryResearchCapability(repositories));
   const collections = parseResearchCollections(config?.researchCollections);
   if (collections.length) registry.register(researchCapability(collections));
   if (config?.workspace?.grants.length) registry.register(workspaceCapability(config.workspace));
-  if (config?.workspace?.artifactGrants?.length) registry.register(artifactCapability(config.workspace));
+  if (config?.workspace?.artifactGrants?.length) {
+    registry.register(artifactCapability(config.workspace));
+    registry.register(artifactInspection(config.workspace, "shell"));
+    registry.register(artifactInspection(config.workspace, "browser"));
+  }
   return registry;
 }

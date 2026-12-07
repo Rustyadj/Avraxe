@@ -62,6 +62,8 @@ async function main(argv: string[]) {
     healthTargets: process.env.AVRAXE_HEALTH_TARGETS,
     researchCollections: process.env.AVRAXE_RESEARCH_COLLECTIONS,
     repositoryCollections: process.env.AVRAXE_REPOSITORY_COLLECTIONS,
+    githubSearchGrants: process.env.AVRAXE_GITHUB_SEARCH_AGENT_GRANTS,
+    browserPages: process.env.AVRAXE_BROWSER_PAGE_GRANTS,
     workspace: workspaceOptions(process.env),
   });
   const embedder = config.embedding ? openAiCompatibleEmbedder(config.embedding) : null;

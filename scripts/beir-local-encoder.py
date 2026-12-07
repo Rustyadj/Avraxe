@@ -7,13 +7,12 @@ import sys
 from threading import Lock
 import time
 
-from fastembed import TextEmbedding
-
-MODEL = "BAAI/bge-small-en-v1.5"
+BGE = "BAAI/bge-small-en-v1.5"
+POTION = "minishlab/potion-base-8M"
 DATASETS = ("scifact", "trec-covid", "scidocs", "fiqa")
 
 
-def encode(model, root, size, output):
+def encode(infer, root, size, output):
     count = 0
     started = time.monotonic()
     with output.open("w", encoding="utf8") as target:
@@ -27,32 +26,32 @@ def encode(model, root, size, output):
                         continue
                     batch.append((f"{dataset}/{entry['_id']}", content))
                     count += 1
-                    if len(batch) < 32 and count < size:
+                    if len(batch) < 128 and count < size:
                         continue
-                    write_batch(model, batch, target)
+                    write_batch(infer, batch, target)
                     batch.clear()
                     if count % 1024 == 0 or count == size:
                         print(f"{count} vectors in {time.monotonic() - started:.1f}s", file=sys.stderr, flush=True)
                     if count == size:
                         return
-            write_batch(model, batch, target)
+            write_batch(infer, batch, target)
     raise ValueError(f"Requested {size} documents, found {count}")
 
 
-def write_batch(model, batch, target):
+def write_batch(infer, batch, target):
     if not batch:
         return
     # Avoid padding every document to the longest sequence in the batch.
     ordered = sorted(range(len(batch)), key=lambda i: len(batch[i][1]))
     vectors = [None] * len(batch)
-    for index, vector in zip(ordered, model.passage_embed([batch[i][1] for i in ordered], batch_size=8), strict=True):
+    for index, vector in zip(ordered, infer([batch[i][1] for i in ordered]), strict=True):
         vectors[index] = vector
     for (source, _), vector in zip(batch, vectors, strict=True):
         target.write(json.dumps({"source": source, "vector": [round(float(value), 7) for value in vector]},
                                 separators=(",", ":")) + "\n")
 
 
-def serve(model, port):
+def serve(name, infer, port):
     inference = Lock()
 
     class Handler(BaseHTTPRequestHandler):
@@ -62,16 +61,16 @@ def serve(model, port):
                 return
             try:
                 length = int(self.headers.get("Content-Length", "0"))
-                if not 0 < length <= 64_000:
+                if not 0 < length <= 300_000:
                     raise ValueError("request too large")
                 body = json.loads(self.rfile.read(length))
-                if body.get("model") != MODEL or not isinstance(body.get("input"), list):
+                if body.get("model") != name or not isinstance(body.get("input"), list):
                     raise ValueError("invalid input")
                 inputs = body["input"]
-                if not 0 < len(inputs) <= 32 or any(not isinstance(item, str) or len(item) > 5000 for item in inputs):
+                if not 0 < len(inputs) <= 128 or any(not isinstance(item, str) or len(item) > 5000 for item in inputs):
                     raise ValueError("invalid batch")
                 with inference:
-                    vectors = list(model.embed(inputs, batch_size=8))
+                    vectors = list(infer(inputs))
                 payload = json.dumps({"data": [{"index": idx, "embedding": vector.tolist()}
                                                 for idx, vector in enumerate(vectors)]}).encode()
             except (ValueError, TypeError) as error:
@@ -89,6 +88,7 @@ def serve(model, port):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--cache-dir", required=True)
+    parser.add_argument("--backend", choices=["bge", "potion"], default="bge")
     parser.add_argument("--threads", type=int, default=3)
     parser.add_argument("--max-tokens", type=int, default=96)
     subcommands = parser.add_subparsers(dest="command", required=True)
@@ -99,12 +99,30 @@ def main():
     server = subcommands.add_parser("serve")
     server.add_argument("port", type=int)
     args = parser.parse_args()
-    model = TextEmbedding(MODEL, cache_dir=args.cache_dir, threads=args.threads)
-    model.model.tokenizer.enable_truncation(max_length=args.max_tokens)
-    if args.command == "encode":
-        encode(model, args.directory, args.count, args.output)
+    if args.backend == "bge":
+        from fastembed import TextEmbedding
+        name = BGE
+        model = TextEmbedding(name, cache_dir=args.cache_dir, threads=args.threads)
+        model.model.tokenizer.enable_truncation(max_length=args.max_tokens)
+        form = model.passage_embed if args.command == "encode" else model.embed
+
+        def infer(inputs):
+            return form(inputs, batch_size=8)
     else:
-        serve(model, args.port)
+        from huggingface_hub import snapshot_download
+        from model2vec import StaticModel
+        name = POTION
+        location = snapshot_download(name, cache_dir=args.cache_dir,
+                                     allow_patterns=["model.safetensors", "tokenizer.json", "config.json", "modules.json"])
+        model = StaticModel.from_pretrained(location)
+
+        def infer(inputs):
+            return model.encode(inputs, batch_size=128, max_length=args.max_tokens, use_multiprocessing=False)
+
+    if args.command == "encode":
+        encode(infer, args.directory, args.count, args.output)
+    else:
+        serve(name, infer, args.port)
 
 
 if __name__ == "__main__":

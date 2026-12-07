@@ -15,7 +15,7 @@ import type { Embedder } from "../memory/embeddings.ts";
 import { readEvents } from "../events/outbox.ts";
 import { cancelTask, enqueueChat, getTask, listTasks, TERMINAL, type Task } from "../execution/tasks.ts";
 import { createCapabilityRegistry } from "../operations/capabilities.ts";
-import { assignOperation, enqueueOperation, operationDetails, promoteOperationProcedure, reauthorizeOperation, unfinishedOperations } from "../operations/kernel.ts";
+import { assignOperation, enqueueOperation, operationDetails, operationSchedules, pauseOperationSchedule, scheduleOperation, promoteOperationProcedure, reauthorizeOperation, unfinishedOperations } from "../operations/kernel.ts";
 import type { CapabilityRegistry } from "../operations/registry.ts";
 import type { RuntimeRegistry } from "../runtimes/runtime.ts";
 import { instant, object, text, uuid } from "../validate.ts";
@@ -185,6 +185,12 @@ export function createApp(deps: AppDeps): Server {
       const { task, created } = await enqueueOperation(db, capabilities, principal, params[0]!, await body());
       return ok(publicTask(task), created ? 202 : 200);
     } },
+    { method: "POST", pattern: new RegExp(`^/api/agents/${ID}/operation-schedules$`), handler: async ({ principal, params, body }) =>
+      ok(await scheduleOperation(db, capabilities, principal, params[0]!, await body()), 201) },
+    { method: "GET", pattern: new RegExp(`^/api/agents/${ID}/operation-schedules$`), handler: async ({ principal, params }) =>
+      ok(await operationSchedules(db, principal, params[0]!)) },
+    { method: "POST", pattern: new RegExp(`^/api/operation-schedules/${ID}/pause$`), handler: async ({ principal, params }) =>
+      ok(await pauseOperationSchedule(db, principal, params[0]!)) },
     { method: "GET", pattern: new RegExp(`^/api/agents/${ID}/operations/unfinished$`), handler: async ({ principal, params }) =>
       ok(await unfinishedOperations(db, principal, params[0]!)) },
     { method: "GET", pattern: new RegExp(`^/api/operations/${ID}$`), handler: async ({ principal, params }) =>

@@ -39,10 +39,13 @@ test("native stdio MCP clients can reconnect to a verified operation with the sa
     let taskId: unknown;
     try {
       assert.deepEqual((await a.listTools()).tools.map(({ name }) => name),
-        ["avraxe_capabilities", "avraxe_take_the_wheel", "avraxe_unfinished_operations", "avraxe_operation_status"]);
+        ["avraxe_capabilities", "avraxe_take_the_wheel", "avraxe_memory_recall", "avraxe_unfinished_operations", "avraxe_operation_status"]);
+      const recall = await a.callTool({ name: "avraxe_memory_recall", arguments: { query: "launch record" } });
+      assert.equal(recall.isError, undefined, JSON.stringify(recall));
+      assert.match(JSON.stringify(recall.structuredContent), /The launch record is approved/);
       const result = await a.callTool({ name: "avraxe_take_the_wheel", arguments: {
         objective: "Check the launch record", capability: "memory.verify",
-        parameters: { content: "The launch record is approved", source: "audit" }, idempotencyKey: "native-test",
+        parametersJson: JSON.stringify({ content: "The launch record is approved", source: "audit" }), idempotencyKey: "native-test",
       } });
       assert.equal(result.isError, undefined, JSON.stringify(result));
       const task = result.structuredContent as { id: string; operation_stage: string };

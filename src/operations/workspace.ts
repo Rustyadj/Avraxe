@@ -5,8 +5,13 @@ import { badRequest } from "../errors.ts";
 import { object, text, uuid } from "../validate.ts";
 import { OperationFailure, type Capability, type OperationContext } from "./registry.ts";
 
-type Grant = { tenantId: string; agentId: string; id: string; workspace: string; file: string };
-type BrokerOptions = { url: string; token: string; grants: Grant[]; artifactGrants?: Grant[] };
+export type WorkspaceGrant = { tenantId: string; agentId: string; id: string; workspace: string; file: string };
+type Grant = WorkspaceGrant;
+export type BrokerOptions = { url: string; token: string; grants: Grant[]; artifactGrants?: Grant[] };
+export function artifactWorkspace(grant: WorkspaceGrant): string {
+  return "art-" + createHash("sha256").update(JSON.stringify([grant.agentId, grant.workspace])).digest("hex").slice(0, 32);
+}
+
 const failure = (cause: "security" | "authorization" | "tool_unavailable" | "verification_failed", code: string, message: string, retryable = false) =>
   new OperationFailure({ cause, code, message, ...(retryable ? { retryable } : {}) });
 
@@ -30,7 +35,7 @@ function workspaceContract(config: BrokerOptions, grants: Grant[], writes: boole
   for (const grant of grants) {
     const index = key(grant.tenantId, grant.agentId, grant.id);
     if (allowed.has(index)) throw badRequest("Duplicate workspace grant");
-    const workspace = writes ? "art-" + createHash("sha256").update(key(grant.agentId, grant.workspace)).digest("hex").slice(0, 32) : grant.workspace;
+    const workspace = writes ? artifactWorkspace(grant) : grant.workspace;
     allowed.set(index, { ...grant, workspace });
   }
   function grantFor(parameters: Record<string, unknown>, { principal, agentId }: OperationContext) {
@@ -121,7 +126,7 @@ function workspaceContract(config: BrokerOptions, grants: Grant[], writes: boole
     const grant = grantFor(parameters, context);
     const session = await find(grant, context);
     if (!session) throw failure("tool_unavailable", "WORKSPACE_SESSION_MISSING", "The configured workspace has no active session for the agent");
-    return { grant, sessionId: sessionId(session.sessionId) };
+    return { grant, sessionId: brokerSessionId(session.sessionId) };
   }
 
   return {
@@ -190,7 +195,7 @@ function workspaceContract(config: BrokerOptions, grants: Grant[], writes: boole
             }));
           });
           if (!matches(session, grant)) throw failure("security", "BROKER_SESSION_SCOPE_MISMATCH", "The broker session scope did not match the grant");
-          return save(grant, sessionId(session.sessionId), String(parameters.content), context);
+          return save(grant, brokerSessionId(session.sessionId), String(parameters.content), context);
         },
       },
     ] : [{
@@ -209,7 +214,7 @@ function workspaceContract(config: BrokerOptions, grants: Grant[], writes: boole
       id: "broker-file-readback",
       async check(parameters, candidate, context) {
         const grant = grantFor(parameters, context);
-        const session = sessionId(candidate.sessionId);
+        const session = brokerSessionId(candidate.sessionId);
         const path = writes ? artifactPath(grant, context.operationId) : grant.file;
         const bytes = await readback(grant, session, path, context);
         const sha256 = createHash("sha256").update(bytes).digest("hex");
@@ -222,7 +227,7 @@ function workspaceContract(config: BrokerOptions, grants: Grant[], writes: boole
 }
 
 export function workspaceOptions(env: NodeJS.ProcessEnv): BrokerOptions | undefined {
-  if (!env.AVRAXE_WORKSPACE_READ_GRANTS && !env.AVRAXE_WORKSPACE_ARTIFACT_GRANTS) return;
+  if (!env.AVRAXE_WORKSPACE_READ_GRANTS && !env.AVRAXE_WORKSPACE_ARTIFACT_GRANTS && !env.AVRAXE_BROWSER_PAGE_GRANTS) return;
   const grants = parseGrants(env.AVRAXE_WORKSPACE_READ_GRANTS, false);
   const artifactGrants = parseGrants(env.AVRAXE_WORKSPACE_ARTIFACT_GRANTS, true);
   const token = (env.AVRAXE_SANDBOX_TOKEN_FILE ? readFileSync(env.AVRAXE_SANDBOX_TOKEN_FILE, "utf8") : env.AVRAXE_SANDBOX_TOKEN ?? "").trim();
@@ -230,8 +235,8 @@ export function workspaceOptions(env: NodeJS.ProcessEnv): BrokerOptions | undefi
 }
 
 
-function sessionId(value: unknown): string {
-  if (typeof value !== "string" || !/^[a-f0-9]{24}$/.test(value)) {
+export function brokerSessionId(value: unknown): string {
+  if (typeof value !== "string" || !/^(?:[a-f0-9]{24}|[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12})$/.test(value)) {
     throw failure("verification_failed", "BROKER_INVALID_SESSION_ID", "Broker returned an invalid session identifier");
   }
   return value;

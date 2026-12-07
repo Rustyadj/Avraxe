@@ -5,17 +5,17 @@ import { createHash, randomBytes } from "node:crypto";
 import { once } from "node:events";
 import { createServer, type Server } from "node:http";
 import { join } from "node:path";
-import { pathToFileURL } from "node:url";
+import { setTimeout as delay } from "node:timers/promises";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { createAgent, changeAgentModel } from "../src/agents/agents.ts";
 import { claimNext, recoverExpiredLeases } from "../src/execution/tasks.ts";
 import { Worker } from "../src/execution/worker.ts";
 import { createCapabilityRegistry } from "../src/operations/capabilities.ts";
-import { assignOperation, enqueueOperation, operationDetails, promoteOperationProcedure } from "../src/operations/kernel.ts";
+import { assignOperation, enqueueOperation, operationDetails, operationSchedules, pauseOperationSchedule, promoteOperationProcedure, scheduleOperation } from "../src/operations/kernel.ts";
 import { RuntimeRegistry } from "../src/runtimes/runtime.ts";
 import { tenant, testDatabase } from "../test/helpers.ts";
 
-const checkout = process.env.AVRAXE_BROKER_CHECKOUT;
-if (!checkout) throw new Error("Set AVRAXE_BROKER_CHECKOUT to a disposable checkout of the infrastructure broker");
+const checkout = process.env.AVRAXE_BROKER_CHECKOUT ?? fileURLToPath(new URL("../", import.meta.url));
 const load = (file: string) => import(pathToFileURL(join(checkout, "src/sandbox", file)).href);
 const [{ Broker }, { Docker }, { DEFAULT_POLICY }] = await Promise.all([load("broker.ts"), load("docker.ts"), load("policy.ts")]);
 const project = "avraxe-eval-" + randomBytes(6).toString("hex");
@@ -42,6 +42,9 @@ try {
   const pgvector = { owner: "pgvector", repository: "pgvector", revision: "2627c5ff775ae6d7aef0c430121ccf857842d2f2" };
   const registry = createCapabilityRegistry({
     workspace: { url, token, grants: [], artifactGrants: [target] },
+    browserPages: JSON.stringify([{ tenantId: principal.tenantId, agentId: agent.id,
+      target: "example", url: "https://www.iana.org/help/example-domains", selector: "h1" }]),
+    githubSearchGrants: JSON.stringify([{ tenantId: principal.tenantId, agentId: delegate.id, owner: "pgvector" }]),
     repositoryCollections: JSON.stringify([{ tenantId: principal.tenantId, agentId: delegate.id, id: "vector-docs",
       sources: [{ ...pgvector, directory: "src" }, pgvector, { ...pgvector, directory: "sql" }] }]),
   });
@@ -69,19 +72,6 @@ try {
   assert.equal(result.evidence?.facts.sha256, expected);
   const elapsed = performance.now() - start;
 
-  const sessionId = result.evidence!.facts.sessionId;
-  const filename = result.evidence!.facts.path;
-  assert.equal(typeof sessionId, "string");
-  assert.equal(typeof filename, "string");
-  const check = await fetch(`${url}/v1/sessions/${sessionId}/exec`, {
-    method: "POST", headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
-    body: JSON.stringify({ tenantId: principal.tenantId, argv: ["/usr/bin/sha256sum", `/workspace/${filename}`], timeoutMs: 2000, maxOutputBytes: 1024 }),
-  });
-  const shell = await check.json();
-  assert.ok(check.ok);
-  assert.equal(shell.exitCode, 0);
-  assert.equal(shell.stdout.split(/\s+/)[0], expected);
-
   const procedure = await promoteOperationProcedure(db, principal, task.id);
   const followup = await enqueueOperation(db, registry, principal, delegate.id, {
     capability: "memory.capture", objective: "Record handoff after verified file creation", mode: "take_the_wheel",
@@ -95,42 +85,69 @@ try {
   assert.equal(secondResult.task.operation_stage, "VERIFIED_COMPLETE", JSON.stringify(secondResult.history));
   assert.equal(secondResult.history.find(({ event }) => event === "attempt_started")?.approach, result.evidence?.approach);
 
+  const search = await enqueueOperation(db, registry, principal, delegate.id, {
+    capability: "web.github.search", objective: "Discover the upstream pgvector repository", mode: "take_the_wheel",
+    parameters: { owner: "pgvector", query: "pgvector" }, dependsOn: [followup.task.id],
+  });
   const { task: research } = await enqueueOperation(db, registry, principal, delegate.id, {
     capability: "research.repository.inspect", objective: "Determine the default nearest-neighbor search behavior",
-    mode: "take_the_wheel", dependsOn: [followup.task.id], parameters: { collection: "vector-docs",
+    mode: "take_the_wheel", dependsOn: [search.task.id], parameters: { collection: "vector-docs",
       query: "pgvector readme nearest neighbor", quote: "By default, pgvector performs exact nearest neighbor search" },
   });
   while (await successor.tick()) await successor.drain();
+  const discovery = await operationDetails(db, principal, search.task.id);
+  assert.equal(discovery.evidence?.facts.repository, "pgvector/pgvector", JSON.stringify(discovery.history));
   const finding = await operationDetails(db, principal, research.id);
   assert.equal(finding.task.operation_stage, "VERIFIED_COMPLETE", JSON.stringify(finding.history));
   assert.equal(finding.evidence?.verifier, "canonical-git-blob");
   assert.equal(finding.history.find(({ event }) => event === "attempt_failed")?.detail.code, "REPOSITORY_EVIDENCE_NOT_FOUND");
 
-  // Exercise the existing broker browser transport on an application fixture.
-  // This scenario deliberately exercises the broker directly, outside the kernel.
-  const browserSession = await broker.createSession({
-    tenantId: principal.tenantId, agentId: agent.id, workspace: "browser-fixture", profile: "browser", network: "none", ttlSeconds: 300,
+  // The broker still knows this session, but its disposable container has stopped.
+  // The kernel must learn from the actual command error and use another tool.
+  const priorSession = String(result.evidence!.facts.sessionId);
+  const container = execFileSync("docker", ["ps", "-q", "--filter", `label=avraxe.sandbox.project=${project}`,
+    "--filter", `label=avraxe.sandbox.session=${priorSession}`], { encoding: "utf8" }).trim();
+  assert.match(container, /^[a-f0-9]{12}$/);
+  execFileSync("docker", ["stop", container]);
+
+  const inspect = async (tool: "shell" | "browser") => {
+    const { task: inspection } = await enqueueOperation(db, registry, principal, agent.id, {
+      mode: "take_the_wheel", objective: `Independently inspect the artifact with ${tool}`,
+      capability: `workspace.${tool}.inspect`, parameters: { target: "report", artifactOperationId: task.id }, dependsOn: [task.id],
+    });
+    while (await successor.tick()) await successor.drain();
+    const view = await operationDetails(db, principal, inspection.id);
+    assert.equal(view.task.operation_stage, "VERIFIED_COMPLETE", JSON.stringify(view.history));
+    assert.equal(view.evidence?.verifier, "independent-broker-artifact-read");
+    assert.equal(view.evidence?.facts.sha256, expected);
+    assert.equal(typeof view.evidence?.facts.auditId, "string");
+    return view;
+  };
+  const shellInspection = await inspect("shell");
+  const browserInspection = await inspect("browser");
+  assert.equal(shellInspection.history.filter(({ event }) => event === "approach_researched").length, 3);
+  assert.equal(shellInspection.history.filter(({ event }) => event === "attempt_started").length, 2);
+  assert.equal(shellInspection.evidence?.approach, "fresh-alternate-tool");
+
+  const publicPage = await enqueueOperation(db, registry, principal, agent.id, {
+    capability: "web.browser.quote", objective: "Navigate the public example page and verify the heading",
+    mode: "take_the_wheel", parameters: { target: "example", quote: "Example Domains" }, dependsOn: [task.id],
   });
-  const browserSource = `
-    import { chromium } from "playwright";
-    const browser = await chromium.launch({ args: ["--no-sandbox"] });
-    try {
-      const page = await browser.newPage();
-      await page.setContent('<form><label>Project <input required></label><button>Save</button></form><output></output>' +
-        '<script>document.querySelector("form").onsubmit = e => { e.preventDefault(); document.querySelector("output").textContent = e.target.querySelector("input").value; };</script>');
-      await page.getByLabel("Project").fill("Broker acceptance");
-      await page.getByRole("button", { name: "Save" }).click();
-      console.log(await page.locator("output").textContent());
-    } finally { await browser.close(); }
-  `;
-  const browserReply = await fetch(`${url}/v1/sessions/${browserSession.sessionId}/exec`, {
-    method: "POST", headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
-    body: JSON.stringify({ tenantId: principal.tenantId, argv: ["/usr/bin/node", "--input-type=module", "-e", browserSource],
-      timeoutMs: 12000, maxOutputBytes: 4096 }),
+  while (await successor.tick()) await successor.drain();
+  const publicPageResult = await operationDetails(db, principal, publicPage.task.id);
+  assert.equal(publicPageResult.evidence?.verifier, "fresh-public-source-read", JSON.stringify(publicPageResult.history));
+
+  const scheduled = await scheduleOperation(db, registry, principal, delegate.id, {
+    capability: "memory.verify", objective: "Proactively verify the historical handoff",
+    mode: "take_the_wheel", intervalSeconds: 60, idempotencyKey: "monitor-handoff",
+    parameters: { content: "The artifact passed broker verification", source: "evaluation" },
   });
-  const browserResult = await browserReply.json();
-  assert.ok(browserReply.ok && browserResult.exitCode === 0, JSON.stringify(browserResult));
-  assert.equal(browserResult.stdout.trim(), "Broker acceptance");
+  while (await successor.tick()) await successor.drain();
+  const recurrence = (await operationSchedules(db, principal, delegate.id)).find((item) => item.id === scheduled.id);
+  assert.ok(recurrence?.last_task_id);
+  const scheduledTask = await operationDetails(db, principal, recurrence.last_task_id);
+  assert.equal(scheduledTask.task.operation_stage, "VERIFIED_COMPLETE", JSON.stringify(scheduledTask.history));
+  await pauseOperationSchedule(db, principal, scheduled.id);
 
   const failedService = createServer((req, res) => {
     if (req.url === "/liveness") return res.writeHead(204).end();
@@ -162,9 +179,67 @@ try {
     await new Promise<void>((resolve) => failedService.close(() => resolve()));
   }
 
-  console.log(JSON.stringify({ operations: { completed: 4, submitted: 5, independentlyVerified: 4, correctlyRejected: 1 },
+  const isolatedService = project + "-service";
+  const fixture = String.raw`
+    const {createServer} = require("node:http");
+    const {readFileSync, writeFileSync, renameSync} = require("node:fs");
+    const config = "/tmp/application-state";
+    writeFileSync(config, "broken");
+    createServer((req, res) => {
+      if (req.method === "HEAD" && req.url === "/liveness") return res.writeHead(204).end();
+      const healthy = readFileSync(config, "utf8") === "ready";
+      if (req.method === "GET" && req.url === "/acceptance") return res.writeHead(200, {"content-type":"application/json"}).end(JSON.stringify({ok:healthy}));
+      if (req.method === "GET" && ["/status", "/readiness"].includes(req.url)) return res.writeHead(healthy ? 204 : 503).end();
+      if (req.method === "POST" && /^[a-f0-9-]{36}$/.test(req.headers["idempotency-key"] ?? "")) {
+        if (req.url === "/restore") return res.writeHead(503).end();
+        if (req.url === "/reconcile") {
+          if (!healthy) { writeFileSync(config + ".new", "ready"); renameSync(config + ".new", config); }
+          return res.writeHead(204).end();
+        }
+      }
+      res.writeHead(404).end();
+    }).listen(18080, "0.0.0.0");
+  `;
+  execFileSync("docker", ["run", "-d", "--rm", "--pull=never", "--name", isolatedService,
+    "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--read-only", "--user", "10002:10002",
+    "--memory", "128m", "--tmpfs", "/tmp:rw,nosuid,nodev,size=2m", "-p", "127.0.0.1::18080",
+    process.env.AVRAXE_REPAIR_FIXTURE_IMAGE ?? "node:22-bookworm-slim", "node", "-e", fixture], { encoding: "utf8" });
+  let repairEvidence;
+  let repairAttempts;
+  try {
+    const serviceUrl = "http://" + execFileSync("docker", ["port", isolatedService, "18080/tcp"], { encoding: "utf8" }).trim();
+    for (let attempt = 0; attempt < 20; attempt++) {
+      const readiness = await fetch(serviceUrl + "/readiness").catch(() => null);
+      if (readiness?.status === 503) break;
+      if (attempt === 19) throw new Error("The isolated broken service did not start");
+      await delay(150);
+    }
+    const repairRegistry = createCapabilityRegistry({ healthTargets: JSON.stringify([{
+      tenantId: principal.tenantId, agentId: delegate.id, id: "repair-fixture", liveness: serviceUrl + "/liveness",
+      readiness: serviceUrl + "/readiness", status: serviceUrl + "/status", acceptance: serviceUrl + "/acceptance",
+      repair: { restore: serviceUrl + "/restore", reconcile: serviceUrl + "/reconcile" },
+    }]) });
+    const repair = await enqueueOperation(db, repairRegistry, principal, delegate.id, {
+      mode: "take_the_wheel", capability: "http.repair", objective: "Restore configuration in the deliberately broken disposable service",
+      parameters: { target: "repair-fixture" },
+    });
+    const repairWorker = new Worker({ ...options, capabilities: repairRegistry, workerId: "repair-worker" });
+    while (await repairWorker.tick()) await repairWorker.drain();
+    const repaired = await operationDetails(db, principal, repair.task.id);
+    assert.equal(repaired.task.operation_stage, "VERIFIED_COMPLETE", JSON.stringify(repaired.history));
+    assert.equal(repaired.evidence?.approach, "reconcile");
+    assert.equal((await fetch(serviceUrl + "/readiness")).status, 204);
+    repairEvidence = repaired.evidence;
+    repairAttempts = repaired.history.filter(({ event }) => event === "attempt_started").map(({ approach }) => approach);
+    assert.deepEqual(repairAttempts, ["confirm-existing-health", "restore", "reconcile"]);
+  } finally {
+    execFileSync("docker", ["rm", "-f", isolatedService], { encoding: "utf8" });
+  }
+
+  console.log(JSON.stringify({ operations: { completed: 10, submitted: 11, independentlyVerified: 10, correctlyRejected: 1 },
     interruptedClaims: { recovered: 1, total: 1 }, elapsedMsToFirstArtifact: Math.round(elapsed),
-    shellVerification: true, browserStepsVerified: 2, unhealthyServiceFailureCodes: diagnostic, repositoryVerifier: finding.evidence?.verifier, procedureId: procedure.id, followupStrategy: secondResult.evidence?.approach,
+    repairEvidence, repairAttempts, shellVerification: shellInspection.evidence, browserVerification: browserInspection.evidence, unhealthyServiceFailureCodes: diagnostic, repositoryVerifier: finding.evidence?.verifier, searchVerifier: discovery.evidence?.verifier,
+    recurrenceVerifier: scheduledTask.evidence?.verifier, publicBrowserVerifier: publicPageResult.evidence?.verifier, procedureId: procedure.id, followupStrategy: secondResult.evidence?.approach,
     runtimeIdentityPersistedAcrossModelChange: result.task.agent_id === agent.id }, null, 2));
 } finally {
   await new Promise<void>((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));

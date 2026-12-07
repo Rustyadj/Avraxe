@@ -12,7 +12,7 @@ import { observe } from "../src/memory/memory.ts";
 import { createCapabilityRegistry } from "../src/operations/capabilities.ts";
 import { parseResearchCollections, researchCapability } from "../src/operations/research.ts";
 import { parseRepositoryCollections, repositoryResearchCapability } from "../src/operations/repository-research.ts";
-import { assignOperation, enqueueOperation, operationDetails, runOperation } from "../src/operations/kernel.ts";
+import { assignOperation, dispatchDueOperation, operationSchedules, pauseOperationSchedule, scheduleOperation, enqueueOperation, operationDetails, runOperation } from "../src/operations/kernel.ts";
 import { CapabilityRegistry, OperationFailure, type Approach } from "../src/operations/registry.ts";
 import { RuntimeRegistry } from "../src/runtimes/runtime.ts";
 import { tenant, testDatabase } from "./helpers.ts";
@@ -516,4 +516,25 @@ test("repository research discovers a scoped file and verifies its canonical Git
   assert.equal(completed.evidence?.facts.blob, sha);
   assert.deepEqual(calls.map((url) => new URL(url).hostname),
     ["api.github.com", "api.github.com", "raw.githubusercontent.com", "api.github.com"]);
+});
+
+test("a durable recurring grant dispatches one verified task across competing workers and honors pause", async () => {
+  const { principal } = await tenant(db);
+  const agent = await createAgent(db, principal, { name: "Recurring worker", role: "operator" });
+  const registry = fixtureRegistry([async () => ({ inspected: true })], async () => ({ verified: true }));
+  const recurring = { capability: "fixture", objective: "Recheck known work", mode: "take_the_wheel",
+    parameters: {}, intervalSeconds: 60, idempotencyKey: "recurring-fixture" };
+  const scheduled = await scheduleOperation(db, registry, principal, agent.id, recurring);
+  assert.equal((await scheduleOperation(db, registry, principal, agent.id, recurring)).id, scheduled.id);
+  await assert.rejects(scheduleOperation(db, registry, { ...principal, role: "operator" }, agent.id, recurring), { status: 403 });
+  await Promise.all([dispatchDueOperation(db, registry), dispatchDueOperation(db, registry)]);
+  await db.query("UPDATE operation_schedules SET next_run_at = now() WHERE id = $1", [scheduled.id]);
+  await dispatchDueOperation(db, registry);
+  assert.equal(Number((await db.query("SELECT count(*) AS n FROM tasks WHERE agent_id = $1", [agent.id])).rows[0].n), 1);
+  await pauseOperationSchedule(db, principal, scheduled.id);
+  await run(registry);
+  const recorded = (await operationSchedules(db, principal, agent.id))[0];
+  assert.ok(recorded?.last_task_id);
+  assert.equal((await operationDetails(db, principal, recorded.last_task_id)).task.operation_stage, "VERIFIED_COMPLETE");
+  assert.equal(Number((await db.query("SELECT count(*) AS n FROM tasks WHERE agent_id = $1", [agent.id])).rows[0].n), 1);
 });

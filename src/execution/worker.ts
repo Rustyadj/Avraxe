@@ -7,8 +7,8 @@ import { assembleContext, DEFAULT_CONTEXT_TOKEN_BUDGET } from "../lib/neural-eng
 import type { Embedder } from "../memory/embeddings.ts";
 import { backfillEmbeddings, recall, type RetrievalProfile } from "../memory/retrieval.ts";
 import { createCapabilityRegistry } from "../operations/capabilities.ts";
-import { runOperation } from "../operations/kernel.ts";
-import type { CapabilityRegistry } from "../operations/registry.ts";
+import { dispatchDueOperation, runOperation } from "../operations/kernel.ts";
+import { classifyFailure, type CapabilityRegistry } from "../operations/registry.ts";
 import { RuntimeError, type RuntimeRegistry } from "../runtimes/runtime.ts";
 import {
   claimNext,
@@ -123,6 +123,8 @@ export class Worker {
 
   /** Claim one task and start it. Resolves once claimed, not when finished. */
   async tick(): Promise<boolean> {
+    await dispatchDueOperation(this.#o.db, this.#o.capabilities).catch((error) => this.#o.log("operation schedule dispatch failed",
+      { code: classifyFailure(error).code }));
     const task = await claimNext(this.#o.db, this.#o.workerId, this.#o.leaseMs);
     if (!task) return false;
     const abort = new AbortController();

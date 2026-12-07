@@ -18,8 +18,10 @@ if (profiles.some((profile) => !["lexical", "balanced", "semantic-first", "dense
   (profiles.some((profile) => profile !== "lexical") && (!url || !vectorsPath)) || Boolean(url) !== Boolean(vectorsPath)) {
   throw new Error("Provide a vector file and a matching embedding URL for semantic profiles");
 }
-const model = "BAAI/bge-small-en-v1.5";
-const vectorD = 384;
+const model = process.env.AVRAXE_BEIR_EMBEDDING_MODEL ?? "BAAI/bge-small-en-v1.5";
+const vectorD = Number(process.env.AVRAXE_BEIR_VECTOR_DIMENSIONS ?? 384);
+const prefix = process.env.AVRAXE_BEIR_QUERY_PREFIX ?? "Represent this sentence for searching relevant passages: ";
+if (!Number.isSafeInteger(vectorD) || vectorD < 1 || vectorD > 16000) throw new Error("Invalid vector dimensions");
 const sizes = (process.env.AVRAXE_BEIR_SIZES ?? "25000,100000,250000").split(",").map(Number);
 if (!dir || sizes.some((n, i) => !Number.isSafeInteger(n) || n < 5_183 || n > 250_000 || (i > 0 && n <= sizes[i - 1]!))) {
   throw new Error("Set AVRAXE_BEIR_DIR to the extracted datasets and choose ascending sizes from 5183 to 250000");
@@ -105,7 +107,7 @@ try {
       for (const profile of profiles) {
         const embedder = profile === "lexical" ? null : openAiCompatibleEmbedder({
           url: url!, model, apiKey: "loopback-benchmark",
-          queryPrefix: "Represent this sentence for searching relevant passages: ",
+          queryPrefix: prefix,
         });
         const measurements: { elapsed: number; recall5: number; recall10: number; rr: number; semantic: boolean }[] = [];
         // Batches of four model concurrent query traffic. No result caching or repeated timed runs.

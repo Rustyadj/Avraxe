@@ -1,6 +1,7 @@
 import type { Db, Queryable } from "../db/pool.ts";
 import { AppError } from "../errors.ts";
 import { RuntimeDeclined, RuntimeError } from "../runtimes/runtime.ts";
+import { SandboxError } from "../sandbox/client.ts";
 import type { Principal } from "../identity/principals.ts";
 
 export type FailureCause = "missing_knowledge" | "technical" | "tool_unavailable" | "insufficient_context"
@@ -22,6 +23,10 @@ export class OperationFailure extends Error {
 
 export function classifyFailure(error: unknown): Failure {
   if (error instanceof OperationFailure) return error.failure;
+  if (error instanceof SandboxError) return { cause: error.failureCause,
+    code: /^[A-Z0-9_]{3,40}$/.test(error.code) ? error.code : "BROKER_FAILURE",
+    message: "The sandbox broker could not complete the operation",
+    retryable: [0, 408, 429, 502, 503, 504].includes(error.status) };
   if (error instanceof RuntimeDeclined) return { cause: "security", code: "PROVIDER_REFUSAL", message: error.message };
   if (error instanceof RuntimeError) {
     if (error.status === 401 || error.status === 403) {

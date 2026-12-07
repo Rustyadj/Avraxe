@@ -1,3 +1,4 @@
+import { withTransaction } from "../db/pool.ts";
 import { badRequest } from "../errors.ts";
 import { object, text, uuid } from "../validate.ts";
 import { OperationFailure, type Capability, type OperationContext } from "./registry.ts";
@@ -11,6 +12,7 @@ type HealthTarget = {
   status: URL;
   acceptance: URL;
   field: string;
+  repair?: { restore: URL; reconcile: URL };
 };
 
 function endpoint(value: unknown): URL {
@@ -40,7 +42,16 @@ export function parseHealthTargets(config: string | undefined): HealthTarget[] {
     const readiness = endpoint(entry.readiness);
     const status = endpoint(entry.status);
     if (new Set([liveness.href, readiness.href, status.href]).size !== 3) throw badRequest("Provide three distinct probe URLs");
-    return { tenantId, agentId, id, liveness, readiness, status, acceptance: endpoint(entry.acceptance), field };
+    const acceptance = endpoint(entry.acceptance);
+    if (entry.repair === undefined) return { tenantId, agentId, id, liveness, readiness, status, acceptance, field };
+    const repair = object(entry.repair);
+    const restore = endpoint(repair.restore);
+    const reconcile = endpoint(repair.reconcile);
+    if (restore.origin !== acceptance.origin || reconcile.origin !== acceptance.origin ||
+      new Set([restore.href, reconcile.href, acceptance.href, readiness.href, liveness.href, status.href]).size !== 6) {
+      throw badRequest("Repair requires distinct control endpoints on the acceptance origin");
+    }
+    return { tenantId, agentId, id, liveness, readiness, status, acceptance, field, repair: { restore, reconcile } };
   });
 }
 
@@ -50,10 +61,10 @@ function failed(status: number): OperationFailure {
     code: "PROBE_HTTP_" + status, message: `The configured endpoint returned HTTP ${status}` });
 }
 
-async function get(url: URL, signal: AbortSignal, method = "GET"): Promise<Response> {
+async function get(url: URL, signal: AbortSignal, method = "GET", requestKey?: string): Promise<Response> {
   try {
     return await fetch(url, {
-      method, redirect: "error", headers: { "cache-control": "no-cache" },
+      method, redirect: "error", headers: { "cache-control": "no-cache", ...(requestKey ? { "idempotency-key": requestKey } : {}) },
       signal: AbortSignal.any([signal, AbortSignal.timeout(5000)]),
     });
   } catch {
@@ -81,7 +92,23 @@ async function readSmallJson(response: Response): Promise<unknown> {
   }
 }
 
-export function healthCapability(targets: HealthTarget[]): Capability {
+async function assertHealth(target: HealthTarget, signal: AbortSignal) {
+  const response = await get(target.acceptance, signal);
+  if (!response.ok) {
+    await response.body?.cancel();
+    throw failed(response.status);
+  }
+  const payload = await readSmallJson(response).catch(() => null);
+  if (!payload || typeof payload !== "object" || Array.isArray(payload)
+    || !Object.hasOwn(payload, target.field) || (payload as Record<string, unknown>)[target.field] !== true) {
+    throw new OperationFailure({ cause: "verification_failed", code: "HEALTH_ASSERTION_FAILED",
+      message: "The independent health endpoint did not return the required true field" });
+  }
+  return { target: target.id, status: response.status, field: target.field, value: true };
+}
+
+export function healthCapability(targets: HealthTarget[], repairs = false): Capability {
+  if (repairs) targets = targets.filter((target) => target.repair);
   const allowed = new Map(targets.map((target) => [JSON.stringify([target.tenantId, target.agentId, target.id]), target]));
   const lookup = (parameters: Record<string, unknown>, context: OperationContext) => {
     const target = allowed.get(JSON.stringify([context.principal.tenantId, context.agentId, parameters.target]));
@@ -94,14 +121,50 @@ export function healthCapability(targets: HealthTarget[]): Capability {
     { key: "status", method: "GET", description: "Read the separately configured service status endpoint" },
   ] as const;
   return {
-    id: "http.health",
-    description: "Probe an explicitly granted service and independently verify its health response",
+    id: repairs ? "http.repair" : "http.health",
+    description: repairs ? "Recover a granted service through its fixed idempotent control endpoints and independently verify health"
+      : "Probe an explicitly granted service and independently verify its health response",
     eligible: (parameters, principal) => allowed.has(JSON.stringify([principal.tenantId, principal.agentId, parameters.target])),
     visible: (principal) => targets.some((target) => target.tenantId === principal.tenantId && (!principal.agentId || target.agentId === principal.agentId)),
     validate(parameters) {
       return { target: text(parameters.target, "target", 100) };
     },
-    approaches: approaches.map(({ key, method, description }) => ({
+    approaches: repairs ? [
+      {
+        id: "confirm-existing-health",
+        description: "Read the acceptance endpoint before attempting any action",
+        async research(parameters, context) {
+          lookup(parameters, context);
+          return { available: true, reason: "There is an independent acceptance endpoint to inspect" };
+        },
+        async execute(parameters, context) {
+          return assertHealth(lookup(parameters, context), context.signal);
+        },
+      },
+      ...(["restore", "reconcile"] as const).map((key) => ({
+        id: key,
+        description: `Invoke the separately granted idempotent ${key} endpoint when health is degraded`,
+        async research(parameters: Record<string, unknown>, context: OperationContext) {
+          lookup(parameters, context);
+          return { available: true, reason: "The service has an explicit grant for this repair endpoint" };
+        },
+        async execute(parameters: Record<string, unknown>, context: OperationContext) {
+          const target = lookup(parameters, context);
+          try { return await assertHealth(target, context.signal); }
+          catch (error) {
+            if (!(error instanceof OperationFailure) || !["HEALTH_ASSERTION_FAILED", "PROBE_HTTP_500",
+              "PROBE_HTTP_502", "PROBE_HTTP_503"].includes(error.failure.code)) throw error;
+          }
+          return withTransaction(context.db, async (tx) => {
+            await context.authorizeWrite(tx);
+            const response = await get(target.repair![key], context.signal, "POST", context.operationId);
+            await response.body?.cancel();
+            if (!response.ok) throw failed(response.status);
+            return { dispatched: key };
+          });
+        },
+      })),
+    ] : approaches.map(({ key, method, description }) => ({
       id: key,
       description,
       async research(parameters, context) {
@@ -118,19 +181,7 @@ export function healthCapability(targets: HealthTarget[]): Capability {
     verifier: {
       id: "independent-health-assertion",
       async check(parameters, _candidate, context) {
-        const target = lookup(parameters, context);
-        const response = await get(target.acceptance, context.signal);
-        if (!response.ok) {
-          await response.body?.cancel();
-          throw failed(response.status);
-        }
-        const payload = await readSmallJson(response).catch(() => null);
-        if (!payload || typeof payload !== "object" || Array.isArray(payload)
-          || !Object.hasOwn(payload, target.field) || (payload as Record<string, unknown>)[target.field] !== true) {
-          throw new OperationFailure({ cause: "verification_failed", code: "HEALTH_ASSERTION_FAILED",
-            message: "The independent health endpoint did not return the required true field" });
-        }
-        return { passed: true, facts: { target: target.id, status: response.status, field: target.field, value: true } };
+        return { passed: true, facts: await assertHealth(lookup(parameters, context), context.signal) };
       },
     },
   };
