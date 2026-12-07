@@ -1,3 +1,4 @@
+import { claimObjective, createObjective, objectiveDetails, objectiveInbox, reportObjectiveProgress, submitObjectivePlan } from "../intelligence/objectives.ts";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { readFile } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
@@ -191,6 +192,18 @@ export function createApp(deps: AppDeps): Server {
       ok(await operationSchedules(db, principal, params[0]!)) },
     { method: "POST", pattern: new RegExp(`^/api/operation-schedules/${ID}/pause$`), handler: async ({ principal, params }) =>
       ok(await pauseOperationSchedule(db, principal, params[0]!)) },
+    { method: "POST", pattern: new RegExp(`^/api/agents/${ID}/objectives$`), handler: async ({ principal, params, body }) =>
+      ok(await createObjective(db, capabilities, principal, params[0]!, await body()), 201) },
+    { method: "GET", pattern: /^\/api\/objectives$/, handler: async ({ principal }) =>
+      ok(await objectiveInbox(db, principal)) },
+    { method: "GET", pattern: new RegExp(`^/api/objectives/${ID}$`), handler: async ({ principal, params }) =>
+      ok(await objectiveDetails(db, principal, params[0]!)) },
+    { method: "POST", pattern: new RegExp(`^/api/objectives/${ID}/claim$`), handler: async ({ principal, params }) =>
+      ok(await claimObjective(db, principal, params[0]!)) },
+    { method: "POST", pattern: new RegExp(`^/api/objectives/${ID}/progress$`), handler: async ({ principal, params, body }) =>
+      ok(await reportObjectiveProgress(db, principal, params[0]!, await body())) },
+    { method: "POST", pattern: new RegExp(`^/api/objectives/${ID}/plan$`), handler: async ({ principal, params, body }) =>
+      ok(await submitObjectivePlan(db, capabilities, principal, params[0]!, await body()), 202) },
     { method: "GET", pattern: new RegExp(`^/api/agents/${ID}/operations/unfinished$`), handler: async ({ principal, params }) =>
       ok(await unfinishedOperations(db, principal, params[0]!)) },
     { method: "GET", pattern: new RegExp(`^/api/operations/${ID}$`), handler: async ({ principal, params }) =>

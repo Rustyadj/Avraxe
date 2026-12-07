@@ -48,6 +48,43 @@ const tools: Tool[] = [
     annotations: { readOnlyHint: true },
   },
   {
+    name: "avraxe_objective_inbox",
+    description: "Discover assigned objectives and resumable or interrupted planning sessions.",
+    inputSchema: { type: "object", additionalProperties: false },
+    annotations: { readOnlyHint: true },
+  },
+  {
+    name: "avraxe_objective_status",
+    description: "Inspect the objective, recorded progress, failure causes, and verified task references.",
+    inputSchema: { type: "object", properties: { objectiveId: { type: "string", format: "uuid" } },
+      required: ["objectiveId"], additionalProperties: false },
+    annotations: { readOnlyHint: true },
+  },
+  {
+    name: "avraxe_claim_objective",
+    description: "Acquire a short-lived planning lease and receive the objective and prior step outcomes.",
+    inputSchema: { type: "object", properties: { objectiveId: { type: "string", format: "uuid" } },
+      required: ["objectiveId"], additionalProperties: false },
+    annotations: { readOnlyHint: false, destructiveHint: false },
+  },
+  {
+    name: "avraxe_objective_progress",
+    description: "Record a research or progress note and refresh a live planning lease.",
+    inputSchema: { type: "object", properties: { objectiveId: { type: "string", format: "uuid" },
+      leaseToken: { type: "string", format: "uuid" }, note: { type: "string", maxLength: 1000 } },
+      required: ["objectiveId", "leaseToken", "note"], additionalProperties: false },
+    annotations: { readOnlyHint: false, destructiveHint: false },
+  },
+  {
+    name: "avraxe_submit_objective_plan",
+    description: "Commit an authorized plan. Each step is a key, objective, capability, parameters and optional dependsOn array of earlier step keys. Pass the array as JSON. The kernel selects eligible execution agents and independently verifies the goal.",
+    inputSchema: { type: "object", properties: { objectiveId: { type: "string", format: "uuid" },
+      leaseToken: { type: "string", format: "uuid" }, rationale: { type: "string", maxLength: 2000 },
+      stepsJson: { type: "string", maxLength: 32000 } },
+      required: ["objectiveId", "leaseToken", "rationale", "stepsJson"], additionalProperties: false },
+    annotations: { readOnlyHint: false, destructiveHint: false },
+  },
+  {
     name: "avraxe_operation_status",
     description: "Read the operation's persisted phase, recovery history and verification evidence by task ID.",
     inputSchema: { type: "object", properties: { taskId: { type: "string", format: "uuid" } }, required: ["taskId"], additionalProperties: false },
@@ -131,6 +168,29 @@ export async function serveOperatorMcp(env: NodeJS.ProcessEnv = process.env): Pr
         case "avraxe_unfinished_operations":
           result = { operations: await request(`/api/agents/${agentId}/operations/unfinished`, signal) };
           break;
+        case "avraxe_objective_inbox":
+          result = { objectives: await request("/api/objectives", signal) };
+          break;
+        case "avraxe_objective_status":
+          result = await request(`/api/objectives/${uuid(args.objectiveId, "objectiveId")}`, signal);
+          break;
+        case "avraxe_claim_objective":
+          result = await request(`/api/objectives/${uuid(args.objectiveId, "objectiveId")}/claim`, signal, {});
+          break;
+        case "avraxe_objective_progress":
+          result = await request(`/api/objectives/${uuid(args.objectiveId, "objectiveId")}/progress`, signal, {
+            leaseToken: uuid(args.leaseToken, "leaseToken"), note: text(args.note, "note", 1000),
+          });
+          break;
+        case "avraxe_submit_objective_plan": {
+          const json = text(args.stepsJson, "stepsJson", 32000);
+          let steps: unknown;
+          try { steps = JSON.parse(json); } catch { throw badRequest("stepsJson must be a JSON array"); }
+          result = await request(`/api/objectives/${uuid(args.objectiveId, "objectiveId")}/plan`, signal, {
+            leaseToken: uuid(args.leaseToken, "leaseToken"), rationale: text(args.rationale, "rationale", 2000), steps,
+          });
+          break;
+        }
         case "avraxe_operation_status":
           result = await request(`/api/operations/${uuid(args.taskId, "taskId")}`, signal);
           break;

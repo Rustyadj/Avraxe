@@ -2,9 +2,10 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { loadMigrations, migrate, schemaIsCurrent } from "../src/db/migrate.ts";
 import { createAgent } from "../src/agents/agents.ts";
+import { createObjective } from "../src/intelligence/objectives.ts";
 import { recall } from "../src/memory/retrieval.ts";
 import { createCapabilityRegistry } from "../src/operations/capabilities.ts";
-import { enqueueOperation, operationDetails, runOperation } from "../src/operations/kernel.ts";
+import { enqueueOperation, operationDetails, operationSchedules, runOperation, scheduleOperation } from "../src/operations/kernel.ts";
 import { withTransaction } from "../src/db/pool.ts";
 import { claimNext, getTask } from "../src/execution/tasks.ts";
 import { authenticate, bootstrapTenant } from "../src/identity/principals.ts";
@@ -97,6 +98,46 @@ test("Phase 4 upgrades a populated Phase 3 database and preserves verified opera
     assert.equal(claimed?.id, child.task.id);
     await runOperation(db, claimed!, "upgraded", registry, new AbortController().signal);
     assert.equal((await operationDetails(db, principal, child.task.id)).task.operation_stage, "VERIFIED_COMPLETE");
+  } finally {
+    await drop();
+  }
+});
+
+test("Phase 8 preserves populated Phase 6 operations, their evidence, and enabled schedules", async () => {
+  const { db, drop } = await testDatabase({ applyMigrations: false });
+  try {
+    const migrations = await loadMigrations();
+    const lastV6 = migrations.findIndex(({ version }) => version === "011_operation_schedules");
+    await withTransaction(db, async (tx) => {
+      await tx.query(`CREATE TABLE schema_migrations (
+        version text PRIMARY KEY, checksum text NOT NULL, applied_at timestamptz NOT NULL DEFAULT clock_timestamp()
+      )`);
+      for (const migration of migrations.slice(0, lastV6 + 1)) {
+        await tx.query(migration.sql);
+        await tx.query("INSERT INTO schema_migrations(version, checksum) VALUES ($1, $2)", [migration.version, migration.checksum]);
+      }
+    });
+    const { token } = await bootstrapTenant(db, { tenantName: "Phase 6 tenant", ownerName: "Owner" });
+    const principal = await authenticate(db, "Bearer " + token);
+    const agent = await createAgent(db, principal, { name: "Previous planner", role: "Operator" });
+    const memory = await observe(db, principal, agent.id, { content: "Durable legacy handoff", source: "migration" });
+    const registry = createCapabilityRegistry();
+    const request = { mode: "take_the_wheel", capability: "memory.verify", objective: "Verify the legacy handoff",
+      parameters: { content: memory.content, source: memory.source } };
+    const { task } = await enqueueOperation(db, registry, principal, agent.id, request);
+    const claimed = await claimNext(db, "pre-upgrade", 30_000);
+    assert.equal(claimed?.id, task.id);
+    await runOperation(db, claimed!, "pre-upgrade", registry, new AbortController().signal);
+    const schedule = await scheduleOperation(db, registry, principal, agent.id, {
+      ...request, idempotencyKey: "legacy-schedule", intervalSeconds: 60, firstRunAt: "2040-01-01T00:00:00Z",
+    });
+    assert.deepEqual(await migrate(db), migrations.slice(lastV6 + 1).map(({ version }) => version));
+    assert.equal(await schemaIsCurrent(db), true);
+    assert.equal((await operationDetails(db, principal, task.id)).evidence?.facts.versionId, memory.id);
+    assert.equal((await operationSchedules(db, principal, agent.id))[0]?.id, schedule.id);
+    assert.equal((await createObjective(db, registry, principal, agent.id, {
+      goal: "Continue the existing handoff", idempotencyKey: "migrated-objective", allowedCapabilities: ["memory.verify"], acceptance: request,
+    })).stage, "RECEIVED");
   } finally {
     await drop();
   }

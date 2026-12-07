@@ -1,0 +1,131 @@
+import assert from "node:assert/strict";
+import { after, before, test } from "node:test";
+import { changeAgentModel, createAgent } from "../src/agents/agents.ts";
+import type { Db } from "../src/db/pool.ts";
+import { claimNext } from "../src/execution/tasks.ts";
+import { Worker } from "../src/execution/worker.ts";
+import { observe } from "../src/memory/memory.ts";
+import { fakeRuntime } from "./fake-runtime.ts";
+import { createPrincipal } from "../src/identity/principals.ts";
+import { advanceObjective, claimObjective, createObjective, objectiveDetails, objectiveInbox, planWithModel, reportObjectiveProgress, submitObjectivePlan } from "../src/intelligence/objectives.ts";
+import { createCapabilityRegistry } from "../src/operations/capabilities.ts";
+import { runOperation } from "../src/operations/kernel.ts";
+import { OperationFailure } from "../src/operations/registry.ts";
+import { tenant, testDatabase } from "./helpers.ts";
+
+let db: Db;
+let drop: () => Promise<void>;
+before(async () => ({ db, drop } = await testDatabase()));
+after(async () => drop());
+
+test("an external planner can recover a lease, replan across agents, and earn independent goal evidence", async () => {
+  const owner = await tenant(db);
+  const rival = await tenant(db);
+  const planner = await createAgent(db, owner.principal, { name: "Planner", role: "Operator", model: "first-model" });
+  const executor = await createAgent(db, owner.principal, { name: "Executor", role: "Operator" });
+  const credentials = await createPrincipal(db, owner.principal, { name: "External Planner", role: "operator", agentId: planner.id });
+  const actor = { ...owner.principal, principalId: credentials.principalId, role: "operator" as const, agentId: planner.id };
+  const typed = new OperationFailure({ cause: "technical", code: "FIXTURE_TEMPORARILY_UNAVAILABLE", message: "Fixture cannot be used" });
+  const registry = createCapabilityRegistry().register({
+    id: "fixture.unavailable", description: "Exercise the real recovery gates", validate: (parameters) => parameters,
+    approaches: [1, 2, 3].map((i) => ({ id: `route-${i}`, description: `Authorized route ${i}`,
+      async research() { return { available: true, reason: "Route was checked" }; },
+      async execute() { throw typed; },
+    })),
+    verifier: { id: "independent-fixture", async check() { return { passed: true, facts: { observed: true } }; } },
+  });
+  const acceptance = { capability: "memory.verify", objective: "Read the resulting evidence", parameters: { content: "Verified handoff", source: "objective" } };
+  const definition = { goal: "Verify an unfamiliar handoff", idempotencyKey: "test-objective", executorIds: [executor.id],
+    allowedCapabilities: ["fixture.unavailable", "memory.capture", "memory.verify"], acceptanceAgentId: executor.id, acceptance };
+  const objective = await createObjective(db, registry, owner.principal, planner.id, definition);
+  assert.equal((await createObjective(db, registry, owner.principal, planner.id, definition)).id, objective.id);
+  assert.equal((await objectiveInbox(db, actor)).length, 1);
+  assert.equal((await objectiveInbox(db, rival.principal)).length, 0);
+  await assert.rejects(objectiveDetails(db, rival.principal, objective.id), { status: 404 });
+  await assert.rejects(db.query("UPDATE agent_objectives SET stage='VERIFIED_COMPLETE' WHERE id=$1", [objective.id]), { code: "23514" });
+
+  const stale = await claimObjective(db, actor, objective.id);
+  await assert.rejects(claimObjective(db, actor, objective.id), { status: 409 });
+  await changeAgentModel(db, owner.principal, planner.id, { model: "replacement-model" });
+  await db.query("UPDATE agent_objectives SET lease_until=now()-interval '1 second' WHERE id=$1", [objective.id]);
+  const current = await claimObjective(db, actor, objective.id);
+  await assert.rejects(reportObjectiveProgress(db, actor, objective.id, { leaseToken: stale.leaseToken, note: "obsolete" }), { status: 409 });
+  await reportObjectiveProgress(db, actor, objective.id, { leaseToken: current.leaseToken, note: "Evaluating the registered routes" });
+  await assert.rejects(submitObjectivePlan(db, registry, actor, objective.id, {
+    leaseToken: current.leaseToken, rationale: "Check a cycle guard",
+    steps: [{ key: "bad", capability: "memory.capture", objective: "Refuse future dependency",
+      parameters: { content: "This cannot be written", source: "objective" }, dependsOn: ["future"] }],
+  }), { status: 400 });
+
+  const first = await submitObjectivePlan(db, registry, actor, objective.id, { leaseToken: current.leaseToken,
+    rationale: "Try the discovered fixture routes first", steps: [{ key: "probe", capability: "fixture.unavailable", objective: "Check the fixture" }] });
+  async function runQueued() {
+    for (let task = await claimNext(db, "objective-test", 30000); task; task = await claimNext(db, "objective-test", 30000)) {
+      await runOperation(db, task, "objective-test", registry, new AbortController().signal);
+    }
+  }
+  async function advance() {
+    await db.query("UPDATE agent_objectives SET next_check=now() WHERE id=$1", [objective.id]);
+    await advanceObjective(db, registry);
+  }
+
+  await runQueued();
+  await advance();
+  const replanning = await objectiveDetails(db, actor, objective.id);
+  assert.equal(replanning.objective.stage, "REPLANNING");
+  assert.equal(replanning.steps[0]?.task_id, first.steps.probe);
+  assert.equal(replanning.steps[0]?.failure_cause, "technical");
+  const audit = (await db.query<{ n: number }>(
+    "SELECT count(*)::int AS n FROM operation_history WHERE task_id=$1 AND event='attempt_started'", [first.steps.probe],
+  )).rows[0];
+  assert.equal(audit?.n, 3);
+
+  const followup = await claimObjective(db, actor, objective.id);
+  const plan = await submitObjectivePlan(db, registry, actor, objective.id, { leaseToken: followup.leaseToken,
+    rationale: "Replace the failing probe with a governed handoff and verify the result",
+    steps: [{ key: "capture", capability: "memory.capture", objective: "Write the handoff",
+      parameters: { content: "Verified handoff", source: "objective" } },
+    { key: "review", ...acceptance, dependsOn: ["capture"] }] });
+  assert.equal(Object.keys(plan.steps).length, 2);
+  await runQueued();
+  await advance();
+  const verifying = await objectiveDetails(db, actor, objective.id);
+  assert.equal(verifying.objective.stage, "VERIFYING");
+  assert.equal(verifying.objective.evidence_id, null);
+  assert.ok(verifying.steps.every((step) => step.agent_id === executor.id && step.evidence));
+  await runQueued();
+  await advance();
+  const complete = await objectiveDetails(db, actor, objective.id);
+  assert.equal(complete.objective.stage, "VERIFIED_COMPLETE");
+  assert.ok(complete.objective.evidence_id);
+  assert.equal((await objectiveInbox(db, actor)).length, 0);
+});
+
+test("managed planning reconstructs bounded memory and independently verifies the objective", async () => {
+  const { principal } = await tenant(db);
+  const agent = await createAgent(db, principal, { name: "Managed planner", role: "Operator" });
+  const registry = createCapabilityRegistry();
+  await observe(db, principal, agent.id, { content: "Amethyst handoff instructions", source: "archive" });
+  const acceptance = { capability: "memory.verify", objective: "Inspect Amethyst acceptance", parameters: { content: "Amethyst final record", source: "managed-work" } };
+  const objective = await createObjective(db, registry, principal, agent.id, {
+    goal: "Reconstruct the Amethyst handoff", idempotencyKey: "managed-fixture", plannerMode: "model",
+    allowedCapabilities: ["memory.capture"], acceptance,
+  });
+  const fake = fakeRuntime({}, async () => ({ actualModel: "managed-fixture-model", text: JSON.stringify({
+    rationale: "Apply historical operating instructions",
+    steps: [{ key: "apply", capability: "memory.capture", objective: "Capture the handoff", parameters: acceptance.parameters }],
+  }) }));
+  assert.equal(await planWithModel(db, registry, fake.registry, null), true);
+  assert.match(fake.requests[0]?.messages[1]?.content ?? "", /Amethyst handoff instructions/);
+  const worker = new Worker({ db, registry: fake.registry, capabilities: registry, workerId: "managed-test", log: () => {} });
+  await worker.tick();
+  await worker.drain();
+  await db.query("UPDATE agent_objectives SET next_check=now() WHERE id=$1", [objective.id]);
+  await worker.tick();
+  await worker.drain();
+  await db.query("UPDATE agent_objectives SET next_check=now() WHERE id=$1", [objective.id]);
+  await worker.tick();
+  const result = await objectiveDetails(db, principal, objective.id);
+  assert.equal(result.objective.stage, "VERIFIED_COMPLETE");
+  assert.ok(result.events.some(({ event }) => event === "managed_plan_returned"));
+});
