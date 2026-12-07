@@ -1,5 +1,5 @@
 {
-  "$comment": "Default sandbox policy (docs/EXECUTION_INFRA_API.md). Copy to config/sandbox-policy.json to change it; deploy.sh uses that file when present and the broker reloads it on SIGHUP. Tenants not listed get `default`: shell only, no network, no tool secrets.",
+  "$comment": "Default sandbox policy (docs/EXECUTION_INFRA_API.md). deploy.sh copies it to config/sandbox-policy.json on first deploy; edit that copy, then send the broker SIGHUP. Tenants not listed get `default`: shell only, no network, no tool secrets.",
   "global": { "maxSessions": 16, "idleTtlSeconds": 1800, "maxTtlSeconds": 86400 },
   "profiles": {
     "shell": { "image": "avraxe-sandbox-shell:1", "description": "Debian with bash, coreutils, git, curl, jq, python3", "shmMb": 64 },

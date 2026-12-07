@@ -9,7 +9,6 @@ HOST_PORT="${AVRAXE_HOST_PORT:-3100}"
 HOST_PORT_B="${AVRAXE_HOST_PORT_B:-$((HOST_PORT + 1))}"
 STATE_DIR="${AVRAXE_STATE_DIR:-.deploy}"
 export AVRAXE_PROJECT="$PROJECT" AVRAXE_HOST_PORT="$HOST_PORT" AVRAXE_HOST_PORT_B="$HOST_PORT_B"
-if [[ -z "${AVRAXE_SANDBOX_POLICY:-}" && -f config/sandbox-policy.json ]]; then export AVRAXE_SANDBOX_POLICY=./config/sandbox-policy.json; fi
 [[ -S /var/run/docker.sock ]] && export AVRAXE_DOCKER_GID="${AVRAXE_DOCKER_GID:-$(stat -c %g /var/run/docker.sock)}"
 
 compose() { docker compose -p "$PROJECT" -f docker-compose.yml "$@"; }

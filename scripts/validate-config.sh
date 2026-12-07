@@ -18,7 +18,7 @@ check compose config --quiet
 
 # .env: only known keys, so a typo cannot silently fall back to a default.
 if [[ -f .env ]]; then
-  known='^(AVRAXE_(MODEL_URL|MODEL|EMBEDDING_URL|EMBEDDING_MODEL|VECTOR_MAX_DISTANCE|WORKER_CONCURRENCY|LEASE_MS|CHAT_WAIT_MS|HOST_PORT|HOST_PORT_B|BACKUP_DIR|BACKUP_INTERVAL_SECONDS|BACKUP_RETENTION_DAYS|SANDBOX_RUNTIME|SANDBOX_POLICY|SANDBOX_AUDIT_DAYS|EGRESS_PORTS|OFFSITE_REMOTE|OFFSITE_RETENTION_DAYS|BACKUP_RECIPIENTS|ALERT_WEBHOOK|MONITOR_DISK_WARN|MONITOR_DISK_CRIT|MONITOR_MEM_WARN|MONITOR_BACKUP_MAX_AGE_HOURS))=|^#|^$'
+  known='^(AVRAXE_(MODEL_URL|MODEL|EMBEDDING_URL|EMBEDDING_MODEL|VECTOR_MAX_DISTANCE|WORKER_CONCURRENCY|LEASE_MS|CHAT_WAIT_MS|HOST_PORT|HOST_PORT_B|BACKUP_DIR|BACKUP_INTERVAL_SECONDS|BACKUP_RETENTION_DAYS|SANDBOX_RUNTIME|SANDBOX_AUDIT_DAYS|EGRESS_PORTS|OFFSITE_REMOTE|OFFSITE_RETENTION_DAYS|BACKUP_RECIPIENTS|ALERT_WEBHOOK|MONITOR_DISK_WARN|MONITOR_DISK_CRIT|MONITOR_MEM_WARN|MONITOR_BACKUP_MAX_AGE_HOURS))=|^#|^$'
   bad="$(grep -vE "$known" .env | cut -d= -f1 || true)"
   [[ -z "$bad" ]] || { log ".env has unknown keys: $(echo "$bad" | paste -sd' ')"; fail=1; }
 fi
@@ -28,7 +28,8 @@ check compose run --rm --no-deps -T --entrypoint node migrate --experimental-str
   -e "import('/app/src/config.ts').then((m) => { m.loadConfig(); }).catch((e) => { console.error('config: ' + e.message); process.exit(1); })"
 
 # Sandbox policy, parsed by the broker's own validator.
-policy="${AVRAXE_SANDBOX_POLICY:-./deploy/sandbox/policy.json}"
+policy=./config/sandbox-policy.json
+[[ -f "$policy" ]] || policy=./deploy/sandbox/policy.json
 check docker run --rm --network none -v "$(realpath "$policy"):/policy.json:ro" --entrypoint node "$image" \
   --experimental-strip-types --disable-warning=ExperimentalWarning \
   -e "import('/app/src/sandbox/policy.ts').then((m) => { m.loadPolicy('/policy.json'); }).catch((e) => { console.error('sandbox policy: ' + e.message); process.exit(1); })"

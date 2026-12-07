@@ -81,6 +81,12 @@ if [[ "${AVRAXE_SANDBOX_BROWSER:-0}" == 1 ]]; then
   docker build -q -t avraxe-sandbox-browser:1 -f deploy/sandbox/browser.Dockerfile deploy/sandbox >/dev/null
 fi
 
+# Host-editable, non-secret configuration. The sandbox policy starts as the
+# repository default (shell only, no network, no tool secrets); edit it, then
+# `docker compose -p avraxe kill -s HUP sandbox-broker`.
+mkdir -p config && chmod 0755 config
+[[ -f config/sandbox-policy.json ]] || install -m 0644 deploy/sandbox/policy.json config/sandbox-policy.json
+
 # 4. Secrets: created once, never overwritten, never echoed.
 umask 077
 mkdir -p secrets/tools

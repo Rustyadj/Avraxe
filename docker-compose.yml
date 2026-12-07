@@ -137,7 +137,8 @@ services:
     secrets: [sandbox_token, egress_key]
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
-      - ${AVRAXE_SANDBOX_POLICY:-./deploy/sandbox/policy.json}:/etc/avraxe/sandbox-policy.json:ro
+      # A directory, not a file: an edited policy (new inode) is seen after SIGHUP without a restart.
+      - ./config:/etc/avraxe:ro
       - ./secrets/tools:/run/tool-secrets:ro
       - sandbox_audit:/audit
     networks: [sandbox]
