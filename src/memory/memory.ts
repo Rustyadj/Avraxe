@@ -33,10 +33,11 @@ export interface MemoryVersion {
   relation_subject: string | null;
   relation_predicate: string | null;
   relation_object: string | null;
+  experience_id: string | null;
 }
 
 export const MEMORY_COLUMNS =
-  "id, logical_id, agent_id, content, source, reason, valid_from, valid_to, recorded_from, recorded_to, predecessor_id, recorded_by, kind, scope, confidence, importance, fact_key, relation_subject, relation_predicate, relation_object";
+  "id, logical_id, agent_id, content, source, reason, valid_from, valid_to, recorded_from, recorded_to, predecessor_id, recorded_by, kind, scope, confidence, importance, fact_key, relation_subject, relation_predicate, relation_object, experience_id";
 
 // Recorded time comes from the database clock, truncated to milliseconds so a
 // timestamp a client received in JSON addresses exactly the same instant.
@@ -60,7 +61,9 @@ async function lockMemoryKey(q: Queryable, parts: (string | null)[]): Promise<vo
   await q.query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", [JSON.stringify(parts)]);
 }
 
-export async function observe(db: Db, principal: Principal, agentId: string, body: Record<string, unknown>): Promise<MemoryVersion> {
+export async function observe(
+  db: Db, principal: Principal, agentId: string, body: Record<string, unknown>, experienceId: string | null = null,
+): Promise<MemoryVersion> {
   requirePermission(principal, "write");
   const content = text(body.content, "Content");
   const source = text(body.source, "Source", 500);
@@ -86,7 +89,7 @@ export async function observe(db: Db, principal: Principal, agentId: string, bod
     : suppliedFactKey;
   const requestKey = optionalText(body.idempotencyKey, "idempotencyKey", 200);
   const fingerprint = createHash("sha256").update(JSON.stringify([
-    content, source, validFrom, validTo, kind, scope, confidence, importance, factKey, target,
+    content, source, validFrom, validTo, kind, scope, confidence, importance, factKey, target, experienceId,
   ])).digest("hex");
   const { tenantId, principalId } = principal;
 
@@ -145,15 +148,15 @@ export async function observe(db: Db, principal: Principal, agentId: string, bod
       const id = crypto.randomUUID();
       row = (await tx.query<MemoryVersion>(
         `INSERT INTO memory_versions (id, logical_id, tenant_id, agent_id, content, source, reason, valid_from, valid_to,
-          recorded_from, recorded_by, kind, scope, confidence, importance, fact_key, relation_subject, relation_predicate, relation_object)
-         VALUES ($1, $1, $2, $3, $4, $5, 'Observation', $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)
+          recorded_from, recorded_by, kind, scope, confidence, importance, fact_key, relation_subject, relation_predicate, relation_object, experience_id)
+         VALUES ($1, $1, $2, $3, $4, $5, 'Observation', $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)
          RETURNING ${MEMORY_COLUMNS}`,
-        [id, tenantId, agentId, content, source, from, to, stamp, principalId, kind, scope, confidence, importance, factKey, subject, predicate, target],
+        [id, tenantId, agentId, content, source, from, to, stamp, principalId, kind, scope, confidence, importance, factKey, subject, predicate, target, experienceId],
       )).rows[0]!;
-      await emit(tx, tenantId, "memory.observed", row.id, { agentId, logicalId: row.logical_id, by: principalId, scope, kind, factKey });
-    } else if (row.recorded_by !== principalId || row.source !== source || row.confidence !== confidence) {
+      await emit(tx, tenantId, "memory.observed", row.id, { agentId, logicalId: row.logical_id, by: principalId, scope, kind, factKey, experienceId });
+    } else if (row.recorded_by !== principalId || row.source !== source || row.confidence !== confidence || (experienceId !== null && row.experience_id !== experienceId)) {
       // Corroboration remains distinct evidence even when the fact itself is consolidated.
-      await emit(tx, tenantId, "memory.corroborated", row.id, { agentId, by: principalId, source, confidence });
+      await emit(tx, tenantId, "memory.corroborated", row.id, { agentId, by: principalId, source, confidence, experienceId });
     }
     if (requestKey) {
       await tx.query(
@@ -215,11 +218,11 @@ export async function correct(
       recordedBy: string | null, confidence: number | null, importance: number | null, target: string | null) =>
       tx.query<MemoryVersion>(
         `INSERT INTO memory_versions (logical_id, tenant_id, agent_id, content, source, reason, valid_from, valid_to, recorded_from, predecessor_id,
-          recorded_by, kind, scope, confidence, importance, fact_key, relation_subject, relation_predicate, relation_object)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19)
+          recorded_by, kind, scope, confidence, importance, fact_key, relation_subject, relation_predicate, relation_object, experience_id)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20)
          RETURNING ${MEMORY_COLUMNS}`,
         [old.logical_id, principal.tenantId, agentId, content, source, reason, validFrom, validTo, old.stamp,
-          old.id, recordedBy, old.kind, old.scope, confidence, importance, old.fact_key, old.relation_subject, old.relation_predicate, target],
+          old.id, recordedBy, old.kind, old.scope, confidence, importance, old.fact_key, old.relation_subject, old.relation_predicate, target, old.experience_id],
       );
     if (from > old.valid_from) await insert(old.content, old.source, old.reason, old.valid_from, from, old.recorded_by, old.confidence, old.importance, old.relation_object);
     const next = (await insert(content, source, reason, from, old.valid_to, principal.principalId, confidence, importance, target)).rows[0]!;
@@ -278,8 +281,10 @@ export interface Experience {
   evidence: string;
   recorded_by: string | null;
   created_at: Date;
+  owner_attested: boolean;
+  predicted_success: number | null;
 }
-const EXPERIENCE_COLUMNS = "id, agent_id, objective, outcome, success, evidence, recorded_by, created_at";
+const EXPERIENCE_COLUMNS = "id, agent_id, objective, outcome, success, evidence, recorded_by, created_at, owner_attested, predicted_success";
 
 /** An outcome with caller-supplied evidence and authenticated provenance. */
 export async function recordExperience(db: Db, principal: Principal, agentId: string, body: Record<string, unknown>): Promise<Experience> {
@@ -288,15 +293,17 @@ export async function recordExperience(db: Db, principal: Principal, agentId: st
   const objective = text(body.objective, "Objective");
   const outcome = text(body.outcome, "Outcome");
   const evidence = text(body.evidence, "Evidence");
+  const predictedSuccess = score(body.predictedSuccess, "predictedSuccess");
+  const ownerAttested = principal.role === "owner";
   return withTransaction(db, async (tx) => {
     await getAgent(tx, principal, agentId);
     const { rows } = await tx.query<Experience>(
-      `INSERT INTO experiences (tenant_id, agent_id, objective, outcome, success, evidence, recorded_by)
-       VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING ${EXPERIENCE_COLUMNS}`,
-      [principal.tenantId, agentId, objective, outcome, body.success, evidence, principal.principalId],
+      `INSERT INTO experiences (tenant_id, agent_id, objective, outcome, success, evidence, recorded_by, owner_attested, predicted_success)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) RETURNING ${EXPERIENCE_COLUMNS}`,
+      [principal.tenantId, agentId, objective, outcome, body.success, evidence, principal.principalId, ownerAttested, predictedSuccess],
     );
     const row = rows[0]!;
-    await emit(tx, principal.tenantId, "experience.recorded", row.id, { agentId, success: row.success });
+    await emit(tx, principal.tenantId, "experience.recorded", row.id, { agentId, success: row.success, by: principal.principalId, ownerAttested });
     return row;
   });
 }
@@ -308,4 +315,39 @@ export async function listExperiences(q: Queryable, principal: Principal, agentI
     [principal.tenantId, agentId],
   );
   return rows;
+}
+
+export async function experienceCalibration(q: Queryable, principal: Principal, agentId: string) {
+  await getAgent(q, principal, agentId);
+  const { rows } = await q.query<{
+    sampleSize: number; meanForecast: number | null; observedSuccessRate: number | null; brierScore: number | null;
+  }>(
+    `SELECT count(*)::int AS "sampleSize", avg(predicted_success) AS "meanForecast",
+            avg(success::int)::float8 AS "observedSuccessRate",
+            avg(power(predicted_success - success::int, 2)) AS "brierScore"
+       FROM experiences WHERE tenant_id = $1 AND agent_id = $2 AND owner_attested AND predicted_success IS NOT NULL`,
+    [principal.tenantId, agentId],
+  );
+  return rows[0]!;
+}
+
+/** An owner can turn an attested failure or success into a searchable lesson or preference. */
+export async function promoteExperience(
+  db: Db, principal: Principal, agentId: string, experienceId: string, body: Record<string, unknown>,
+): Promise<MemoryVersion> {
+  requirePermission(principal, "admin");
+  await getAgent(db, principal, agentId);
+  const { rows } = await db.query<{ owner_attested: boolean }>(
+    "SELECT owner_attested FROM experiences WHERE tenant_id = $1 AND agent_id = $2 AND id = $3",
+    [principal.tenantId, agentId, experienceId],
+  );
+  if (!rows[0]) throw notFound("Experience");
+  if (!rows[0].owner_attested) throw conflict("Only owner-attested experiences can be promoted");
+  const kind = body.kind ?? "procedural";
+  if (kind !== "procedural" && kind !== "semantic") throw badRequest("Promotions must be procedural or semantic");
+  const key = `experience:${experienceId}:${kind}`;
+  return observe(db, principal, agentId, {
+    content: body.content, scope: body.scope, confidence: body.confidence, importance: body.importance,
+    source: `experience:${experienceId}`, factKey: body.factKey ?? key, idempotencyKey: key, kind,
+  }, experienceId);
 }

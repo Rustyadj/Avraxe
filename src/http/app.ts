@@ -6,7 +6,7 @@ import { schemaIsCurrent } from "../db/migrate.ts";
 import { AppError, badRequest, notFound } from "../errors.ts";
 import { authenticate, createPrincipal, revokePrincipalTokens, requirePermission, requireTenantWide, type Principal } from "../identity/principals.ts";
 import { createAgent, getAgent, listAgents } from "../agents/agents.ts";
-import { correct, entityKey, history, listExperiences, observe, recordExperience, snapshot } from "../memory/memory.ts";
+import { correct, entityKey, experienceCalibration, history, listExperiences, observe, promoteExperience, recordExperience, snapshot } from "../memory/memory.ts";
 import { recall } from "../memory/retrieval.ts";
 import { checkpoint, checkpointHistory, getCheckpoint, THREAD_KEY_PATTERN, unfinishedThreads } from "../intelligence/threads.ts";
 import { graphView, knowledgeGraph } from "../memory/graph.ts";
@@ -152,6 +152,10 @@ export function createApp(deps: AppDeps): Server {
       pattern: new RegExp(`^/api/agents/${ID}/experiences$`),
       handler: async ({ principal, params, body }) => ok(await recordExperience(db, principal, params[0]!, await body()), 201),
     },
+    { method: "GET", pattern: new RegExp(`^/api/agents/${ID}/experiences/calibration$`),
+      handler: async ({ principal, params }) => ok(await experienceCalibration(db, principal, params[0]!)) },
+    { method: "POST", pattern: new RegExp(`^/api/agents/${ID}/experiences/${ID}/promote$`),
+      handler: async ({ principal, params, body }) => ok(await promoteExperience(db, principal, params[0]!, params[1]!, await body()), 201) },
     { method: "GET", pattern: new RegExp(`^/api/agents/${ID}/tasks$`), handler: async ({ principal, params }) => ok(await listTasks(db, principal, params[0]!)) },
     {
       method: "POST",

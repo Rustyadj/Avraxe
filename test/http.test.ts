@@ -239,3 +239,31 @@ test("typed relationships resolve normalized keys and preserve both clocks throu
     assert.equal(graph.json.edges[0].predicate, "hosted-in");
   }
 });
+
+test("only owner-attested outcomes inform calibration or become procedural lessons", async () => {
+  const { token } = await tenant(db);
+  const agent = (await call(token, "POST", "/api/agents", { name: "Learner", role: "R" })).json.id;
+  const prefix = `/api/agents/${agent}`;
+  const runtime = (await call(token, "POST", "/api/principals", { name: "Runtime", role: "operator", agentId: agent })).json.token;
+  const outcome = { objective: "Verify artifact", outcome: "Matched registry", evidence: "Verified test record" };
+  const unverified = (await call(runtime, "POST", prefix + "/experiences", {
+    ...outcome, success: false, predictedSuccess: 1, ownerAttested: true,
+  })).json;
+  assert.equal(unverified.owner_attested, false);
+  const verified = (await call(token, "POST", prefix + "/experiences", { ...outcome, success: true, predictedSuccess: 0.8 })).json;
+  assert.equal(verified.owner_attested, true);
+  await call(token, "POST", prefix + "/experiences", { ...outcome, success: false, predictedSuccess: 0.2 });
+  const stats = await call(runtime, "GET", prefix + "/experiences/calibration");
+  assert.equal(stats.json.sampleSize, 2);
+  assert.equal(stats.json.observedSuccessRate, 0.5);
+  assert.ok(Math.abs(stats.json.brierScore - 0.04) < 1e-12);
+  const lesson = { content: "Verify artifact checksums against the signed registry", confidence: 0.9 };
+  assert.equal((await call(token, "POST", prefix + `/experiences/${unverified.id}/promote`, lesson)).status, 409);
+  assert.equal((await call(runtime, "POST", prefix + `/experiences/${verified.id}/promote`, lesson)).status, 403);
+  const learned = await call(token, "POST", prefix + `/experiences/${verified.id}/promote`, lesson);
+  assert.equal(learned.status, 201, JSON.stringify(learned.json));
+  assert.equal(learned.json.experience_id, verified.id);
+  assert.equal(learned.json.kind, "procedural");
+  const recalled = await call(runtime, "POST", prefix + "/recall", { query: "artifact checksums" });
+  assert.equal(recalled.json.results[0].memory.id, learned.json.id);
+});
