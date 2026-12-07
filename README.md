@@ -16,6 +16,8 @@ Independent cognitive OS. Sentinel is a read-only upstream; nothing here deploys
 
 See [Build state and benchmark results](docs/BUILD_STATE.md) and the [agent kernel API](docs/AGENT_KERNEL_API.md).
 
+See [Autonomous execution and MCP integration](docs/OPERATOR_KERNEL.md).
+
 ## Develop
 
 Node 22.16+ and a Postgres 16 server with pgvector.

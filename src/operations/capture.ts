@@ -73,7 +73,7 @@ export const captureCapability: Capability = {
         throw new OperationFailure({ cause: "verification_failed", code: "CAPTURE_MISMATCH",
           message: "The committed private version did not satisfy the acceptance criteria" });
       }
-      return { versionId: id, contentSha256: createHash("sha256").update(row.content).digest("hex"), source: row.source };
+      return { passed: true, facts: { versionId: id, contentSha256: createHash("sha256").update(row.content).digest("hex"), source: row.source } };
     },
   },
 };

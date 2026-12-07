@@ -60,6 +60,8 @@ export interface Approach {
   research: (parameters: Record<string, unknown>, context: OperationContext) => Promise<Research>;
   execute: (parameters: Record<string, unknown>, context: OperationContext) => Promise<Record<string, unknown>>;
 }
+export type Verification = { passed: true; facts: Record<string, unknown> } | { passed: false; failure: Failure };
+
 export interface Capability {
   id: string;
   description: string;
@@ -68,7 +70,7 @@ export interface Capability {
   verifier: {
     id: string;
     check: (parameters: Record<string, unknown>, candidate: Record<string, unknown>, context: OperationContext)
-      => Promise<Record<string, unknown>>;
+      => Promise<Verification>;
   };
 }
 

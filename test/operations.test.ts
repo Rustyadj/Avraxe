@@ -30,7 +30,17 @@ function fixtureRegistry(execute: Approach["execute"][], check: (candidate: Reco
     description: "Fixture",
     validate: (parameters) => parameters,
     approaches: execute.map((fn, index) => ({ id: `a${index}`, description: `fixture ${index}`, research: available, execute: fn })),
-    verifier: { id: "independent-check", check: async (_parameters, candidate) => check(candidate) },
+    verifier: {
+      id: "independent-check",
+      async check(_parameters, candidate) {
+        try {
+          return { passed: true, facts: await check(candidate) };
+        } catch (error) {
+          if (error instanceof OperationFailure) return { passed: false, failure: error.failure };
+          throw error;
+        }
+      },
+    },
   });
 }
 

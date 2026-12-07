@@ -128,7 +128,7 @@ export function healthCapability(targets: HealthTarget[]): Capability {
           throw new OperationFailure({ cause: "verification_failed", code: "HEALTH_ASSERTION_FAILED",
             message: "The independent health endpoint did not return the required true field" });
         }
-        return { target: target.id, status: response.status, field: target.field, value: true };
+        return { passed: true, facts: { target: target.id, status: response.status, field: target.field, value: true } };
       },
     },
   };

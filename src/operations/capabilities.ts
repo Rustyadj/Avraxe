@@ -97,8 +97,8 @@ export function createCapabilityRegistry(config?: { healthTargets?: string }): C
             cause: "verification_failed", code: "MEMORY_MISMATCH", message: "The authoritative read did not match the acceptance criteria",
           });
         }
-        return { versionId: id, contentSha256: digest(row.content), source: row.source, factKey: row.fact_key,
-          validAt: parameters.validAt, knownAt: parameters.knownAt };
+        return { passed: true, facts: { versionId: id, contentSha256: digest(row.content), source: row.source,
+          factKey: row.fact_key, validAt: parameters.validAt, knownAt: parameters.knownAt } };
       },
     },
   });

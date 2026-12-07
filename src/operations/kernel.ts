@@ -206,7 +206,9 @@ export async function runOperation(db: Db, task: Task, workerId: string, registr
       const candidate = await approach.execute(parameters, context);
       await stage("VERIFYING", "verification_started", { verifier: capability.verifier.id }, approach.id);
       if (!(await hasAuthority())) throw new OperationFailure(authorityExpired);
-      facts = await capability.verifier.check(parameters, candidate, context);
+      const verdict = await capability.verifier.check(parameters, candidate, context);
+      if (!verdict.passed) throw new OperationFailure(verdict.failure);
+      facts = verdict.facts;
       if (!Object.keys(facts).length) throw new OperationFailure({
         cause: "verification_failed", code: "EMPTY_PROOF", message: "The independent verifier produced no evidence",
       });

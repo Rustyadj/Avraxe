@@ -175,3 +175,49 @@ with one HTTP server instance and reads by reconnecting to a second instance.
 The hybrid p95 increased in this run. These measurements reflect a small
 synthetic corpus and local database round trips. Real model embeddings,
 provider latency, and production-scale search were outside the benchmark.
+
+## Autonomous execution kernel
+
+Phase 3 reuses the existing task queue, lease fences, authorization, memory,
+and transactional outbox. Its audit found that a successful chat response
+could settle without checking a real-world objective, and there was no scored
+strategy history, independent proof, or persisted recovery state. The new
+operations API and native MCP bridge share one durable policy, runtime
+authority, recovery log, and database-backed completion gate.
+
+Local verification passed 48 tests, TypeScript, production and full dependency
+audits with zero reported vulnerabilities, and the populated migration test.
+New cases cover bad proof, provider refusals, revoked authority, owner
+reauthorization, an interrupted memory write, a healthy lease beyond its
+initial expiry, misleading HTTP success, MCP reconnects, and model-independent
+thread and memory continuity. Deployment files were outside this change.
+
+### Operational-scale fixture
+
+Run this against a disposable PostgreSQL 16 server with pgvector.
+
+```sh
+AVRAXE_BENCH_DISTRACTORS=25000 AVRAXE_BENCH_CONCURRENCY=4 AVRAXE_BENCH_PASSES=2 \
+  AVRAXE_BENCH_PROFILE=operational npm run -s benchmark:memory
+```
+
+The run used 25,024 synthetic memories, 36 labeled queries, four concurrent
+requests, and 72 timed requests per mode after warmup. The distractors mix
+runbook, incident, backup, and handoff prose with search-term overlap. The
+fixture uses deterministic concept vectors. These measurements quantify
+corpus pressure and do not represent real-model performance.
+
+| Metric | Lexical | Hybrid |
+| --- | ---: | ---: |
+| Recall@5 / Recall@10 | 61.11% / 61.11% | 61.11% / 61.11% |
+| MRR | 1.0000 | 0.8333 |
+| p50 / p95 | 1,225.35 / 1,796.24 ms | 1,720.87 / 2,149.31 ms |
+| Relevant items per 100 estimated context tokens | 1.1546 | 0.8506 |
+| Contexts above the 160-estimated-token budget | 0 | 0 |
+
+Structured contradiction passed 24/24, historical retrieval passed 36/36,
+and session continuity passed 12/12 in this run. Indexed candidate retrieval,
+real embeddings, and tests on a representative production corpus remain
+open. Take the Wheel currently runs installed capability contracts. General
+shell, browser and desktop execution, open-ended external research,
+multi-agent delegation, and broad semantic inference are outside this release.
