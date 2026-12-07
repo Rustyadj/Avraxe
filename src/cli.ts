@@ -61,6 +61,7 @@ async function main(argv: string[]) {
   const capabilities = createCapabilityRegistry({
     healthTargets: process.env.AVRAXE_HEALTH_TARGETS,
     researchCollections: process.env.AVRAXE_RESEARCH_COLLECTIONS,
+    repositoryCollections: process.env.AVRAXE_REPOSITORY_COLLECTIONS,
     workspace: workspaceOptions(process.env),
   });
   const embedder = config.embedding ? openAiCompatibleEmbedder(config.embedding) : null;
@@ -85,7 +86,8 @@ async function main(argv: string[]) {
     }
     case "serve": {
       let draining = false;
-      const server = createApp({ db, registry, capabilities, embedder, vectorMaxDistance: config.vectorMaxDistance, chatWaitMs: config.chatWaitMs, log: log("info"), isDraining: () => draining });
+      const server = createApp({ db, registry, capabilities, embedder, vectorMaxDistance: config.vectorMaxDistance,
+        retrievalProfile: config.retrievalProfile, chatWaitMs: config.chatWaitMs, log: log("info"), isDraining: () => draining });
       server.headersTimeout = 30_000;
       server.requestTimeout = config.chatWaitMs + 30_000;
       server.listen(config.port, config.host, () => log("info")("listening", { host: config.host, port: config.port, runtimes: config.model ? ["openai-compatible"] : [], semanticRecall: Boolean(embedder) }));
@@ -107,6 +109,7 @@ async function main(argv: string[]) {
         capabilities,
         embedder,
         maxVectorDistance: config.vectorMaxDistance,
+        retrievalProfile: config.retrievalProfile,
         contextTokenBudget: config.contextTokenBudget,
         workerId: config.worker.id,
         concurrency: config.worker.concurrency,

@@ -39,7 +39,7 @@ test("native stdio MCP clients can reconnect to a verified operation with the sa
     let taskId: unknown;
     try {
       assert.deepEqual((await a.listTools()).tools.map(({ name }) => name),
-        ["avraxe_capabilities", "avraxe_take_the_wheel", "avraxe_operation_status"]);
+        ["avraxe_capabilities", "avraxe_take_the_wheel", "avraxe_unfinished_operations", "avraxe_operation_status"]);
       const result = await a.callTool({ name: "avraxe_take_the_wheel", arguments: {
         objective: "Check the launch record", capability: "memory.verify",
         parameters: { content: "The launch record is approved", source: "audit" }, idempotencyKey: "native-test",
@@ -48,6 +48,8 @@ test("native stdio MCP clients can reconnect to a verified operation with the sa
       const task = result.structuredContent as { id: string; operation_stage: string };
       assert.equal(task.operation_stage, "RECEIVED");
       taskId = task.id;
+      const pending = await a.callTool({ name: "avraxe_unfinished_operations", arguments: {} });
+      assert.deepEqual((pending.structuredContent as { operations: { id: string }[] }).operations.map(({ id }) => id), [taskId]);
     } finally {
       await a.close();
     }
@@ -63,6 +65,8 @@ test("native stdio MCP clients can reconnect to a verified operation with the sa
       assert.equal(details.task.operation_stage, "VERIFIED_COMPLETE");
       assert.equal(details.task.agent_id, agent.id);
       assert.equal(details.evidence.verifier, "authoritative-version-read");
+      const pending = await b.callTool({ name: "avraxe_unfinished_operations", arguments: {} });
+      assert.deepEqual(pending.structuredContent, { operations: [] });
     } finally {
       await b.close();
     }

@@ -4,8 +4,9 @@ import { recall } from "../memory/retrieval.ts";
 import { instant, optionalText, text, uuid } from "../validate.ts";
 import { captureCapability } from "./capture.ts";
 import { healthCapability, parseHealthTargets } from "./health.ts";
+import { parseRepositoryCollections, repositoryResearchCapability } from "./repository-research.ts";
 import { parseResearchCollections, researchCapability } from "./research.ts";
-import { workspaceCapability } from "./workspace.ts";
+import { artifactCapability, workspaceCapability } from "./workspace.ts";
 import { CapabilityRegistry, OperationFailure, type OperationContext } from "./registry.ts";
 
 const digest = (value: string) => createHash("sha256").update(value).digest("hex");
@@ -18,7 +19,7 @@ const missingRecord = () => new OperationFailure({
 });
 const ready = async () => ({ available: true, reason: "The worker has this tenant-scoped database read" });
 
-export function createCapabilityRegistry(config?: { healthTargets?: string; researchCollections?: string; workspace?: Parameters<typeof workspaceCapability>[0] | undefined }): CapabilityRegistry {
+export function createCapabilityRegistry(config?: { healthTargets?: string; researchCollections?: string; repositoryCollections?: string; workspace?: Parameters<typeof workspaceCapability>[0] | undefined }): CapabilityRegistry {
   const registry = new CapabilityRegistry().register({
     id: "memory.verify",
     description: "Find and independently verify an exact agent or organization memory, optionally at two historical instants",
@@ -107,8 +108,11 @@ export function createCapabilityRegistry(config?: { healthTargets?: string; rese
   registry.register(captureCapability);
   const targets = parseHealthTargets(config?.healthTargets);
   if (targets.length) registry.register(healthCapability(targets));
+  const repositories = parseRepositoryCollections(config?.repositoryCollections);
+  if (repositories.length) registry.register(repositoryResearchCapability(repositories));
   const collections = parseResearchCollections(config?.researchCollections);
   if (collections.length) registry.register(researchCapability(collections));
-  if (config?.workspace) registry.register(workspaceCapability(config.workspace));
+  if (config?.workspace?.grants.length) registry.register(workspaceCapability(config.workspace));
+  if (config?.workspace?.artifactGrants?.length) registry.register(artifactCapability(config.workspace));
   return registry;
 }

@@ -24,7 +24,8 @@ export interface Config {
   host: string;
   port: number;
   model: { url: string; apiKey: string; defaultModel: string | null } | null;
-  embedding: { url: string; apiKey: string; model: string } | null;
+  embedding: { url: string; apiKey: string; model: string; queryPrefix: string; passagePrefix: string } | null;
+  retrievalProfile: "balanced" | "semantic-first";
   vectorMaxDistance: number;
   chatWaitMs: number;
   contextTokenBudget: number;
@@ -48,6 +49,10 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
   if ([embeddingUrl, embeddingKey, embeddingModel].some((v) => v === null) && [embeddingUrl, embeddingKey, embeddingModel].some((v) => v !== null)) {
     throw new Error("Set all of AVRAXE_EMBEDDING_URL, AVRAXE_EMBEDDING_KEY and AVRAXE_EMBEDDING_MODEL, or none");
   }
+  const retrievalProfile = env.AVRAXE_RETRIEVAL_PROFILE || "balanced";
+  if (retrievalProfile !== "balanced" && retrievalProfile !== "semantic-first") {
+    throw new Error("AVRAXE_RETRIEVAL_PROFILE must be balanced or semantic-first");
+  }
   const distance = env.AVRAXE_VECTOR_MAX_DISTANCE ? Number(env.AVRAXE_VECTOR_MAX_DISTANCE) : 0.35;
   if (!(distance > 0 && distance <= 2)) throw new Error("AVRAXE_VECTOR_MAX_DISTANCE must be in (0, 2]");
   return {
@@ -55,8 +60,12 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     host,
     port: int(env, "AVRAXE_PORT", 3000, 1, 65535),
     model: modelUrl && modelKey ? { url: modelUrl, apiKey: modelKey, defaultModel: env.AVRAXE_MODEL?.trim() || null } : null,
-    embedding: embeddingUrl && embeddingKey && embeddingModel ? { url: embeddingUrl, apiKey: embeddingKey, model: embeddingModel } : null,
+    embedding: embeddingUrl && embeddingKey && embeddingModel ? {
+      url: embeddingUrl, apiKey: embeddingKey, model: embeddingModel,
+      queryPrefix: env.AVRAXE_EMBEDDING_QUERY_PREFIX ?? "", passagePrefix: env.AVRAXE_EMBEDDING_PASSAGE_PREFIX ?? "",
+    } : null,
     vectorMaxDistance: distance,
+    retrievalProfile,
     contextTokenBudget: int(env, "AVRAXE_CONTEXT_TOKEN_BUDGET", DEFAULT_CONTEXT_TOKEN_BUDGET, 0, 32_000),
     chatWaitMs: int(env, "AVRAXE_CHAT_WAIT_MS", 60_000, 0, 300_000),
     worker: {
