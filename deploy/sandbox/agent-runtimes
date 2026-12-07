@@ -1,0 +1,39 @@
+#!/usr/bin/env python3
+"""Capability discovery for the agent runtimes in this sandbox image.
+
+Prints one JSON document: each runtime, whether it is installed, its version, the
+credential variables it accepts and which of them are present in this environment
+(names only; values are never printed), and how Avraxe runs it non-interactively.
+"""
+import json, os, shutil, subprocess
+
+RUNTIMES = {
+    "claude-code": {"bin": "claude", "version": ["claude", "--version"], "credentials": ["ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN"],
+                    "run": ["claude", "-p", "<prompt>", "--output-format", "stream-json", "--verbose"],
+                    "mcp": ["claude", "mcp", "serve"]},
+    "codex": {"bin": "codex", "version": ["codex", "--version"], "credentials": ["OPENAI_API_KEY", "CODEX_API_KEY"],
+              "run": ["codex", "exec", "--json", "--skip-git-repo-check", "<prompt>"],
+              # `codex mcp-server` in this release requires a TTY; app-server speaks Codex's own JSON-RPC over stdio.
+              "mcp": None, "appServer": ["codex", "app-server"]},
+    "hermes": {"bin": "hermes", "version": ["hermes", "--version"], "credentials": ["OPENROUTER_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "NOUS_API_KEY"],
+               "run": ["hermes", "-z", "<prompt>"], "mcp": ["hermes", "mcp", "serve"],
+               # Agent Client Protocol: JSON-RPC over stdio (initialize, session/new, session/prompt).
+               "acp": ["hermes", "acp"]},
+}
+
+out = {}
+for name, r in RUNTIMES.items():
+    path = shutil.which(r["bin"])
+    version = None
+    if path:
+        try:
+            p = subprocess.run(r["version"], capture_output=True, text=True, timeout=30)
+            version = (p.stdout or p.stderr).strip().splitlines()[0][:120] if (p.stdout or p.stderr).strip() else None
+        except Exception as e:  # report, never fail discovery
+            version = f"error: {type(e).__name__}"
+    present = [c for c in r["credentials"] if os.environ.get(c)]
+    out[name] = {"installed": bool(path), "path": path, "version": version, "credentials": r["credentials"],
+                 "credentialsPresent": present, "ready": bool(path) and bool(present), "run": r["run"], "mcp": r["mcp"],
+                 **{k: r[k] for k in ("appServer", "acp") if k in r}}
+out["egress"] = bool(os.environ.get("HTTPS_PROXY"))
+print(json.dumps({"runtimes": out}))

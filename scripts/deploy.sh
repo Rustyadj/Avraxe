@@ -3,7 +3,8 @@
 #
 #   scripts/deploy.sh                                   loopback only, no public route
 #   AVRAXE_DOMAIN=avraxe.example.com scripts/deploy.sh  also install the Traefik route
-#   AVRAXE_SANDBOX_BROWSER=1 scripts/deploy.sh          also (re)build the browser sandbox image (~3.7 GB)
+#   AVRAXE_SANDBOX_BROWSER=1 scripts/deploy.sh          also build the browser sandbox image (~3.7 GB)
+#   AVRAXE_SANDBOX_AGENTS=1 scripts/deploy.sh           also build the agent-runtime image (Claude Code, Codex, Hermes; ~2 GB)
 #
 # Guarantees:
 #   * operates only on Compose project "avraxe" (never sentinel-os or any other)
@@ -77,13 +78,19 @@ for uid in "$APP_UID" 10002; do
   fi
 done
 docker build -q -t avraxe-sandbox-shell:1 -f deploy/sandbox/shell.Dockerfile deploy/sandbox >/dev/null
-if [[ "${AVRAXE_SANDBOX_BROWSER:-0}" == 1 ]]; then
-  docker build -q -t avraxe-sandbox-browser:1 -f deploy/sandbox/browser.Dockerfile deploy/sandbox >/dev/null
-fi
+# Optional profiles: built when asked for, and rebuilt whenever already installed so they
+# keep the current supervisor (agentd) and base-image fixes.
+for profile in browser agents; do
+  flag="AVRAXE_SANDBOX_${profile^^}"
+  if [[ "${!flag:-0}" == 1 ]] || docker image inspect "avraxe-sandbox-$profile:1" >/dev/null 2>&1; then
+    log "building sandbox profile $profile"
+    docker build -q -t "avraxe-sandbox-$profile:1" -f "deploy/sandbox/$profile.Dockerfile" deploy/sandbox >/dev/null
+  fi
+done
 
 # Host-editable, non-secret configuration. The sandbox policy starts as the
 # repository default (shell only, no network, no tool secrets); edit it, then
-# `docker compose -p avraxe kill -s HUP sandbox-broker`.
+# `docker compose -p avraxe kill -s HUP sandbox-broker sandbox-egress`.
 mkdir -p config && chmod 0755 config
 [[ -f config/sandbox-policy.json ]] || install -m 0644 deploy/sandbox/policy.json config/sandbox-policy.json
 

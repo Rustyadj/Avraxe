@@ -47,7 +47,7 @@ from model output or request bodies.
 | Method | HTTP | Notes |
 |---|---|---|
 | `health()` | `GET /v1/health` | Docker, runtime, egress and per-profile availability. `GET /healthz` is unauthenticated liveness. |
-| `profiles(tenantId?)` | `GET /v1/profiles` | `shell`, `browser`; with a tenant, whether each is permitted. |
+| `profiles(tenantId?)` | `GET /v1/profiles` | `shell`, `browser`, `agents`; with a tenant, whether each is permitted. |
 | `limits(tenantId)` | `GET /v1/limits` | The tenant's effective policy. |
 | `openSession({tenantId, agentId, workspace?, profile?, network?, memoryMb?, cpus?, pids?, ttlSeconds?, reuse?})` | `POST /v1/sessions` | With `reuse: true`, an idle session for the same tenant, agent, workspace, profile and network is returned instead of a new one. |
 | `listSessions(tenantId)` / `getSession` / `closeSession` | `GET`/`DELETE /v1/sessions[/:id]` | Session ids are UUIDs. Another tenant's session is `404`, indistinguishable from absent. |
@@ -75,7 +75,7 @@ exceeds `maxWorkspaceMb`; further writes are refused until files are removed.
 ## Policy
 
 `config/sandbox-policy.json` (created from `deploy/sandbox/policy.json` on first
-deploy). Strict JSON: unknown keys are errors. Reload: `docker compose -p avraxe kill -s HUP sandbox-broker`;
+deploy). Strict JSON: unknown keys are errors. Reload: `docker compose -p avraxe kill -s HUP sandbox-broker sandbox-egress`;
 an invalid file is rejected and the previous policy stays in force.
 
 Tenants not listed get `default`: **shell only, no network, no tool secrets**, 4
@@ -86,7 +86,20 @@ sessions, 1 GB / 1 CPU / 256 pids each, 10 min per exec, 1 MB output, 10 MB file
 "tenants": { "<tenant uuid>": { "profiles": ["shell", "browser"], "network": ["none", "egress"], "secrets": ["GITHUB_TOKEN"] } }
 ```
 
-Granting `egress`, `browser` or a secret is an owner decision, made in this file.
+Granting `egress`, `browser`, `agents` or a secret is an owner decision, made in this file.
+
+Further limits: `maxProcesses` (managed processes per workspace, 4), `maxTotalMemoryMb` /
+`maxTotalCpus` (summed over the tenant's live sessions, 2048 / 2), and `egressAllow` (hosts an
+egress session may reach: `"example.com"`, `"*.example.com"` or `"*"`; enforced by the egress
+proxy per tenant). `global.sandboxCpuShares` (512) gives every sandbox half the CPU weight of
+the services, so under contention agent and benchmark workloads yield to the API, worker and
+database. A tenant entry may start from a named bundle with `"preset"`; the built-in `owner`
+preset grants every profile, egress and larger quotas, but **no secrets** — those are still
+listed one by one:
+
+```json
+"tenants": { "<owner tenant uuid>": { "preset": "owner", "secrets": ["ANTHROPIC_API_KEY"], "egressAllow": ["api.anthropic.com"] } }
+```
 
 ## Tool credentials
 
@@ -96,13 +109,50 @@ only into an exec that names it and whose tenant's policy lists it, never writte
 the sandbox filesystem, and replaced by `[REDACTED:GITHUB_TOKEN]` in returned output.
 Agents never see the credential store.
 
+## Managed processes, MCP servers and streaming (v2)
+
+Every sandbox runs `agentd` (stdlib Python, `deploy/sandbox/agentd.py`) as its main process.
+It supervises long-running processes whose specs live in the workspace
+(`/workspace/.avraxe/procs/<name>/`), so they survive a session: **a new session on the same
+workspace restarts them**, re-injecting their secrets from the broker. Only one session per
+workspace controls processes; a second one is passive (`GET` works, control is `409 CONFLICT`).
+Sandboxes from images without agentd report `supervising: false` and refuse process calls with
+`503 PROCESSES_UNAVAILABLE`; exec and files are unaffected.
+
+| Method | HTTP | Notes |
+|---|---|---|
+| `execStream(t, s, req, onEvent, signal?)` | `POST /v1/sessions/:id/exec/stream` | NDJSON: `output` events as produced (secrets redacted), then one `exit`. |
+| `startProcess(t, s, {name, argv, kind?, restart?, maxRestarts?, cwd?, env?, secrets?, stdin?})` | `POST /v1/sessions/:id/processes` | `kind: "mcp"` is a stdio JSON-RPC server. `restart`: `never`, `on-failure` (default), `always`; past `maxRestarts` the state is `gave-up`. |
+| `listProcesses` / `getProcess` | `GET /v1/sessions/:id/processes[/:name]` | State, pid, exit code, restarts, secret *names*, log sizes. |
+| `stopProcess(…, remove?)` / `restartProcess` | `DELETE` / `POST …/processes/:name[/restart]` | `remove` also deletes the spec, so it is not restarted later. |
+| `writeStdin` | `POST …/processes/:name/stdin` | Raw bytes (`dataBase64`). |
+| `mcp(t, s, name, message, timeoutMs?)` | `POST …/processes/:name/mcp` | One JSON-RPC message; a request resolves with the response matched by id, a notification with `null`. Any line protocol works: MCP, Codex app-server, ACP. |
+| `processLogs` / `followLogs` | `GET …/processes/:name/logs` | Byte-offset slices; with `waitMs`, an NDJSON follow ending in an `end` event carrying `nextOffset`. |
+
+## Agent runtimes (profile `agents`)
+
+`avraxe-sandbox-agents:1` (built with `AVRAXE_SANDBOX_AGENTS=1 scripts/deploy.sh`, then rebuilt on
+every deploy) carries pinned CLIs under the same isolation as every sandbox. `agent-runtimes`
+inside it prints installed versions, accepted credential variables and which are present
+(names only), and the commands below.
+
+| Runtime | One-shot | Protocol endpoint (run as a `kind: "mcp"` process) | Credential tool secrets |
+|---|---|---|---|
+| Claude Code 2.1.337 | `claude -p … --output-format stream-json --verbose` | `claude mcp serve` (MCP; Bash, Read, Edit, …) | `ANTHROPIC_API_KEY` or `CLAUDE_CODE_OAUTH_TOKEN` |
+| Codex 0.174.0 | `codex exec --json --skip-git-repo-check …` | `codex app-server` (Codex JSON-RPC). `codex mcp-server` needs a TTY in this release. | `OPENAI_API_KEY` or `CODEX_API_KEY` |
+| Hermes 0.19.0 | `hermes -z …` | `hermes mcp serve` (MCP) and `hermes acp` (Agent Client Protocol) | `OPENROUTER_API_KEY`, `OPENAI_API_KEY`, `ANTHROPIC_API_KEY` or `NOUS_API_KEY` |
+
+A runtime needs `network: "egress"` and its provider host in `egressAllow` to reach a model.
+Bump versions deliberately in `deploy/sandbox/agents.Dockerfile`; Dependabot does not see them.
+
 ## Audit and recovery
 
 - Every session open/close, exec (argv, exit code, duration, byte counts, secret
   *names*), file write/read, policy denial and egress connection (host, port, resolved
   IP, decision, bytes) is a JSON line in the `sandbox_audit` volume
   (`sandbox-YYYY-MM-DD.jsonl`, `egress-YYYY-MM-DD.jsonl`), kept `AVRAXE_SANDBOX_AUDIT_DAYS` (90).
-  Output content and secret values are never logged.
+  Process start/stop/restart/recovery, stdin writes (byte counts) and MCP calls (method, tool
+  name, duration) are audited the same way. Output content and secret values are never logged.
 - Sandboxes carry labels; a restarted broker adopts the running ones (`recovered: true`),
   so a broker restart or deploy does not interrupt agents. Containers left exited are removed.
 - A reaper closes sessions idle longer than `idleTtlSeconds` (30 min) or older than

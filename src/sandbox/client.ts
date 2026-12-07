@@ -40,6 +40,29 @@ export interface ExecResult {
   overQuota: boolean;
 }
 
+export type ProcessState = "running" | "stopped" | "exited" | "failed" | "gave-up" | "waiting-secrets";
+
+export interface ManagedProcess {
+  name: string;
+  kind: "process" | "mcp";
+  state: ProcessState;
+  pid: number | null;
+  exitCode: number | null;
+  restarts: number;
+  startedAt: string | null;
+  restart: "never" | "on-failure" | "always";
+  argv: string[];
+  /** Names of the tool secrets injected (values are never returned). */
+  secrets: string[];
+  logBytes: { stdout: number; stderr: number };
+}
+
+export type StreamEvent =
+  | { type: "output"; stream: "stdout" | "stderr"; data: string }
+  | ({ type: "exit" } & Omit<ExecResult, "stdout" | "stderr">)
+  | { type: "end"; name: string; stream: string; offset: number; nextOffset: number }
+  | { type: "error"; code: string; error: string };
+
 export class SandboxError extends Error {
   readonly status: number;
   readonly code: string;
@@ -144,6 +167,93 @@ export class SandboxClient {
     const r = await this.#call<{ contentBase64: string }>("GET",
       `/v1/sessions/${sessionId}/files?tenantId=${tenantId}&path=${encodeURIComponent(path)}`, undefined, 120_000);
     return Buffer.from(r.contentBase64, "base64");
+  }
+
+  // ---- v2: streaming, managed processes, MCP servers (docs/EXECUTION_INFRA_API.md)
+
+  /** Like exec, delivering output as it is produced. Resolves with the exit event. */
+  async execStream(tenantId: string, sessionId: string, request: Parameters<SandboxClient["exec"]>[2],
+    onEvent: (event: StreamEvent) => void, signal?: AbortSignal) {
+    let last: StreamEvent | undefined;
+    await this.#stream("POST", `/v1/sessions/${sessionId}/exec/stream`, { tenantId, ...request }, (e) => { last = e; onEvent(e); },
+      (request.timeoutMs ?? 60_000) + 30_000, signal);
+    if (last?.type === "error") throw new SandboxError(502, last.code, last.error);
+    if (last?.type !== "exit") throw new SandboxError(502, "BROKER_INVALID_RESPONSE", "stream ended without an exit event");
+    return last;
+  }
+
+  listProcesses(tenantId: string, sessionId: string) {
+    return this.#call<{ sessionId: string; supervising: boolean; processes: ManagedProcess[] }>("GET", `/v1/sessions/${sessionId}/processes?tenantId=${tenantId}`);
+  }
+  /** Start a supervised process (kind "mcp": a stdio MCP server). It survives the session: a new session on the workspace restarts it. */
+  startProcess(tenantId: string, sessionId: string, request: {
+    name: string; argv: string[]; kind?: "process" | "mcp"; restart?: "never" | "on-failure" | "always"; maxRestarts?: number;
+    cwd?: string; env?: Record<string, string>; secrets?: string[]; stdin?: boolean;
+  }) {
+    return this.#call<ManagedProcess & { sessionId: string }>("POST", `/v1/sessions/${sessionId}/processes`, { tenantId, ...request });
+  }
+  getProcess(tenantId: string, sessionId: string, name: string) {
+    return this.#call<ManagedProcess>("GET", `/v1/sessions/${sessionId}/processes/${name}?tenantId=${tenantId}`);
+  }
+  stopProcess(tenantId: string, sessionId: string, name: string, remove = false) {
+    return this.#call<ManagedProcess>("DELETE", `/v1/sessions/${sessionId}/processes/${name}?tenantId=${tenantId}${remove ? "&remove=true" : ""}`);
+  }
+  restartProcess(tenantId: string, sessionId: string, name: string) {
+    return this.#call<ManagedProcess>("POST", `/v1/sessions/${sessionId}/processes/${name}/restart`, { tenantId });
+  }
+  writeStdin(tenantId: string, sessionId: string, name: string, data: string | Buffer) {
+    return this.#call<{ written: number }>("POST", `/v1/sessions/${sessionId}/processes/${name}/stdin`, { tenantId, dataBase64: Buffer.from(data).toString("base64") });
+  }
+  /** Send one JSON-RPC message to an MCP server process; a request resolves with its response. */
+  async mcp(tenantId: string, sessionId: string, name: string, message: { jsonrpc: "2.0"; id?: string | number; method: string; params?: unknown }, timeoutMs = 30_000) {
+    const r = await this.#call<{ response?: Record<string, unknown>; accepted?: boolean }>("POST",
+      `/v1/sessions/${sessionId}/processes/${name}/mcp`, { tenantId, message, timeoutMs }, timeoutMs + 30_000);
+    return r.response ?? null;
+  }
+  /** A log slice from a byte offset; pass nextOffset back to continue. */
+  processLogs(tenantId: string, sessionId: string, name: string, opts: { stream?: "stdout" | "stderr"; offset?: number; maxBytes?: number } = {}) {
+    const q = new URLSearchParams({ tenantId, stream: opts.stream ?? "stdout", offset: String(opts.offset ?? 0), maxBytes: String(opts.maxBytes ?? 262_144) });
+    return this.#call<{ name: string; stream: string; offset: number; nextOffset: number; text: string }>("GET", `/v1/sessions/${sessionId}/processes/${name}/logs?${q}`);
+  }
+  /** Follow a log until the process ends or waitMs passes. Resolves with the next offset. */
+  async followLogs(tenantId: string, sessionId: string, name: string, opts: { stream?: "stdout" | "stderr"; offset?: number; waitMs: number },
+    onEvent: (event: StreamEvent) => void, signal?: AbortSignal) {
+    const q = new URLSearchParams({ tenantId, stream: opts.stream ?? "stdout", offset: String(opts.offset ?? 0), waitMs: String(opts.waitMs) });
+    let next = opts.offset ?? 0;
+    await this.#stream("GET", `/v1/sessions/${sessionId}/processes/${name}/logs?${q}`, undefined, (e) => {
+      if (e.type === "end") next = e.nextOffset;
+      onEvent(e);
+    }, opts.waitMs + 30_000, signal);
+    return next;
+  }
+
+  async #stream(method: string, path: string, body: unknown, onEvent: (e: StreamEvent) => void, timeoutMs: number, signal?: AbortSignal) {
+    let res: Response;
+    try {
+      res = await fetch(this.#url + path, {
+        method, redirect: "error",
+        headers: { Authorization: `Bearer ${this.#token}`, ...(body ? { "Content-Type": "application/json" } : {}) },
+        body: body ? JSON.stringify(body) : undefined,
+        signal: AbortSignal.any([AbortSignal.timeout(timeoutMs), ...(signal ? [signal] : [])]),
+      });
+    } catch (error) {
+      throw new SandboxError(0, "BROKER_UNREACHABLE", `Sandbox broker unreachable: ${error instanceof Error ? error.message : error}`);
+    }
+    if (!res.ok || !res.body) {
+      const json = (await res.json().catch(() => ({}))) as Record<string, unknown>;
+      throw new SandboxError(res.status, String(json.code ?? "ERROR"), String(json.error ?? `HTTP ${res.status}`));
+    }
+    const decoder = new TextDecoder();
+    let buffer = "";
+    for await (const chunk of res.body as unknown as AsyncIterable<Uint8Array>) {
+      buffer += decoder.decode(chunk, { stream: true });
+      let nl: number;
+      while ((nl = buffer.indexOf("\n")) >= 0) {
+        const line = buffer.slice(0, nl);
+        buffer = buffer.slice(nl + 1);
+        if (line.trim()) onEvent(JSON.parse(line) as StreamEvent);
+      }
+    }
   }
 }
 

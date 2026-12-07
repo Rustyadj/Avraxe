@@ -92,7 +92,15 @@ export class Docker {
    * Run a command in a running container and collect its demultiplexed output,
    * keeping at most `maxBytes` of each stream (the rest is counted and dropped).
    */
-  async exec(id: string, opts: { cmd: string[]; env: string[]; workdir: string; user: string; maxBytes: number; timeoutMs: number }) {
+  /**
+   * Run a command in a container. Output is captured (capped at maxBytes per stream);
+   * with onChunk it is also delivered as it arrives. signal aborts the attach (the
+   * command itself must bound its own runtime, e.g. with `timeout`).
+   */
+  async exec(id: string, opts: {
+    cmd: string[]; env: string[]; workdir: string; user: string; maxBytes: number; timeoutMs: number;
+    onChunk?: (stream: 1 | 2, chunk: Buffer) => void; signal?: AbortSignal;
+  }) {
     const created = await this.json<{ Id: string }>("POST", `/containers/${id}/exec`, {
       AttachStdout: true, AttachStderr: true, AttachStdin: false, Tty: false,
       Cmd: opts.cmd, Env: opts.env, WorkingDir: opts.workdir, User: opts.user,
@@ -108,12 +116,19 @@ export class Docker {
           res.resume();
           return reject(new DockerError(res.statusCode ?? 500, "exec start failed"));
         }
-        const demux = new Demux((stream, chunk) => (stream === 2 ? out.stderr : out.stdout).push(chunk));
+        const demux = new Demux((stream, chunk) => {
+          (stream === 2 ? out.stderr : out.stdout).push(chunk);
+          if (opts.onChunk && (stream === 1 || stream === 2)) opts.onChunk(stream, chunk);
+        });
         res.on("data", (c: Buffer) => demux.push(c));
         res.on("end", () => resolve());
         res.on("error", reject);
       });
       req.setTimeout(opts.timeoutMs, () => req.destroy(new ExecDeadline()));
+      if (opts.signal) {
+        if (opts.signal.aborted) return req.destroy(new ExecDeadline());
+        opts.signal.addEventListener("abort", () => req.destroy(new ExecDeadline()), { once: true });
+      }
       req.on("error", reject);
       req.end(body);
     });

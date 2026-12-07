@@ -5,8 +5,8 @@ import { connect } from "node:net";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { DEFAULT_POLICY, limitsFor, parsePolicy } from "../src/sandbox/policy.ts";
-import { egressPassword, workspacePath } from "../src/sandbox/broker.ts";
+import { DEFAULT_POLICY, hostAllowed, limitsFor, parsePolicy } from "../src/sandbox/policy.ts";
+import { egressPassword, StreamRedactor, workspacePath } from "../src/sandbox/broker.ts";
 import { tarSingleFile, untarFirstFile } from "../src/sandbox/tar.ts";
 import { denyList, EgressProxy, unmap } from "../src/sandbox/egress.ts";
 import { Capped, Demux } from "../src/sandbox/docker.ts";
@@ -104,7 +104,10 @@ test("egress proxy: authenticates sessions, checks resolved addresses, prefers I
     "good.test": [{ address: "::1", family: 6 }, { address: "127.0.0.1", family: 4 }],
     "evil.test": [{ address: "10.0.0.5", family: 4 }],
   } as Record<string, { address: string; family: number }[]>)[host] ?? [];
-  const proxy = new EgressProxy({ key, ports: [port], deny, auditDir: dir, log: () => {}, resolve });
+  const owner = "11111111-1111-4111-8111-111111111111";
+  const other = "22222222-2222-4222-8222-222222222222";
+  const allowedHosts = (tenant: string | undefined) => (tenant === other ? ["*.allowed.test"] : ["*"]);
+  const proxy = new EgressProxy({ key, ports: [port], deny, auditDir: dir, log: () => {}, resolve, allowedHosts });
   assert.deepEqual(await proxy.targets("good.test", port), ["127.0.0.1", "::1"]);
   await assert.rejects(proxy.targets("evil.test", port), /denied addresses/);
   await assert.rejects(proxy.targets("good.test", port + 1), /not allowed/);
@@ -135,4 +138,45 @@ test("egress proxy: authenticates sessions, checks resolved addresses, prefers I
   const uuidSession = "0f8fad5b-d9cb-469f-a165-70867728950e";
   assert.equal(await connectVia(`${uuidSession}:${egressPassword(key, uuidSession)}`, `good.test:${port}`), "200+body");
   assert.equal(await connectVia(`${uuidSession}:${egressPassword(key, session)}`, `good.test:${port}`), "407");
+  // v2 credentials bind the tenant; its allowlist applies, and the tenant cannot be swapped.
+  const ownerUser = `${uuidSession}.${owner}`;
+  const otherUser = `${uuidSession}.${other}`;
+  assert.equal(await connectVia(`${ownerUser}:${egressPassword(key, ownerUser)}`, `good.test:${port}`), "200+body");
+  assert.equal(await connectVia(`${otherUser}:${egressPassword(key, otherUser)}`, `good.test:${port}`), "403");
+  assert.equal(await connectVia(`${otherUser}:${egressPassword(key, ownerUser)}`, `good.test:${port}`), "407");
+});
+
+test("policy v2: presets, aggregate quotas, egress allowlists, cpu weight", () => {
+  const owner = "11111111-1111-4111-8111-111111111111";
+  const p = parsePolicy({
+    global: { sandboxCpuShares: 256 },
+    tenants: { [owner]: { preset: "owner", secrets: ["GITHUB_TOKEN"], egressAllow: ["github.com", "*.github.com"] } },
+  });
+  const o = limitsFor(p, owner);
+  assert.deepEqual(o.profiles, ["shell", "browser", "agents"]);
+  assert.deepEqual(o.network, ["none", "egress"]);
+  assert.deepEqual(o.secrets, ["GITHUB_TOKEN"]);
+  assert.equal(o.maxTotalMemoryMb, 8192);
+  assert.equal(p.global.sandboxCpuShares, 256);
+  // Nobody else inherits the owner's grants.
+  const d = limitsFor(p, "33333333-3333-4333-8333-333333333333");
+  assert.deepEqual(d.profiles, ["shell"]);
+  assert.deepEqual(d.network, ["none"]);
+  assert.deepEqual(d.secrets, []);
+  assert.equal(DEFAULT_POLICY.presets.owner!.secrets, undefined, "the owner preset names no secrets");
+  assert.throws(() => parsePolicy({ tenants: { [owner]: { preset: "root" } } }), /preset/);
+  assert.throws(() => parsePolicy({ tenants: { [owner]: { egressAllow: ["http://x"] } } }), /egressAllow/);
+  assert.throws(() => parsePolicy({ global: { sandboxCpuShare: 1 } }), /not a known key/);
+  assert.ok(hostAllowed("api.github.com", o.egressAllow));
+  assert.ok(hostAllowed("GitHub.com.", o.egressAllow));
+  assert.ok(!hostAllowed("evilgithub.com", o.egressAllow));
+  assert.ok(!hostAllowed("github.com.evil.test", o.egressAllow));
+});
+
+test("stream redaction catches secrets split across chunks", () => {
+  const r = new StreamRedactor([{ name: "TOKEN", value: "s3cr3t-value" }]);
+  const out = ["abc s3cr", "3t-va", "lue def s3c", "r3t-value"].map((c) => r.push(c)).join("") + r.end();
+  assert.equal(out, "abc [REDACTED:TOKEN] def [REDACTED:TOKEN]");
+  const plain = new StreamRedactor([]);
+  assert.equal(plain.push("x") + plain.end(), "x");
 });

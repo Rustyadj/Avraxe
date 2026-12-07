@@ -67,8 +67,44 @@ const ENV_NAME = /^[A-Za-z_][A-Za-z0-9_]{0,63}$/;
 const SECRET_NAME = /^[A-Z][A-Z0-9_]{0,63}$/;
 const MAX_BODY = 16 * 1024 * 1024;
 const LABEL = "avraxe.sandbox";
+const AGENTD = "/opt/avraxe/agentd.py";
+const PROCS = "/workspace/.avraxe/procs";
+const PROCESS_NAME = /^[a-z0-9][a-z0-9-]{0,39}$/;
 
-export const egressPassword = (key: Buffer, sessionId: string) => createHmac("sha256", key).update("egress:" + sessionId).digest("hex");
+interface ProcessStatus {
+  name: string; kind: string; state: string; pid: number | null; exitCode: number | null; restarts: number;
+  startedAt: string | null; restart: string; argv: string[]; secrets: string[]; logBytes: Record<string, number>;
+}
+
+function redactor(secrets: { name: string; value: string }[]) {
+  return (text: string) => secrets.reduce((t, { name, value }) => (value.length >= 4 ? t.split(value).join(`[REDACTED:${name}]`) : t), text);
+}
+
+/** Redacts secrets in a stream. Only a tail that could begin a secret is held back, so ordinary output is not delayed. */
+export class StreamRedactor {
+  readonly #redact: (t: string) => string;
+  readonly #values: string[];
+  #pending = "";
+  constructor(secrets: { name: string; value: string }[]) {
+    this.#redact = redactor(secrets);
+    this.#values = secrets.map((s) => s.value).filter((v) => v.length >= 4);
+  }
+  push(text: string): string {
+    const all = this.#redact(this.#pending + text);
+    let hold = 0;
+    for (const v of this.#values) {
+      for (let n = Math.min(v.length - 1, all.length); n > hold; n--) {
+        if (all.endsWith(v.slice(0, n))) { hold = n; break; }
+      }
+    }
+    this.#pending = all.slice(all.length - hold);
+    return all.slice(0, all.length - hold);
+  }
+  end(): string { const rest = this.#redact(this.#pending); this.#pending = ""; return rest; }
+}
+
+/** Proxy credential for a sandbox. `user` is "<sessionId>.<tenantId>", so the proxy learns the tenant authentically. */
+export const egressPassword = (key: Buffer, user: string) => createHmac("sha256", key).update("egress:" + user).digest("hex");
 
 function str(value: unknown, name: string, max = 200): string {
   if (typeof value !== "string" || value.length === 0 || value.length > max) throw bad(`${name} must be a non-empty string of at most ${max} characters`);
@@ -217,6 +253,10 @@ export class Broker {
       }
     }
     if (mine.length >= limits.maxSessions) throw new HttpError(429, "QUOTA_EXCEEDED", `tenant session limit ${limits.maxSessions} reached`);
+    const usedMb = mine.reduce((n, s) => n + s.memoryMb, 0);
+    const usedCpus = mine.reduce((n, s) => n + s.cpus, 0);
+    if (usedMb + memoryMb > limits.maxTotalMemoryMb) throw new HttpError(429, "QUOTA_EXCEEDED", `tenant memory quota ${limits.maxTotalMemoryMb} MB reached (${usedMb} MB in use)`);
+    if (usedCpus + cpus > limits.maxTotalCpus + 1e-9) throw new HttpError(429, "QUOTA_EXCEEDED", `tenant CPU quota ${limits.maxTotalCpus} reached (${usedCpus} in use)`);
     if (this.#sessions.size >= policy.global.maxSessions) throw new HttpError(429, "QUOTA_EXCEEDED", "host session limit reached");
     const image = policy.profiles[profile]!.image;
     if (!(await this.#c.docker.imageExists(image))) throw new HttpError(503, "PROFILE_UNAVAILABLE", `image for profile ${profile} is not installed`);
@@ -236,7 +276,8 @@ export class Broker {
     const env = ["HOME=/workspace", "LANG=C.UTF-8", `AVRAXE_SESSION=${id}`];
     const mounts: unknown[] = [{ Type: "volume", Source: volume, Target: "/workspace" }];
     if (network === "egress") {
-      const proxy = `http://${id}:${egressPassword(this.#c.egressKey!, id)}@127.0.0.1:3128`;
+      const user = `${id}.${tenantId}`;
+      const proxy = `http://${user}:${egressPassword(this.#c.egressKey!, user)}@127.0.0.1:3128`;
       env.push(`HTTP_PROXY=${proxy}`, `HTTPS_PROXY=${proxy}`, `http_proxy=${proxy}`, `https_proxy=${proxy}`, "NO_PROXY=localhost,127.0.0.1");
       mounts.push({ Type: "volume", Source: this.#c.egressVolume, Target: "/run/egress", ReadOnly: true });
     }
@@ -265,6 +306,7 @@ export class Broker {
         Memory: memoryMb * 1024 * 1024,
         MemorySwap: memoryMb * 1024 * 1024,
         NanoCpus: Math.round(cpus * 1e9),
+        CpuShares: policy.global.sandboxCpuShares,
         ShmSize: policy.profiles[profile]!.shmMb * 1024 * 1024,
         Tmpfs: { "/tmp": "rw,nosuid,nodev,size=256m" },
         Mounts: mounts,
@@ -287,6 +329,8 @@ export class Broker {
     };
     this.#sessions.set(id, session);
     await this.audit({ event: "session.created", session: id, tenant: tenantId, agent: agentId, workspace, profile, network, memoryMb, cpus, pids, ttl });
+    await this.#recoverProcesses(session, limits).catch((error) =>
+      this.#log("process recovery failed", { session: id, error: String(error) }));
     return this.#view(session);
   }
 
@@ -310,7 +354,36 @@ export class Broker {
     return { closed: true };
   }
 
-  async exec(id: unknown, body: Record<string, unknown>) {
+  /** Validates env and resolves named tool secrets against the tenant's policy. */
+  async #environment(body: Record<string, unknown>, limits: Limits) {
+    const env: string[] = [];
+    for (const [k, v] of Object.entries((body.env ?? {}) as Record<string, unknown>)) {
+      if (!ENV_NAME.test(k) || typeof v !== "string" || v.length > 8192) throw bad(`env ${k} is invalid`);
+      env.push(`${k}=${v}`);
+    }
+    if (env.length > 64) throw bad("at most 64 env entries");
+    const requested = body.secrets === undefined ? [] : (Array.isArray(body.secrets) ? body.secrets : null);
+    if (!requested || !requested.every((n) => typeof n === "string" && SECRET_NAME.test(n))) throw bad("secrets must be a list of NAMEs");
+    return { env, secrets: await this.#secretValues(requested as string[], limits) };
+  }
+
+  async #secretValues(names: string[], limits: Limits) {
+    const secrets: { name: string; value: string }[] = [];
+    for (const name of new Set(names)) {
+      if (!limits.secrets.includes(name)) throw denied(`secret ${name} is not permitted for this tenant`);
+      if (!this.#c.secretsDir) throw new HttpError(503, "SECRETS_UNAVAILABLE", "No tool secrets are configured");
+      const value = (await readFile(posix.join(this.#c.secretsDir, name), "utf8").catch(() => "")).trim();
+      if (!value) throw new HttpError(503, "SECRETS_UNAVAILABLE", `secret ${name} is not installed`);
+      secrets.push({ name, value });
+    }
+    return secrets;
+  }
+
+  /**
+   * Run a command. With onChunk, output is also delivered (redacted) while it runs;
+   * the returned result is the same either way.
+   */
+  async exec(id: unknown, body: Record<string, unknown>, onChunk?: (stream: "stdout" | "stderr", text: string) => void, signal?: AbortSignal) {
     const tenantId = uuid(body.tenantId, "tenantId");
     const s = this.#session(id, tenantId);
     const limits = limitsFor(this.#c.policy(), tenantId);
@@ -323,37 +396,29 @@ export class Broker {
     const timeoutMs = int(body.timeoutMs, "timeoutMs", Math.min(60_000, limits.maxTimeoutMs), 1000, limits.maxTimeoutMs);
     const maxOutputBytes = int(body.maxOutputBytes, "maxOutputBytes", Math.min(262_144, limits.maxOutputBytes), 1024, limits.maxOutputBytes);
     const cwd = body.cwd === undefined ? "/workspace" : workspacePath(body.cwd);
-    const env: string[] = [];
-    for (const [k, v] of Object.entries((body.env ?? {}) as Record<string, unknown>)) {
-      if (!ENV_NAME.test(k) || typeof v !== "string" || v.length > 8192) throw bad(`env ${k} is invalid`);
-      env.push(`${k}=${v}`);
-    }
-    if (env.length > 64) throw bad("at most 64 env entries");
-    const requested = body.secrets === undefined ? [] : (Array.isArray(body.secrets) ? body.secrets : null);
-    if (!requested || !requested.every((n) => typeof n === "string" && SECRET_NAME.test(n))) throw bad("secrets must be a list of NAMEs");
-    const secrets: { name: string; value: string }[] = [];
-    for (const name of new Set(requested as string[])) {
-      if (!limits.secrets.includes(name)) throw denied(`secret ${name} is not permitted for this tenant`);
-      if (!this.#c.secretsDir) throw new HttpError(503, "SECRETS_UNAVAILABLE", "No tool secrets are configured");
-      const value = (await readFile(posix.join(this.#c.secretsDir, name), "utf8").catch(() => "")).trim();
-      if (!value) throw new HttpError(503, "SECRETS_UNAVAILABLE", `secret ${name} is not installed`);
-      secrets.push({ name, value });
-      env.push(`${name}=${value}`);
-    }
+    const { env, secrets } = await this.#environment(body, limits);
+    for (const { name, value } of secrets) env.push(`${name}=${value}`);
+    const redact = redactor(secrets);
 
     const auditId = randomBytes(8).toString("hex");
     const started = Date.now();
     s.busy++;
     s.lastUsedAt = started;
     let result: { exitCode: number | null; timedOut: boolean; terminated: boolean; stdout: string; stderr: string; stdoutTruncated: boolean; stderrTruncated: boolean; bytes: number };
+    const live = onChunk ? { stdout: new StreamRedactor(secrets), stderr: new StreamRedactor(secrets) } : null;
     try {
       // The in-container `timeout` is the primary stop; the broker's deadline is the backstop.
       const seconds = Math.ceil(timeoutMs / 1000);
       const out = await this.#c.docker.exec(s.containerId, {
         cmd: ["timeout", "-s", "KILL", `${seconds}s`, ...argv], env, workdir: cwd, user: this.#c.sandboxUser,
-        maxBytes: maxOutputBytes, timeoutMs: timeoutMs + 15_000,
+        maxBytes: maxOutputBytes, timeoutMs: timeoutMs + 15_000, signal,
+        onChunk: live ? (stream, chunk) => {
+          const name = stream === 2 ? "stderr" : "stdout";
+          const text = live[name].push(chunk.toString("utf8"));
+          if (text) onChunk!(name, text);
+        } : undefined,
       });
-      const redact = (text: string) => secrets.reduce((t, { name, value }) => (value.length >= 4 ? t.split(value).join(`[REDACTED:${name}]`) : t), text);
+      if (live) for (const name of ["stdout", "stderr"] as const) { const rest = live[name].end(); if (rest) onChunk!(name, rest); }
       result = {
         exitCode: out.exitCode, timedOut: out.exitCode === 137 && Date.now() - started >= seconds * 1000 - 250, terminated: false,
         stdout: redact(out.stdout.toString()), stderr: redact(out.stderr.toString()),
@@ -361,8 +426,10 @@ export class Broker {
       };
     } catch (error) {
       if (!(error instanceof ExecDeadline)) throw error;
-      await this.#destroy(s, "exec deadline exceeded");
-      result = { exitCode: null, timedOut: true, terminated: true, stdout: "", stderr: "", stdoutTruncated: false, stderrTruncated: false, bytes: 0 };
+      // A deadline (or a streaming client that went away) may leave the command running:
+      // the only safe stop is removing the sandbox. The workspace persists.
+      await this.#destroy(s, signal?.aborted ? "streaming client disconnected" : "exec deadline exceeded");
+      result = { exitCode: null, timedOut: !signal?.aborted, terminated: true, stdout: "", stderr: "", stdoutTruncated: false, stderrTruncated: false, bytes: 0 };
     } finally {
       s.busy--;
       s.lastUsedAt = Date.now();
@@ -370,13 +437,200 @@ export class Broker {
     const durationMs = Date.now() - started;
     if (!result.terminated) s.overQuota = (await this.#workspaceMb(s)) > limits.maxWorkspaceMb;
     await this.audit({
-      event: "exec", auditId, session: s.id, tenant: tenantId, agent: s.agentId, workspace: s.workspace,
+      event: "exec", auditId, session: s.id, tenant: tenantId, agent: s.agentId, workspace: s.workspace, streamed: Boolean(onChunk),
       argv: argv.map((a) => a.slice(0, 512)).slice(0, 32), argvSha256: createHash("sha256").update(JSON.stringify(argv)).digest("hex"),
       cwd, secrets: secrets.map((x) => x.name), exitCode: result.exitCode, timedOut: result.timedOut, terminated: result.terminated,
       durationMs, bytes: result.bytes, overQuota: s.overQuota,
     });
     const { bytes: _bytes, ...visible } = result;
     return { auditId, sessionId: s.id, durationMs, overQuota: s.overQuota, ...visible };
+  }
+
+  // ------------------------------------------------------ managed processes (agentd)
+
+  /** One request to the sandbox's agentd supervisor. */
+  async #agentd(s: Session, req: Record<string, unknown>, opts: { timeoutMs?: number; secrets?: unknown } = {}) {
+    const env = opts.secrets === undefined ? [] : [`AVRAXE_CTL_SECRETS=${Buffer.from(JSON.stringify(opts.secrets)).toString("base64")}`];
+    const timeoutMs = opts.timeoutMs ?? 30_000;
+    const out = await this.#c.docker.exec(s.containerId, {
+      cmd: ["python3", AGENTD, "ctl", Buffer.from(JSON.stringify(req)).toString("base64")], env, workdir: "/workspace",
+      user: this.#c.sandboxUser, maxBytes: 4 * 1024 * 1024, timeoutMs: timeoutMs + 15_000,
+    }).catch((e) => { throw e instanceof ExecDeadline ? new HttpError(504, "TIMEOUT", "process supervisor did not answer in time") : e; });
+    let reply: { ok?: boolean; result?: Record<string, unknown>; code?: string; error?: string };
+    try { reply = JSON.parse(out.stdout.toString()); }
+    catch { throw new HttpError(503, "PROCESSES_UNAVAILABLE", "this sandbox has no process supervisor (rebuild the profile image)"); }
+    if (reply.ok) return reply.result ?? {};
+    const status = { NOT_FOUND: 404, BAD_REQUEST: 400, CONFLICT: 409, TIMEOUT: 504, UNAVAILABLE: 503 }[reply.code ?? ""] ?? 502;
+    const code = { NOT_FOUND: "PROCESS_NOT_FOUND", UNAVAILABLE: "PROCESSES_UNAVAILABLE" }[reply.code ?? ""] ?? reply.code ?? "RUNTIME_ERROR";
+    throw new HttpError(status, code, reply.error ?? "process supervisor error");
+  }
+
+  /** A new sandbox on a workspace restarts its registered processes; give back the secrets they need. */
+  async #recoverProcesses(s: Session, limits: Limits) {
+    const listed = await this.#agentd(s, { op: "list" }).catch(() => null);
+    const waiting = ((listed?.processes ?? []) as ProcessStatus[]).filter((p) => p.state === "waiting-secrets");
+    if (!waiting.length) return { recovered: [] as string[], skipped: [] as string[] };
+    const secrets: Record<string, Record<string, string>> = {};
+    const skipped: string[] = [];
+    for (const p of waiting) {
+      try {
+        secrets[p.name] = Object.fromEntries((await this.#secretValues(p.secrets, limits)).map((x) => [x.name, x.value]));
+      } catch { skipped.push(p.name); }   // a secret no longer granted: the process stays stopped
+    }
+    const r = Object.keys(secrets).length ? await this.#agentd(s, { op: "recover" }, { secrets }) : { started: [] };
+    const recovered = (r.started ?? []) as string[];
+    await this.audit({ event: "process.recovered", session: s.id, tenant: s.tenantId, agent: s.agentId, workspace: s.workspace, recovered, skipped });
+    return { recovered, skipped };
+  }
+
+  #processView(p: ProcessStatus) {
+    return { name: p.name, kind: p.kind, state: p.state, pid: p.pid, exitCode: p.exitCode, restarts: p.restarts, startedAt: p.startedAt,
+      restart: p.restart, argv: p.argv, secrets: p.secrets, logBytes: p.logBytes };
+  }
+
+  async listProcesses(id: unknown, tenantId: string) {
+    const s = this.#session(id, tenantId);
+    s.lastUsedAt = Date.now();
+    let r = await this.#agentd(s, { op: "list" });
+    if (((r.processes ?? []) as ProcessStatus[]).some((p) => p.state === "waiting-secrets")) {
+      await this.#recoverProcesses(s, limitsFor(this.#c.policy(), tenantId));
+      r = await this.#agentd(s, { op: "list" });
+    }
+    return { sessionId: s.id, supervising: r.supervising !== false, processes: ((r.processes ?? []) as ProcessStatus[]).map((p) => this.#processView(p)) };
+  }
+
+  async startProcess(id: unknown, body: Record<string, unknown>) {
+    const tenantId = uuid(body.tenantId, "tenantId");
+    const s = this.#session(id, tenantId);
+    const limits = limitsFor(this.#c.policy(), tenantId);
+    if (s.overQuota) throw new HttpError(507, "WORKSPACE_QUOTA", `workspace exceeds ${limits.maxWorkspaceMb} MB`);
+    const name = str(body.name, "name", 40);
+    if (!PROCESS_NAME.test(name)) throw bad("name must be lowercase letters, digits and dashes");
+    if (!Array.isArray(body.argv) || body.argv.length === 0 || body.argv.length > 256
+      || !body.argv.every((a) => typeof a === "string" && a.length <= 65_536 && !a.includes("\0"))) throw bad("argv must be 1-256 strings");
+    const kind = body.kind ?? "process";
+    if (kind !== "process" && kind !== "mcp") throw bad("kind must be process or mcp");
+    const restart = body.restart ?? "on-failure";
+    if (!["never", "on-failure", "always"].includes(restart as string)) throw bad("restart must be never, on-failure or always");
+    const maxRestarts = int(body.maxRestarts, "maxRestarts", 10, 0, 1000);
+    const cwd = body.cwd === undefined ? "/workspace" : workspacePath(body.cwd);
+    const { env, secrets } = await this.#environment(body, limits);
+    const spec = {
+      op: "start", name, argv: body.argv, cwd, kind, restart, maxRestarts, stdin: body.stdin === true,
+      env: Object.fromEntries(env.map((e) => [e.slice(0, e.indexOf("=")), e.slice(e.indexOf("=") + 1)])),
+      secrets: secrets.map((x) => x.name), maxProcesses: limits.maxProcesses,
+    };
+    s.lastUsedAt = Date.now();
+    const r = await this.#agentd(s, spec, { secrets: Object.fromEntries(secrets.map((x) => [x.name, x.value])) });
+    await this.audit({ event: "process.started", session: s.id, tenant: tenantId, agent: s.agentId, workspace: s.workspace, name, kind, restart,
+      argv: (body.argv as string[]).map((a) => a.slice(0, 512)).slice(0, 32), secrets: spec.secrets });
+    return { sessionId: s.id, ...this.#processView(r as unknown as ProcessStatus) };
+  }
+
+  async processAction(id: unknown, name: string, action: "status" | "stop" | "restart" | "remove", tenantId: string) {
+    const s = this.#session(id, tenantId);
+    if (!PROCESS_NAME.test(name)) throw bad("invalid process name");
+    s.lastUsedAt = Date.now();
+    const req = action === "remove" ? { op: "stop", name, remove: true } : { op: action, name };
+    if (action === "restart") {
+      // Secret values are not kept by agentd beyond the process; supply them again.
+      const status = await this.#agentd(s, { op: "status", name }) as unknown as ProcessStatus;
+      const values = await this.#secretValues(status.secrets, limitsFor(this.#c.policy(), tenantId));
+      await this.#agentd(s, { op: "stop", name });
+      const r = await this.#agentd(s, { op: "start", name, argv: status.argv, restart: status.restart, kind: status.kind,
+        ...(await this.#specOf(s, name)), secrets: status.secrets }, { secrets: Object.fromEntries(values.map((x) => [x.name, x.value])) });
+      await this.audit({ event: "process.restarted", session: s.id, tenant: tenantId, agent: s.agentId, workspace: s.workspace, name });
+      return this.#processView(r as unknown as ProcessStatus);
+    }
+    const r = await this.#agentd(s, req, { timeoutMs: 30_000 });
+    if (action !== "status") await this.audit({ event: `process.${action === "remove" ? "removed" : "stopped"}`, session: s.id, tenant: tenantId, agent: s.agentId, workspace: s.workspace, name });
+    return this.#processView(r as unknown as ProcessStatus);
+  }
+
+  /** The stored spec's cwd/env/stdin/maxRestarts (status does not carry them). */
+  async #specOf(s: Session, name: string) {
+    const out = await this.#c.docker.exec(s.containerId, {
+      cmd: ["cat", `${PROCS}/${name}/spec.json`], env: [], workdir: "/workspace", user: this.#c.sandboxUser, maxBytes: 1 << 20, timeoutMs: 10_000,
+    });
+    try {
+      const spec = JSON.parse(out.stdout.toString()) as Record<string, unknown>;
+      return { cwd: spec.cwd, env: spec.env ?? {}, stdin: spec.stdin === true, maxRestarts: spec.maxRestarts ?? 10 };
+    } catch { return {}; }
+  }
+
+  async processStdin(id: unknown, name: string, body: Record<string, unknown>) {
+    const tenantId = uuid(body.tenantId, "tenantId");
+    const s = this.#session(id, tenantId);
+    if (!PROCESS_NAME.test(name)) throw bad("invalid process name");
+    const data = typeof body.data === "string" ? Buffer.from(body.data, "utf8")
+      : typeof body.dataBase64 === "string" ? Buffer.from(body.dataBase64, "base64") : null;
+    if (!data || data.length > 1 << 20) throw bad("data or dataBase64 (at most 1 MB) is required");
+    s.lastUsedAt = Date.now();
+    await this.#agentd(s, { op: "stdin", name, dataBase64: data.toString("base64") });
+    await this.audit({ event: "process.stdin", session: s.id, tenant: tenantId, agent: s.agentId, workspace: s.workspace, name, bytes: data.length });
+    return { written: data.length };
+  }
+
+  /** One JSON-RPC message to an MCP stdio server; requests wait for their response. */
+  async mcp(id: unknown, name: string, body: Record<string, unknown>) {
+    const tenantId = uuid(body.tenantId, "tenantId");
+    const s = this.#session(id, tenantId);
+    if (!PROCESS_NAME.test(name)) throw bad("invalid process name");
+    const message = body.message as Record<string, unknown> | undefined;
+    if (typeof message !== "object" || message === null || Array.isArray(message) || message.jsonrpc !== "2.0" || typeof message.method !== "string") {
+      throw bad("message must be a JSON-RPC 2.0 request or notification");
+    }
+    const timeoutMs = int(body.timeoutMs, "timeoutMs", 30_000, 1000, 300_000);
+    s.busy++;
+    s.lastUsedAt = Date.now();
+    const started = Date.now();
+    try {
+      const r = await this.#agentd(s, { op: "mcp", name, message, timeoutMs }, { timeoutMs });
+      const status = await this.#agentd(s, { op: "status", name }).catch(() => null) as ProcessStatus | null;
+      const redact = redactor(status ? await this.#secretValues(status.secrets, limitsFor(this.#c.policy(), tenantId)).catch(() => []) : []);
+      await this.audit({ event: "mcp", session: s.id, tenant: tenantId, agent: s.agentId, workspace: s.workspace, name,
+        method: message.method, tool: (message.params as Record<string, unknown> | undefined)?.name, durationMs: Date.now() - started });
+      return JSON.parse(redact(JSON.stringify(r))) as Record<string, unknown>;
+    } finally {
+      s.busy--;
+      s.lastUsedAt = Date.now();
+    }
+  }
+
+  /**
+   * A process log from a byte offset. With waitMs, follows the log until the process
+   * ends or waitMs passes, delivering chunks through onChunk. Secrets the process was
+   * given are redacted.
+   */
+  async processLogs(id: unknown, name: string, tenantId: string, q: { stream: string; offset: number; waitMs: number; maxBytes: number },
+    onChunk?: (text: string) => void, signal?: AbortSignal) {
+    const s = this.#session(id, tenantId);
+    if (!PROCESS_NAME.test(name)) throw bad("invalid process name");
+    if (q.stream !== "stdout" && q.stream !== "stderr") throw bad("stream must be stdout or stderr");
+    const status = await this.#agentd(s, { op: "status", name }) as unknown as ProcessStatus;
+    const secrets = await this.#secretValues(status.secrets, limitsFor(this.#c.policy(), tenantId)).catch(() => []);
+    const live = new StreamRedactor(secrets);
+    s.lastUsedAt = Date.now();
+    if (q.waitMs > 0) s.busy++;
+    let text = "";
+    let bytes = 0;
+    try {
+      const out = await this.#c.docker.exec(s.containerId, {
+        cmd: q.waitMs > 0 ? ["python3", AGENTD, "follow", name, q.stream, String(q.offset), String(Math.ceil(q.waitMs / 1000))]
+          : ["sh", "-c", 'tail -c +"$1" "$2" | head -c "$3"', "sh", String(q.offset + 1), `${PROCS}/${name}/${q.stream}.log`, String(q.maxBytes)],
+        env: [], workdir: "/workspace", user: this.#c.sandboxUser, maxBytes: q.maxBytes, timeoutMs: q.waitMs + 20_000, signal,
+        onChunk: onChunk ? (_stream, chunk) => { const t = live.push(chunk.toString("utf8")); if (t) onChunk(t); } : undefined,
+      });
+      bytes = out.stdout.total;
+      if (onChunk) { const rest = live.end(); if (rest) onChunk(rest); }
+      else text = redactor(secrets)(out.stdout.toString());
+    } catch (error) {
+      if (!(error instanceof ExecDeadline) || !signal?.aborted) throw error;
+    } finally {
+      if (q.waitMs > 0) s.busy--;
+      s.lastUsedAt = Date.now();
+    }
+    return { name, stream: q.stream, offset: q.offset, nextOffset: q.offset + bytes, text };
   }
 
   async #workspaceMb(s: Session): Promise<number> {
@@ -448,6 +702,17 @@ export class Broker {
       res.writeHead(status, { "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store" });
       res.end(JSON.stringify(body));
     };
+    /** Newline-delimited JSON events; the signal fires when the client goes away. */
+    const ndjson = (res: ServerResponse) => {
+      const controller = new AbortController();
+      res.writeHead(200, { "Content-Type": "application/x-ndjson; charset=utf-8", "Cache-Control": "no-store", "X-Accel-Buffering": "no" });
+      res.on("close", () => { if (!res.writableEnded) controller.abort(); });
+      return {
+        signal: controller.signal,
+        write: (event: unknown) => { if (!res.writableEnded) res.write(JSON.stringify(event) + "\n"); },
+        end: (event: unknown) => { if (!res.writableEnded) res.end(JSON.stringify(event) + "\n"); },
+      };
+    };
     const readJson = async (req: IncomingMessage) => {
       let size = 0;
       const chunks: Buffer[] = [];
@@ -489,11 +754,44 @@ export class Broker {
           if (parts.length === 4 && parts[3] === "exec" && method === "POST") return send(res, 200, await this.exec(parts[2], await readJson(req)));
           if (parts.length === 4 && parts[3] === "files" && method === "PUT") return send(res, 200, await this.writeFile(parts[2], await readJson(req)));
           if (parts.length === 4 && parts[3] === "files" && method === "GET") return send(res, 200, await this.readFile(parts[2], tenantParam(), url.searchParams.get("path")));
+          if (parts.length === 5 && parts[3] === "exec" && parts[4] === "stream" && method === "POST") {
+            const body = await readJson(req);
+            const stream = ndjson(res);
+            const result = await this.exec(parts[2], body, (name, data) => stream.write({ type: "output", stream: name, data }), stream.signal);
+            return stream.end({ type: "exit", ...result, stdout: undefined, stderr: undefined });
+          }
+          if (parts[3] === "processes") {
+            const name = parts[4];
+            if (parts.length === 4 && method === "GET") return send(res, 200, await this.listProcesses(parts[2], tenantParam()));
+            if (parts.length === 4 && method === "POST") return send(res, 201, await this.startProcess(parts[2], await readJson(req)));
+            if (parts.length === 5 && method === "GET") return send(res, 200, await this.processAction(parts[2], name!, "status", tenantParam()));
+            if (parts.length === 5 && method === "DELETE") {
+              return send(res, 200, await this.processAction(parts[2], name!, url.searchParams.get("remove") === "true" ? "remove" : "stop", tenantParam()));
+            }
+            if (parts.length === 6 && method === "POST" && parts[5] === "restart") return send(res, 200, await this.processAction(parts[2], name!, "restart", uuid((await readJson(req)).tenantId, "tenantId")));
+            if (parts.length === 6 && method === "POST" && parts[5] === "stdin") return send(res, 200, await this.processStdin(parts[2], name!, await readJson(req)));
+            if (parts.length === 6 && method === "POST" && parts[5] === "mcp") return send(res, 200, await this.mcp(parts[2], name!, await readJson(req)));
+            if (parts.length === 6 && method === "GET" && parts[5] === "logs") {
+              const q = {
+                stream: url.searchParams.get("stream") ?? "stdout",
+                offset: int(Number(url.searchParams.get("offset") ?? 0), "offset", 0, 0, Number.MAX_SAFE_INTEGER),
+                waitMs: int(Number(url.searchParams.get("waitMs") ?? 0), "waitMs", 0, 0, 600_000),
+                maxBytes: int(Number(url.searchParams.get("maxBytes") ?? 262_144), "maxBytes", 262_144, 1, 16_777_216),
+              };
+              if (q.waitMs === 0) return send(res, 200, await this.processLogs(parts[2], name!, tenantParam(), q));
+              const stream = ndjson(res);
+              const r = await this.processLogs(parts[2], name!, tenantParam(), q, (data) => stream.write({ type: "output", stream: q.stream, data }), stream.signal);
+              return stream.end({ type: "end", ...r, text: undefined });
+            }
+          }
         }
         if (method === "GET" && parts[1] === "limits" && parts.length === 2) return send(res, 200, limitsFor(this.#c.policy(), tenantParam()));
         throw new HttpError(404, "NOT_FOUND", "Route not found");
       })().catch(async (error: unknown) => {
-        if (res.headersSent) return void res.end();
+        if (res.headersSent) {
+          const e = error instanceof HttpError ? { error: error.message, code: error.code } : { error: "Sandbox runtime error", code: "RUNTIME_ERROR" };
+          return void res.end(JSON.stringify({ type: "error", ...e }) + "\n");
+        }
         if (error instanceof HttpError) {
           if (error.status === 403) await this.audit({ event: "denied", path: url.pathname, reason: error.message }).catch(() => undefined);
           return send(res, error.status, { error: error.message, code: error.code });
