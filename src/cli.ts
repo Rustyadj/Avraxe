@@ -6,13 +6,15 @@ import { createApp } from "./http/app.ts";
 import { Worker } from "./execution/worker.ts";
 import { RuntimeRegistry } from "./runtimes/runtime.ts";
 import { openAiCompatibleRuntime } from "./runtimes/openai-compatible.ts";
+import { createCapabilityRegistry } from "./operations/capabilities.ts";
 import { openAiCompatibleEmbedder } from "./memory/embeddings.ts";
 
 const USAGE = `Usage: avraxe <command>
   migrate                                   apply pending database migrations
   bootstrap --tenant <name> --owner <name>  create a tenant and print its owner token once
   serve                                     run the HTTP API and console
-  worker                                    run the durable task worker`;
+  worker                                    run the durable task worker
+  operator-mcp                              serve the agent-bound operator tools over stdio`;
 
 function flag(args: string[], name: string): string {
   const i = args.indexOf(`--${name}`);
@@ -45,10 +47,15 @@ function onShutdown(fn: () => Promise<void>) {
 async function main(argv: string[]) {
   const [command, ...args] = argv;
   if (!command || command === "--help") return console.log(USAGE);
+  if (command === "operator-mcp") {
+    const { serveOperatorMcp } = await import("./integrations/operator-mcp.ts");
+    return serveOperatorMcp();
+  }
   const config = loadConfig();
   const db = createPool(config.databaseUrl);
   const registry = new RuntimeRegistry();
   if (config.model) registry.register(openAiCompatibleRuntime(config.model));
+  const capabilities = createCapabilityRegistry({ healthTargets: process.env.AVRAXE_HEALTH_TARGETS });
   const embedder = config.embedding ? openAiCompatibleEmbedder(config.embedding) : null;
 
   switch (command) {
@@ -64,7 +71,7 @@ async function main(argv: string[]) {
       return db.end();
     }
     case "serve": {
-      const server = createApp({ db, registry, embedder, vectorMaxDistance: config.vectorMaxDistance, chatWaitMs: config.chatWaitMs, log: log("info") });
+      const server = createApp({ db, registry, capabilities, embedder, vectorMaxDistance: config.vectorMaxDistance, chatWaitMs: config.chatWaitMs, log: log("info") });
       server.headersTimeout = 30_000;
       server.requestTimeout = config.chatWaitMs + 30_000;
       server.listen(config.port, config.host, () => log("info")("listening", { host: config.host, port: config.port, runtimes: config.model ? ["openai-compatible"] : [], semanticRecall: Boolean(embedder) }));
@@ -78,6 +85,7 @@ async function main(argv: string[]) {
       const worker = new Worker({
         db,
         registry,
+        capabilities,
         embedder,
         maxVectorDistance: config.vectorMaxDistance,
         contextTokenBudget: config.contextTokenBudget,

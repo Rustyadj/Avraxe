@@ -16,6 +16,7 @@
     "test": "node --experimental-strip-types --test --test-concurrency=1 'test/**/*.test.ts'"
   },
   "dependencies": {
+    "@modelcontextprotocol/sdk": "1.32.2",
     "pg": "^8.23.1"
   },
   "devDependencies": {

@@ -1,0 +1,109 @@
+import { Server } from "@modelcontextprotocol/sdk/server/index.js";
+import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
+import { CallToolRequestSchema, ListToolsRequestSchema, type Tool } from "@modelcontextprotocol/sdk/types.js";
+import { AppError } from "../errors.ts";
+import { object, text, uuid } from "../validate.ts";
+
+const tools: Tool[] = [
+  {
+    name: "avraxe_capabilities",
+    description: "Discover Avraxe's currently registered operator capabilities and verifiers.",
+    inputSchema: { type: "object", additionalProperties: false },
+    annotations: { readOnlyHint: true },
+  },
+  {
+    name: "avraxe_take_the_wheel",
+    description: "Queue an authorized Take the Wheel operation. Returns a durable task ID. Check avraxe_operation_status for the independently verified outcome.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        objective: { type: "string", maxLength: 4000 },
+        capability: { type: "string", maxLength: 100 },
+        parameters: { type: "object" },
+        idempotencyKey: { type: "string", maxLength: 200 },
+        threadKey: { type: "string", maxLength: 120 },
+        runAt: { type: "string", format: "date-time" },
+      },
+      required: ["objective", "capability", "parameters", "idempotencyKey"],
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: false, idempotentHint: true },
+  },
+  {
+    name: "avraxe_operation_status",
+    description: "Read the operation's persisted phase, recovery history and verification evidence by task ID.",
+    inputSchema: { type: "object", properties: { taskId: { type: "string", format: "uuid" } }, required: ["taskId"], additionalProperties: false },
+    annotations: { readOnlyHint: true },
+  },
+];
+
+function apiOrigin(value: string | undefined): URL {
+  const url = new URL(value ?? "http://127.0.0.1:3000");
+  const local = url.protocol === "http:" && ["127.0.0.1", "localhost", "[::1]"].includes(url.hostname);
+  if ((!local && url.protocol !== "https:") || url.username || url.password || url.pathname !== "/" || url.search || url.hash) {
+    throw new Error("AVRAXE_API_URL must be an HTTPS origin or a loopback HTTP origin");
+  }
+  return url;
+}
+
+export async function serveOperatorMcp(env: NodeJS.ProcessEnv = process.env): Promise<void> {
+  const origin = apiOrigin(env.AVRAXE_API_URL);
+  const token = env.AVRAXE_AGENT_TOKEN;
+  if (!token || !/^avx_[A-Za-z0-9_-]{43}$/.test(token)) throw new Error("Set AVRAXE_AGENT_TOKEN to an agent-bound bearer token");
+
+  const request = async (path: string, signal: AbortSignal, input?: Record<string, unknown>): Promise<unknown> => {
+    const response = await fetch(new URL(path, origin), {
+      method: input ? "POST" : "GET",
+      headers: { authorization: `Bearer ${token}`, ...(input ? { "content-type": "application/json" } : {}) },
+      body: input ? JSON.stringify(input) : undefined,
+      redirect: "error",
+      signal: AbortSignal.any([signal, AbortSignal.timeout(15_000)]),
+    });
+    const value: unknown = await response.json();
+    if (!response.ok) {
+      const failure = object(value);
+      throw new AppError(response.status, typeof failure.code === "string" ? failure.code : "API_ERROR",
+        typeof failure.error === "string" ? failure.error : "Avraxe could not accept the request");
+    }
+    return value;
+  };
+
+  const server = new Server({ name: "avraxe-operator", version: "1.0.0" }, { capabilities: { tools: {} } });
+  server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools }));
+  server.setRequestHandler(CallToolRequestSchema, async ({ params }, { signal }) => {
+    try {
+      const identity = object(await request("/api/me", signal));
+      if (!identity.agentId) throw new AppError(403, "AGENT_TOKEN_REQUIRED", "Use an agent-bound runtime token");
+      const agentId = uuid(identity.agentId, "agentId");
+      const args = params.arguments ?? {};
+      let result: unknown;
+      switch (params.name) {
+        case "avraxe_capabilities":
+          result = { capabilities: await request("/api/operations/capabilities", signal) };
+          break;
+        case "avraxe_take_the_wheel":
+          result = await request(`/api/agents/${agentId}/operations`, signal, {
+            mode: "take_the_wheel",
+            objective: text(args.objective, "objective"),
+            capability: text(args.capability, "capability", 100),
+            parameters: object(args.parameters),
+            idempotencyKey: text(args.idempotencyKey, "idempotencyKey", 200),
+            threadKey: args.threadKey,
+            runAt: args.runAt,
+          });
+          break;
+        case "avraxe_operation_status":
+          result = await request(`/api/operations/${uuid(args.taskId, "taskId")}`, signal);
+          break;
+        default:
+          throw new AppError(404, "UNKNOWN_TOOL", "Unknown Avraxe tool");
+      }
+      return { structuredContent: object(result), content: [{ type: "text" as const, text: JSON.stringify(result) }] };
+    } catch (error) {
+      const payload = error instanceof AppError ? { code: error.code, error: error.message }
+        : { code: "UNAVAILABLE", error: "The Avraxe tool request could not complete" };
+      return { isError: true, content: [{ type: "text" as const, text: JSON.stringify(payload) }] };
+    }
+  });
+  await server.connect(new StdioServerTransport());
+}

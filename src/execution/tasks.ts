@@ -7,18 +7,22 @@ import { getAgent } from "../agents/agents.ts";
 import type { Principal } from "../identity/principals.ts";
 import { requirePermission } from "../identity/principals.ts";
 import { getCheckpoint, threadKey } from "../intelligence/threads.ts";
+import type { OperationRequest } from "../operations/registry.ts";
 import type { RuntimeRegistry } from "../runtimes/runtime.ts";
 import { text } from "../validate.ts";
 
 export type TaskStatus = "queued" | "running" | "succeeded" | "failed" | "cancelled" | "needs_review";
 export const TERMINAL: readonly TaskStatus[] = ["succeeded", "failed", "cancelled", "needs_review"];
 
+export type OperationStage = "RECEIVED" | "UNDERSTOOD" | "RESEARCHING" | "PLANNED" | "EXECUTING" | "VERIFYING"
+  | "RECOVERING" | "RETRYING" | "REPLANNING" | "BLOCKED" | "AWAITING_AUTHORIZATION" | "VERIFIED_COMPLETE";
+
 export interface Task {
   id: string;
   tenant_id: string;
   agent_id: string;
-  kind: "chat";
-  input: { message: string; threadKey?: string };
+  kind: "chat" | "operation";
+  input: { message: string; threadKey?: string; operation?: OperationRequest };
   idempotency_key: string;
   status: TaskStatus;
   at_most_once: boolean;
@@ -30,7 +34,10 @@ export interface Task {
   lease_expires_at: Date | null;
   dispatched_at: Date | null;
   runtime: string;
-  requested_model: string;
+  requested_model: string | null;
+  operation_stage: OperationStage | null;
+  operation_policy: number | null;
+  verified_evidence_id: string | null;
   actual_model: string | null;
   output: { answer: string; injected: string[]; retrieval: string } | null;
   error: string | null;
@@ -81,7 +88,7 @@ export async function enqueueChat(
       return { task, created: true };
     }
     const existing = (await tx.query<Task>("SELECT * FROM tasks WHERE tenant_id = $1 AND idempotency_key = $2", [principal.tenantId, scopedKey])).rows[0]!;
-    if (existing.agent_id !== agentId || existing.input.message !== message || existing.input.threadKey !== thread) {
+    if (existing.kind !== "chat" || existing.agent_id !== agentId || existing.input.message !== message || existing.input.threadKey !== thread) {
       throw conflict("idempotencyKey was already used for a different request");
     }
     return { task: existing, created: false };
@@ -109,7 +116,7 @@ export async function cancelTask(db: Db, principal: Principal, taskId: string): 
   requirePermission(principal, "write");
   return withTransaction(db, async (tx) => {
     const { rows } = await tx.query<Task>(
-      `UPDATE tasks SET status = 'cancelled', finished_at = clock_timestamp(), updated_at = clock_timestamp()
+      `UPDATE tasks SET status = 'cancelled', operation_stage = CASE WHEN kind = 'operation' THEN 'BLOCKED'::operation_stage END, finished_at = clock_timestamp(), updated_at = clock_timestamp()
         WHERE tenant_id = $1 AND id = $2 AND ($3::uuid IS NULL OR agent_id = $3) AND status = 'queued' RETURNING *`,
       [principal.tenantId, taskId, principal.agentId ?? null],
     );
@@ -117,6 +124,10 @@ export async function cancelTask(db: Db, principal: Principal, taskId: string): 
       const task = await getTask(tx, principal, taskId);
       throw new AppError(409, "NOT_CANCELLABLE", `Task is ${task.status}`);
     }
+    if (rows[0].kind === "operation") await tx.query(
+      "INSERT INTO operation_history (task_id, stage, event, detail) VALUES ($1, 'BLOCKED', 'cancelled', jsonb_build_object('actor', $2::uuid))",
+      [taskId, principal.principalId],
+    );
     await emit(tx, principal.tenantId, "task.cancelled", taskId, { by: principal.principalId });
     return rows[0];
   });
@@ -143,6 +154,13 @@ export async function claimNext(db: Db, workerId: string, leaseMs: number): Prom
 }
 
 const OWNED = "id = $1 AND lease_owner = $2 AND lease_token = $3 AND status = 'running' AND lease_expires_at > clock_timestamp()";
+
+/** Protect a mutation on the same transaction as the current task claim. */
+export async function requireOperationDispatch(q: Queryable, task: Task, workerId: string): Promise<void> {
+  const result = await q.query(`SELECT 1 FROM tasks WHERE ${OWNED} AND operation_stage = 'EXECUTING' FOR UPDATE`,
+    [task.id, workerId, task.lease_token]);
+  if (result.rowCount !== 1) throw new LeaseLost();
+}
 
 export async function renewLease(q: Queryable, task: Task, workerId: string, leaseMs: number): Promise<boolean> {
   const result = await q.query(
@@ -194,6 +212,11 @@ export async function recordContextAndDispatch(
   });
 }
 
+/** Lock a task for an atomic operation-state transition under its existing lease. */
+export async function withTaskLease<T>(db: Db, task: Task, workerId: string, fn: (tx: Tx, current: Task) => Promise<T>): Promise<T> {
+  return withTransaction(db, async (tx) => fn(tx, await owned(tx, task, workerId, "lease_owner = lease_owner", [])));
+}
+
 export async function completeTask(db: Db, task: Task, workerId: string, output: NonNullable<Task["output"]>, actualModel: string | null) {
   return withTransaction(db, async (tx) => {
     const done = await owned(
@@ -214,7 +237,7 @@ const RELEASE = "lease_owner = NULL, lease_token = NULL, lease_expires_at = NULL
 export async function retryOrFail(db: Db, task: Task, workerId: string, error: string, delayMs: number) {
   return withTransaction(db, async (tx) => {
     if (task.attempts >= task.max_attempts) {
-      const failed = await owned(tx, task, workerId, `status = 'failed', error = $4, ${RELEASE}, finished_at = clock_timestamp()`, [error]);
+      const failed = await owned(tx, task, workerId, `status = 'failed', operation_stage = CASE WHEN kind = 'operation' THEN 'BLOCKED'::operation_stage END, error = $4, ${RELEASE}, finished_at = clock_timestamp()`, [error]);
       await emit(tx, task.tenant_id, "task.failed", task.id, { attempt: task.attempts, error });
       return failed;
     }
@@ -232,7 +255,11 @@ export async function retryOrFail(db: Db, task: Task, workerId: string, error: s
 
 export async function failTask(db: Db, task: Task, workerId: string, error: string) {
   return withTransaction(db, async (tx) => {
-    const failed = await owned(tx, task, workerId, `status = 'failed', error = $4, ${RELEASE}, finished_at = clock_timestamp()`, [error]);
+    const failed = await owned(tx, task, workerId, `status = 'failed', operation_stage = CASE WHEN kind = 'operation' THEN 'BLOCKED'::operation_stage END, error = $4, ${RELEASE}, finished_at = clock_timestamp()`, [error]);
+    if (failed.kind === "operation") await tx.query(
+      "INSERT INTO operation_history (task_id, stage, event, detail) VALUES ($1, 'BLOCKED', 'kernel_failed', jsonb_build_object('claim', $2::int))",
+      [task.id, task.attempts],
+    );
     await emit(tx, task.tenant_id, "task.failed", task.id, { attempt: task.attempts, error });
     return failed;
   });
@@ -241,7 +268,7 @@ export async function failTask(db: Db, task: Task, workerId: string, error: stri
 /** Park a task whose side effects may already have happened. A person decides. */
 export async function parkForReview(db: Db, task: Task, workerId: string, error: string) {
   return withTransaction(db, async (tx) => {
-    const parked = await owned(tx, task, workerId, `status = 'needs_review', error = $4, ${RELEASE}, finished_at = clock_timestamp()`, [error]);
+    const parked = await owned(tx, task, workerId, `status = 'needs_review', operation_stage = CASE WHEN kind = 'operation' THEN 'AWAITING_AUTHORIZATION'::operation_stage END, error = $4, ${RELEASE}, finished_at = clock_timestamp()`, [error]);
     await emit(tx, task.tenant_id, "task.needs_review", task.id, { attempt: task.attempts, error });
     return parked;
   });
@@ -250,7 +277,15 @@ export async function parkForReview(db: Db, task: Task, workerId: string, error:
 /** Graceful shutdown before the work finished: give the attempt back. */
 export async function releaseTask(db: Db, task: Task, workerId: string) {
   return withTransaction(db, async (tx) => {
-    const released = await owned(tx, task, workerId, `status = 'queued', attempts = attempts - 1, ${RELEASE}, run_after = clock_timestamp()`, []);
+    const exhausted = task.kind === "operation" && task.attempts >= task.max_attempts;
+    const released = await owned(tx, task, workerId, exhausted
+      ? `status = 'failed', operation_stage = 'BLOCKED', error = 'Worker restart budget exhausted', ${RELEASE}, finished_at = clock_timestamp()`
+      : `status = 'queued', operation_stage = CASE WHEN kind = 'operation' THEN 'RECOVERING'::operation_stage END,
+         attempts = CASE WHEN kind = 'operation' THEN attempts ELSE attempts - 1 END, ${RELEASE}, run_after = clock_timestamp()`, []);
+    if (released.operation_stage) await tx.query(
+      "INSERT INTO operation_history (task_id, stage, event) VALUES ($1, $2, 'worker_interrupted')",
+      [task.id, released.operation_stage],
+    );
     await tx.query("SELECT pg_notify($1, '')", [TASK_NOTIFY_CHANNEL]);
     return released;
   });
@@ -275,13 +310,20 @@ export async function recoverExpiredLeases(db: Db): Promise<{ id: string; status
            WHEN t.dispatched_at IS NOT NULL AND t.at_most_once THEN 'needs_review'
            WHEN t.attempts >= t.max_attempts THEN 'failed'
            ELSE 'queued' END)::task_status,
+         operation_stage = CASE WHEN t.kind = 'operation' THEN (
+           CASE WHEN t.attempts >= t.max_attempts THEN 'BLOCKED' ELSE 'RECOVERING' END
+         )::operation_stage END,
          error = 'Worker lease expired during attempt ' || t.attempts,
          lease_owner = NULL, lease_token = NULL, lease_expires_at = NULL,
          finished_at = CASE WHEN (t.dispatched_at IS NOT NULL AND t.at_most_once) OR t.attempts >= t.max_attempts
                             THEN clock_timestamp() END,
          run_after = clock_timestamp(), updated_at = clock_timestamp()
        FROM expired WHERE t.id = expired.id
-       RETURNING t.id, t.tenant_id, t.status, t.attempts
+       RETURNING t.id, t.tenant_id, t.status, t.attempts, t.operation_stage
+     ), operation_log AS (
+       INSERT INTO operation_history (task_id, stage, event, detail)
+       SELECT id, operation_stage, 'lease_expired', jsonb_build_object('claim', attempts)
+         FROM recovered WHERE operation_stage IS NOT NULL
      ), events AS (
        INSERT INTO outbox (tenant_id, topic, aggregate_id, payload)
        SELECT tenant_id,

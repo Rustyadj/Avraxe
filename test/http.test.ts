@@ -267,3 +267,39 @@ test("only owner-attested outcomes inform calibration or become procedural lesso
   const recalled = await call(runtime, "POST", prefix + "/recall", { query: "artifact checksums" });
   assert.equal(recalled.json.results[0].memory.id, learned.json.id);
 });
+
+test("prose contradiction candidates include paired quotes and use scoped temporal visibility", async () => {
+  const { token } = await tenant(db);
+  const agent = (await call(token, "POST", "/api/agents", { name: "Facts", role: "R" })).json.id;
+  const sibling = (await call(token, "POST", "/api/agents", { name: "Sibling", role: "R" })).json.id;
+  const path = `/api/agents/${agent}/memory`;
+  const own = await call(token, "POST", path, { content: "The vault is encrypted. The Atlas service is enabled.", source: "attested test" });
+  await call(token, "POST", `/api/agents/${sibling}/memory`, { content: "The Atlas service is enabled.", source: "sibling" });
+  const report = await call(token, "POST", path + "/contradictions", { content: "The Atlas service is not enabled. The vault may be unencrypted." });
+  assert.equal(report.status, 200);
+  assert.equal(report.json.recognizedClaims, 1);
+  assert.deepEqual(report.json.candidates.map((c: { memoryId: string; existingQuote: string; proposedQuote: string }) =>
+    [c.memoryId, c.existingQuote, c.proposedQuote]), [[own.json.id, "The Atlas service is enabled.", "The Atlas service is not enabled."]]);
+  const past = await call(token, "POST", path + "/contradictions", { content: "Atlas service is disabled.", knownAt: "2020-01-01" });
+  assert.equal(past.json.candidates.length, 0);
+});
+
+test("a model change preserves an existing agent token, thread, memories and prior task binding", async () => {
+  const { token } = await tenant(db);
+  const agent = (await call(token, "POST", "/api/agents", { name: "Stable", role: "R", model: "first-model" })).json.id;
+  const prefix = `/api/agents/${agent}`;
+  const bound = (await call(token, "POST", "/api/principals", { name: "Runtime", role: "operator", agentId: agent })).json.token;
+  await call(bound, "POST", prefix + "/threads/check", { expectedRevision: 0, goal: "Review ledger", nextAction: "Compare checksum" });
+  await call(bound, "POST", prefix + "/memory", { content: "The checksum is copper", source: "audit" });
+  const first = await call(bound, "POST", prefix + "/chat", { message: "Review the checksum", threadKey: "check" });
+  assert.equal(first.status, 200);
+  assert.equal((await call(bound, "PATCH", prefix + "/model", { model: "second-model" })).status, 403);
+  assert.equal((await call(token, "PATCH", prefix + "/model", { model: "second-model" })).json.id, agent);
+  const next = await call(bound, "POST", prefix + "/chat", { message: "Review the checksum again", threadKey: "check" });
+  assert.equal(next.status, 200);
+  assert.equal((await call(bound, "GET", `/api/tasks/${first.json.taskId}`)).json.requested_model, "first-model");
+  assert.equal((await call(bound, "GET", `/api/tasks/${next.json.taskId}`)).json.requested_model, "second-model");
+  assert.equal(next.json.injected.length, 1);
+  assert.match(fake.requests.at(-1)!.messages.at(-1)!.content, /Compare checksum/);
+  assert.equal((await call(bound, "GET", prefix + "/threads/check")).json.revision, 1);
+});

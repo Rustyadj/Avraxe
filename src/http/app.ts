@@ -5,7 +5,8 @@ import type { Db } from "../db/pool.ts";
 import { schemaIsCurrent } from "../db/migrate.ts";
 import { AppError, badRequest, notFound } from "../errors.ts";
 import { authenticate, createPrincipal, revokePrincipalTokens, requirePermission, requireTenantWide, type Principal } from "../identity/principals.ts";
-import { createAgent, getAgent, listAgents } from "../agents/agents.ts";
+import { changeAgentModel, createAgent, getAgent, listAgents } from "../agents/agents.ts";
+import { proseContradictions } from "../memory/contradictions.ts";
 import { correct, entityKey, experienceCalibration, history, listExperiences, observe, promoteExperience, recordExperience, snapshot } from "../memory/memory.ts";
 import { recall } from "../memory/retrieval.ts";
 import { checkpoint, checkpointHistory, getCheckpoint, THREAD_KEY_PATTERN, unfinishedThreads } from "../intelligence/threads.ts";
@@ -13,12 +14,16 @@ import { graphView, knowledgeGraph } from "../memory/graph.ts";
 import type { Embedder } from "../memory/embeddings.ts";
 import { readEvents } from "../events/outbox.ts";
 import { cancelTask, enqueueChat, getTask, listTasks, TERMINAL, type Task } from "../execution/tasks.ts";
+import { createCapabilityRegistry } from "../operations/capabilities.ts";
+import { enqueueOperation, operationDetails, promoteOperationProcedure, reauthorizeOperation } from "../operations/kernel.ts";
+import type { CapabilityRegistry } from "../operations/registry.ts";
 import type { RuntimeRegistry } from "../runtimes/runtime.ts";
-import { instant, object, uuid } from "../validate.ts";
+import { instant, object, text, uuid } from "../validate.ts";
 
 export interface AppDeps {
   db: Db;
   registry: RuntimeRegistry;
+  capabilities?: CapabilityRegistry;
   embedder: Embedder | null;
   vectorMaxDistance: number;
   chatWaitMs: number;
@@ -84,6 +89,7 @@ const timePoint = (validAt: unknown, knownAt: unknown) => ({ validAt: instant(va
 
 export function createApp(deps: AppDeps): Server {
   const { db, registry } = deps;
+  const capabilities = deps.capabilities ?? createCapabilityRegistry();
   const log = deps.log ?? ((message, fields) => console.log(JSON.stringify({ level: "info", message, ...fields })));
   const retrievalOptions = { embedder: deps.embedder, maxVectorDistance: deps.vectorMaxDistance };
 
@@ -107,6 +113,13 @@ export function createApp(deps: AppDeps): Server {
       pattern: new RegExp(`^/api/agents/${ID}/memory$`),
       handler: async ({ principal, params, query }) => ok(await snapshot(db, principal, params[0]!, timePoint(query.get("validAt"), query.get("knownAt")))),
     },
+    { method: "PATCH", pattern: new RegExp(`^/api/agents/${ID}/model$`),
+      handler: async ({ principal, params, body }) => ok(await changeAgentModel(db, principal, params[0]!, await body())) },
+    { method: "POST", pattern: new RegExp(`^/api/agents/${ID}/memory/contradictions$`),
+      handler: async ({ principal, params, body }) => {
+        const b = await body();
+        return ok(await proseContradictions(db, principal, params[0]!, text(b.content, "content"), timePoint(b.validAt, b.knownAt)));
+      } },
     { method: "POST", pattern: new RegExp(`^/api/agents/${ID}/memory$`), handler: async ({ principal, params, body }) => ok(await observe(db, principal, params[0]!, await body()), 201) },
     {
       method: "POST",
@@ -157,6 +170,20 @@ export function createApp(deps: AppDeps): Server {
       handler: async ({ principal, params }) => ok(await experienceCalibration(db, principal, params[0]!)) },
     { method: "POST", pattern: new RegExp(`^/api/agents/${ID}/experiences/${ID}/promote$`),
       handler: async ({ principal, params, body }) => ok(await promoteExperience(db, principal, params[0]!, params[1]!, await body()), 201) },
+    { method: "GET", pattern: /^\/api\/operations\/capabilities$/, handler: async ({ principal }) => {
+      requirePermission(principal, "read");
+      return ok(capabilities.list());
+    } },
+    { method: "POST", pattern: new RegExp(`^/api/agents/${ID}/operations$`), handler: async ({ principal, params, body }) => {
+      const { task, created } = await enqueueOperation(db, capabilities, principal, params[0]!, await body());
+      return ok(publicTask(task), created ? 202 : 200);
+    } },
+    { method: "GET", pattern: new RegExp(`^/api/operations/${ID}$`), handler: async ({ principal, params }) =>
+      ok(await operationDetails(db, principal, params[0]!)) },
+    { method: "POST", pattern: new RegExp(`^/api/operations/${ID}/promote$`), handler: async ({ principal, params }) =>
+      ok(await promoteOperationProcedure(db, principal, params[0]!), 201) },
+    { method: "POST", pattern: new RegExp(`^/api/operations/${ID}/reauthorize$`), handler: async ({ principal, params }) =>
+      ok(publicTask(await reauthorizeOperation(db, principal, params[0]!)), 202) },
     { method: "GET", pattern: new RegExp(`^/api/agents/${ID}/tasks$`), handler: async ({ principal, params }) => ok((await listTasks(db, principal, params[0]!)).map(publicTask)) },
     {
       method: "POST",
