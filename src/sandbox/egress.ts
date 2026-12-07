@@ -4,6 +4,7 @@ import { appendFile, chmod, mkdir, unlink } from "node:fs/promises";
 import { createServer, request as httpRequest, type IncomingMessage, type Server } from "node:http";
 import { BlockList, connect, isIP, type Socket } from "node:net";
 import { posix } from "node:path";
+import { hostAllowed } from "./policy.ts";
 
 /**
  * Outbound proxy for sandboxes granted network "egress". Sandboxes have no
@@ -20,7 +21,12 @@ export interface EgressConfig {
   auditDir: string | null;
   log?: (message: string, fields?: Record<string, unknown>) => void;
   resolve?: (host: string) => Promise<{ address: string; family: number }[]>;
+  /** Host patterns a tenant may reach (policy egressAllow); undefined tenant = a pre-v2 session credential. */
+  allowedHosts?: (tenantId: string | undefined) => string[];
 }
+
+const SESSION_ID = "([0-9a-f]{24}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})";
+const PROXY_USER = new RegExp(`^${SESSION_ID}(\\.[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})?$`);
 
 const PRIVATE_V4 = ["0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8", "169.254.0.0/16", "172.16.0.0/12",
   "192.0.0.0/24", "192.0.2.0/24", "192.88.99.0/24", "192.168.0.0/16", "198.18.0.0/15", "198.51.100.0/24", "203.0.113.0/24",
@@ -83,15 +89,22 @@ export class EgressProxy {
     this.#log = config.log ?? ((message, fields) => console.log(JSON.stringify({ level: "info", time: new Date().toISOString(), message, ...fields })));
   }
 
-  #session(req: IncomingMessage): string {
+  /** Authenticates the sandbox; the user is "<session>" (pre-v2) or "<session>.<tenant>", both HMAC-bound. */
+  #session(req: IncomingMessage): { session: string; tenant: string | undefined } {
     const header = req.headers["proxy-authorization"] ?? "";
     const decoded = /^Basic (.+)$/i.exec(header)?.[1];
-    const [session, password] = decoded ? Buffer.from(decoded, "base64").toString("utf8").split(":", 2) : [];
-    if (!session || !password || !/^([0-9a-f]{24}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/.test(session)) throw new Refused(407, "proxy authentication required");
-    const expected = createHmac("sha256", this.#c.key).update("egress:" + session).digest();
+    const [user, password] = decoded ? Buffer.from(decoded, "base64").toString("utf8").split(":", 2) : [];
+    if (!user || !password || !PROXY_USER.test(user)) throw new Refused(407, "proxy authentication required");
+    const expected = createHmac("sha256", this.#c.key).update("egress:" + user).digest();
     const given = Buffer.from(password, "hex");
     if (given.length !== expected.length || !timingSafeEqual(given, expected)) throw new Refused(407, "proxy authentication failed");
-    return session;
+    const [session, tenant] = user.split(".", 2);
+    return { session: session!, tenant };
+  }
+
+  #checkHost(tenant: string | undefined, host: string) {
+    const patterns = this.#c.allowedHosts?.(tenant) ?? ["*"];
+    if (!hostAllowed(host, patterns)) throw new Refused(403, `${host} is not on this tenant's egress allowlist`);
   }
 
   /** Resolve and return the allowed addresses, IPv4 first; refuse if there are none. */
@@ -121,12 +134,13 @@ export class EgressProxy {
     const server = createServer((req, res) => {
       // Plain-HTTP forwarding: absolute-form request URI.
       (async () => {
-        const session = this.#session(req);
+        const { session, tenant } = this.#session(req);
         const url = new URL(req.url ?? "");
         if (url.protocol !== "http:") throw new Refused(400, "only http:// is forwarded; use CONNECT for https");
+        this.#checkHost(tenant, url.hostname);
         const port = Number(url.port || 80);
         const ip = await firstReachable(await this.targets(url.hostname, port), port);
-        await this.#audit({ session, method: req.method, host: url.hostname, port, ip, decision: "allow" });
+        await this.#audit({ session, tenant, method: req.method, host: url.hostname, port, ip, decision: "allow" });
         const headers = { ...req.headers };
         delete headers["proxy-authorization"];
         delete headers["proxy-connection"];
@@ -146,11 +160,12 @@ export class EgressProxy {
     });
     server.on("connect", (req: IncomingMessage, client: Socket, head: Buffer) => {
       (async () => {
-        const session = this.#session(req);
+        const { session, tenant } = this.#session(req);
         const m = /^(\[[^\]]+\]|[^:]+):(\d{1,5})$/.exec(req.url ?? "");
         if (!m) throw new Refused(400, "CONNECT target must be host:port");
         const host = m[1]!;
         const port = Number(m[2]);
+        this.#checkHost(tenant, host);
         const candidates = await this.targets(host, port);
         const { socket: upstream, ip } = await connectFirst(candidates, port);
         let bytes = 0;
@@ -165,7 +180,7 @@ export class EgressProxy {
         upstream.on("timeout", done);
         upstream.on("error", () => { if (!client.destroyed) client.end("HTTP/1.1 502 Bad Gateway\r\n\r\n"); });
         client.on("error", done);
-        upstream.on("close", () => void this.#audit({ session, method: "CONNECT", host, port, ip, decision: "allow", bytesIn: bytes }).catch(() => undefined));
+        upstream.on("close", () => void this.#audit({ session, tenant, method: "CONNECT", host, port, ip, decision: "allow", bytesIn: bytes }).catch(() => undefined));
       })().catch(async (error: unknown) => {
         const status = error instanceof Refused ? error.status : 502;
         await this.#audit({ decision: "deny", method: "CONNECT", target: req.url?.slice(0, 300), reason: String((error as Error).message) }).catch(() => undefined);

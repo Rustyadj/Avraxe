@@ -2,7 +2,7 @@ import { readFileSync } from "node:fs";
 import { Broker } from "./broker.ts";
 import { Docker } from "./docker.ts";
 import { denyList, EgressProxy } from "./egress.ts";
-import { loadPolicy, type Policy } from "./policy.ts";
+import { limitsFor, loadPolicy, type Policy } from "./policy.ts";
 
 /**
  *   node src/sandbox/main.ts broker   the sandbox broker (needs the Docker socket)
@@ -27,9 +27,8 @@ function stopOn(fn: () => Promise<void>) {
   }
 }
 
-async function broker() {
-  const token = secret("AVRAXE_SANDBOX_TOKEN", true)!;
-  if (token.length < 32) throw new Error("AVRAXE_SANDBOX_TOKEN must be at least 32 characters");
+/** The sandbox policy, re-read on SIGHUP; an invalid file keeps the previous policy. */
+function livePolicy(): () => Policy {
   const policyFile = process.env.AVRAXE_SANDBOX_POLICY_FILE || undefined;
   let policy: Policy = loadPolicy(policyFile);
   process.on("SIGHUP", () => {
@@ -40,6 +39,13 @@ async function broker() {
       log("error")("policy reload rejected; keeping the previous policy", { error: String(error) });
     }
   });
+  return () => policy;
+}
+
+async function broker() {
+  const token = secret("AVRAXE_SANDBOX_TOKEN", true)!;
+  if (token.length < 32) throw new Error("AVRAXE_SANDBOX_TOKEN must be at least 32 characters");
+  const policy = livePolicy();
   const egressKey = secret("AVRAXE_EGRESS_KEY", false);
   const sandboxUser = process.env.AVRAXE_SANDBOX_USER ?? "10002:10002";
   if (!/^[1-9]\d*:[1-9]\d*$/.test(sandboxUser)) throw new Error("AVRAXE_SANDBOX_USER must be a non-root uid:gid");
@@ -47,7 +53,7 @@ async function broker() {
     docker: new Docker({ socketPath: process.env.DOCKER_SOCKET ?? "/var/run/docker.sock" }),
     token,
     project: process.env.AVRAXE_SANDBOX_PROJECT ?? "avraxe",
-    policy: () => policy,
+    policy,
     sandboxUser,
     runtime: process.env.AVRAXE_SANDBOX_RUNTIME?.trim() || null,
     egressVolume: process.env.AVRAXE_SANDBOX_EGRESS_VOLUME?.trim() || null,
@@ -60,8 +66,11 @@ async function broker() {
   const recovered = await b.recover();
   b.startReaper();
   const port = Number(process.env.AVRAXE_SANDBOX_PORT ?? 8700);
+  // Inside Compose the broker must accept the app on its private network; a broker run on
+  // the host for tests sets AVRAXE_SANDBOX_HOST=127.0.0.1 so it is never reachable from outside.
+  const host = process.env.AVRAXE_SANDBOX_HOST?.trim() || "0.0.0.0";
   const server = b.server();
-  server.listen(port, "0.0.0.0", async () => log("info")("sandbox broker listening", { port, ...recovered, health: await b.health() }));
+  server.listen(port, host, async () => log("info")("sandbox broker listening", { host, port, ...recovered, health: await b.health() }));
   // Sandboxes outlive the broker: a restart adopts them instead of killing work in progress.
   stopOn(async () => {
     b.stopReaper();
@@ -73,7 +82,10 @@ async function egress() {
   const key = secret("AVRAXE_EGRESS_KEY", true)!;
   const ports = (process.env.AVRAXE_EGRESS_PORTS ?? "80,443").split(",").map((p) => Number(p.trim()));
   if (!ports.every((p) => Number.isInteger(p) && p > 0 && p < 65536)) throw new Error("AVRAXE_EGRESS_PORTS must list ports");
+  const policy = livePolicy();
   const proxy = new EgressProxy({
+    // Credentials from before v2 carry no tenant; they keep the unrestricted host list until their sessions end.
+    allowedHosts: (tenant) => (tenant ? limitsFor(policy(), tenant).egressAllow : ["*"]),
     key: Buffer.from(key, "utf8"),
     ports,
     deny: denyList((process.env.AVRAXE_EGRESS_DENY ?? "").split(",")),

@@ -183,10 +183,13 @@ services:
       AVRAXE_EGRESS_PORTS: ${AVRAXE_EGRESS_PORTS:-80,443}
       AVRAXE_EGRESS_DENY: ${AVRAXE_EGRESS_DENY:-}
       AVRAXE_SANDBOX_AUDIT_DIR: /audit
+      # Per-tenant host allowlists (egressAllow); reload with SIGHUP like the broker.
+      AVRAXE_SANDBOX_POLICY_FILE: /etc/avraxe/sandbox-policy.json
     secrets: [egress_key]
     volumes:
       - sandbox_egress:/run/egress
       - sandbox_audit:/audit
+      - ./config:/etc/avraxe:ro
     networks: [egress]
     healthcheck:
       test: ["CMD", "node", "-e", "process.exit(require('fs').statSync('/run/egress/proxy.sock').isSocket()?0:1)"]

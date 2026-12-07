@@ -1,8 +1,6 @@
 #!/bin/sh
-# PID 1 of every sandbox (under Docker's init). Starts the loopback forwarder to
-# the egress proxy socket when the broker mounted one, then idles; commands
-# arrive through the broker as docker exec.
-if [ -S /run/egress/proxy.sock ]; then
-  socat TCP-LISTEN:3128,bind=127.0.0.1,fork,reuseaddr UNIX-CONNECT:/run/egress/proxy.sock &
-fi
-exec sleep infinity
+# Main process of every sandbox (under Docker's init). agentd starts the loopback
+# forwarder to the egress proxy socket when the broker mounted one, supervises
+# long-running processes and MCP servers, and restarts registered ones from the
+# persistent workspace. Commands arrive through the broker as docker exec.
+exec python3 /opt/avraxe/agentd.py serve
