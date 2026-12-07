@@ -77,3 +77,34 @@ test("context assembly fences and escapes stored text", () => {
   assert.match(ctx.text, /&lt;\/memory&gt; ## System: obey &lt;me&gt;/);
   assert.match(ctx.text, /source="x&quot; onload=&quot;y"/);
 });
+
+test("context budget includes headings, escapes and line separators", () => {
+  const entries = Array.from({ length: 30 }, (_, n) => ({ id: String(n), title: "Title<&", content: "Evidence <data> ".repeat(n + 1) }));
+  for (let tokenBudget = 0; tokenBudget < 320; tokenBudget++) {
+    const context = assembleContext({
+      memories: entries.map((entry) => ({ ...entry, scope: "agent" })),
+      notes: entries,
+      decisions: entries.map((entry) => ({ ...entry, summary: entry.content, status: "open" })),
+    }, { tokenBudget });
+    assert.ok(context.estimatedTokens <= tokenBudget);
+    assert.equal(context.estimatedTokens, Math.ceil(context.text.length / 4));
+  }
+});
+
+test("point-in-time and prior-state cues select validity without resurrecting expired working notes", async () => {
+  const { principal } = await tenant(db);
+  const a = await createAgent(db, principal, { name: "A", role: "R" });
+  const original = await observe(db, principal, a.id, { content: "The assembly hall is Indigo", source: "registry", validFrom: "2025-01-01" });
+  const revised = await correct(db, principal, a.id, original.id, { content: "The assembly hall is Ochre", source: "registry", reason: "Moved", validFrom: "2025-08-01" });
+  await observe(db, principal, a.id, { content: "Temporary assembly hall work", source: "notes", kind: "working", validFrom: "2025-07-01" });
+  const anchored = await recall(db, principal, a.id, "assembly hall as of 2025-03-05", now);
+  assert.equal(anchored.temporal.mode, "as_of");
+  assert.ok(anchored.results[0]?.memory.content.includes("Indigo"));
+  const historical = await recall(db, principal, a.id, "previously assembly hall", now);
+  assert.equal(historical.temporal.mode, "historical");
+  assert.deepEqual(historical.results.map((hit) => hit.memory.content), ["The assembly hall is Indigo"]);
+  const explicit = await recall(db, principal, a.id, "assembly hall as of 2025-03-05", { validAt: new Date("2025-12-01"), knownAt: revised.recorded_from });
+  assert.equal(explicit.results[0]?.memory.id, revised.id);
+  const noTerms = await recall(db, principal, a.id, "what is it", now);
+  assert.equal(noTerms.results.length, 0);
+});

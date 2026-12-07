@@ -1,6 +1,7 @@
 import type { Db, Queryable } from "../db/pool.ts";
 import type { Principal } from "../identity/principals.ts";
-import { rankMemories, type RankedMemory, type RankingFactor } from "../lib/knowledge/retrieval-ranking.ts";
+import { rankMemories, tokenize, type RankedMemory, type RankingFactor } from "../lib/knowledge/retrieval-ranking.ts";
+import { classifyTemporalIntent } from "../lib/knowledge/temporal-intent.ts";
 import { text } from "../validate.ts";
 import { toVectorLiteral, type Embedder } from "./embeddings.ts";
 import { snapshot, type MemoryVersion, type TimePoint } from "./memory.ts";
@@ -17,14 +18,15 @@ export interface RecallResult {
   /** Why vector retrieval did not contribute, when it did not. */
   vectorUnavailable: string | null;
   results: RankedMemory<RankableVersion>[];
+  temporal: { mode: "current" | "as_of" | "historical"; validAt: Date | null; knownAt: Date | null };
 }
 
 type RankableVersion = MemoryVersion & {
   scope: string;
   tags: string[];
   pinned: boolean;
-  confidence: null;
-  importanceScore: null;
+  confidence: number | null;
+  importanceScore: number | null;
   valueScore: null;
   createdAt: Date;
   validFrom: Date;
@@ -36,11 +38,11 @@ const CANDIDATES = 50;
 
 const rankable = (m: MemoryVersion): RankableVersion => ({
   ...m,
-  scope: "agent",
-  tags: [],
+  scope: m.scope,
+  tags: [m.relation_subject, m.relation_predicate, m.relation_object].filter((tag) => tag !== null),
   pinned: false,
-  confidence: null,
-  importanceScore: null,
+  confidence: m.confidence,
+  importanceScore: m.importance,
   valueScore: null,
   createdAt: m.recorded_from,
   validFrom: m.valid_from,
@@ -67,20 +69,30 @@ export async function recall(
 ): Promise<RecallResult> {
   const q = text(query, "Query");
   const limit = options.limit ?? 10;
-  const visible = await snapshot(db, principal, agentId, at);
-  const lexical = rankMemories(q, visible.map(rankable), { limit: CANDIDATES, relativeFloor: 0.6 });
+  const inferred = classifyTemporalIntent(q);
+  const validAt = at.validAt ?? inferred.asOf;
+  const mode = validAt ? "as_of" : inferred.intent === "historical" ? "historical" : "current";
+  const temporal = { mode, validAt, knownAt: at.knownAt } as const;
+  const visible = await snapshot(db, principal, agentId, temporal, { priorValidity: mode === "historical" });
+  const lexical = tokenize(q).length ? rankMemories(q, visible.map(rankable), {
+    limit: CANDIDATES, relativeFloor: 0.6, now: at.knownAt?.getTime(), temporalIntent: mode, asOf: validAt,
+  }) : [];
 
   let vectorUnavailable: string | null = null;
   let vector: { id: string; distance: number }[] = [];
   if (!options.embedder) vectorUnavailable = "no embedding model configured";
   else {
-    try {
-      const [embedding] = await options.embedder.embed([q]);
-      vector = await nearest(db, principal, agentId, at, embedding!, options.embedder.model, options.maxVectorDistance ?? 0.35);
-      if (vector.length === 0) vectorUnavailable = "no embedded memory within distance";
-    } catch (error) {
-      vectorUnavailable = `query embedding failed: ${error instanceof Error ? error.message : "unknown"}`;
+    if (visible.length) {
+      try {
+        const [embedding] = await options.embedder.embed([q]);
+        if (!embedding) throw new Error("Missing query embedding");
+        vector = await nearest(db, visible.map((row) => row.id), embedding, options.embedder.model, options.maxVectorDistance ?? 0.35);
+      } catch (error) {
+        const status = error instanceof Error ? /\bHTTP [45]\d{2}\b/.exec(error.message)?.[0] : undefined;
+        vectorUnavailable = status ? `query embedding failed (${status})` : "query embedding failed";
+      }
     }
+    if (!vector.length && !vectorUnavailable) vectorUnavailable = "no embedded memory within distance";
   }
 
   const byId = new Map(visible.map((m) => [m.id, m]));
@@ -100,28 +112,23 @@ export async function recall(
     .sort((x, y) => y[1].score - x[1].score || x[0].localeCompare(y[0]))
     .slice(0, limit)
     .map(([id, { score, factors }]) => ({ memory: rankable(byId.get(id)!), score, factors }));
-  return { mode: vector.length > 0 ? "hybrid" : "lexical", vectorUnavailable, results };
+  return { mode: vector.length > 0 ? "hybrid" : "lexical", vectorUnavailable, results, temporal };
 }
 
 async function nearest(
   q: Queryable,
-  principal: Principal,
-  agentId: string,
-  at: TimePoint,
+  visibleIds: string[],
   embedding: number[],
   model: string,
   maxDistance: number,
 ): Promise<{ id: string; distance: number }[]> {
   const { rows } = await q.query<{ id: string; distance: number }>(
-    `SELECT id, embedding <=> $5::vector AS distance
-       FROM memory_versions, (SELECT coalesce($3, clock_timestamp()) AS v, coalesce($4, clock_timestamp()) AS k) t
-      WHERE tenant_id = $1 AND agent_id = $2 AND embedding_model = $6
-        AND vector_dims(embedding) = $8
-        AND valid_from <= t.v AND (valid_to IS NULL OR valid_to > t.v)
-        AND recorded_from <= t.k AND (recorded_to IS NULL OR recorded_to > t.k)
-        AND embedding <=> $5::vector <= $7
-      ORDER BY distance, id LIMIT ${CANDIDATES}`,
-    [principal.tenantId, agentId, at.validAt, at.knownAt, toVectorLiteral(embedding), model, maxDistance, embedding.length],
+    `SELECT id, distance FROM (
+        SELECT id, CASE WHEN vector_dims(embedding) = $4 THEN embedding <=> $2::vector END AS distance
+          FROM memory_versions WHERE id = ANY($1::uuid[]) AND embedding_model = $3
+      ) ranked
+      WHERE distance <= $5 ORDER BY distance, id LIMIT ${CANDIDATES}`,
+    [visibleIds, toVectorLiteral(embedding), model, embedding.length, maxDistance],
   );
   return rows;
 }

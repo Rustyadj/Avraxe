@@ -1,8 +1,8 @@
 import { createHash, randomBytes } from "node:crypto";
 import type { Db, Queryable } from "../db/pool.ts";
 import { withTransaction } from "../db/pool.ts";
-import { badRequest, forbidden, unauthorized } from "../errors.ts";
-import { text } from "../validate.ts";
+import { badRequest, forbidden, notFound, unauthorized } from "../errors.ts";
+import { text, uuid } from "../validate.ts";
 
 export type Role = "owner" | "operator" | "viewer";
 export const ROLES: readonly Role[] = ["owner", "operator", "viewer"];
@@ -12,6 +12,7 @@ export interface Principal {
   tenantId: string;
   name: string;
   role: Role;
+  agentId?: string;
 }
 
 export type Permission = "read" | "write" | "admin";
@@ -24,6 +25,11 @@ const GRANTS: Record<Role, readonly Permission[]> = {
 /** Authentication is not authorization: every handler states what it needs. */
 export function requirePermission(principal: Principal, permission: Permission): void {
   if (!GRANTS[principal.role].includes(permission)) throw forbidden();
+}
+
+/** Bound runtime credentials may operate on one agent, never on the tenant administration surface. */
+export function requireTenantWide(principal: Principal): void {
+  if (principal.agentId) throw forbidden();
 }
 
 const TOKEN_PREFIX = "avx_";
@@ -67,14 +73,20 @@ export async function createPrincipal(db: Db, caller: Principal, input: Record<s
   const name = text(input.name, "Name", 200);
   if (typeof input.role !== "string" || !ROLES.includes(input.role as Role)) throw badRequest("Role must be owner, operator or viewer");
   const role = input.role as Role;
+  const agentId = input.agentId == null ? null : uuid(input.agentId, "agentId");
+  if (agentId && role === "owner") throw badRequest("An agent principal must be an operator or viewer");
   return withTransaction(db, async (tx) => {
+    if (agentId) {
+      const agent = await tx.query("SELECT 1 FROM agents WHERE tenant_id = $1 AND id = $2", [caller.tenantId, agentId]);
+      if (!agent.rowCount) throw notFound("Agent");
+    }
     const row = await tx.query<{ id: string }>(
-      "INSERT INTO principals (tenant_id, name, role) VALUES ($1, $2, $3) RETURNING id",
-      [caller.tenantId, name, role],
+      "INSERT INTO principals (tenant_id, name, role, agent_id) VALUES ($1, $2, $3, $4) RETURNING id",
+      [caller.tenantId, name, role, agentId],
     );
     const principalId = row.rows[0]!.id;
     const token = await issueToken(tx, principalId, "initial", null);
-    return { principalId, tenantId: caller.tenantId, name, role, token };
+    return { principalId, tenantId: caller.tenantId, name, role, token, ...(agentId ? { agentId } : {}) };
   });
 }
 
@@ -97,10 +109,13 @@ export async function revokePrincipalTokens(db: Db, caller: Principal, principal
 export async function authenticate(db: Db, authorization: string | undefined): Promise<Principal> {
   const match = /^Bearer (avx_[A-Za-z0-9_-]{43})$/.exec(authorization ?? "");
   if (!match) throw unauthorized();
-  const { rows } = await db.query<{ principal_id: string; tenant_id: string; name: string; role: Role; token_id: string }>(
-    `SELECT p.id AS principal_id, p.tenant_id, p.name, p.role, t.id AS token_id
+  const { rows } = await db.query<{ principal_id: string; tenant_id: string; name: string; role: Role; agent_id: string | null; token_id: string }>(
+    `SELECT p.id AS principal_id, p.tenant_id, p.name, p.role, p.agent_id, t.id AS token_id
        FROM api_tokens t JOIN principals p ON p.id = t.principal_id
       WHERE t.token_hash = $1 AND t.revoked_at IS NULL AND p.enabled
+        AND (p.agent_id IS NULL OR EXISTS (
+          SELECT 1 FROM agents a WHERE a.tenant_id = p.tenant_id AND a.id = p.agent_id AND a.enabled
+        ))
         AND (t.expires_at IS NULL OR t.expires_at > clock_timestamp())`,
     [hashToken(match[1]!)],
   );
@@ -108,5 +123,6 @@ export async function authenticate(db: Db, authorization: string | undefined): P
   if (!row) throw unauthorized();
   // Best-effort usage stamp; never fails the request.
   db.query("UPDATE api_tokens SET last_used_at = clock_timestamp() WHERE id = $1", [row.token_id]).catch(() => undefined);
-  return { principalId: row.principal_id, tenantId: row.tenant_id, name: row.name, role: row.role };
+  return { principalId: row.principal_id, tenantId: row.tenant_id, name: row.name, role: row.role,
+    ...(row.agent_id ? { agentId: row.agent_id } : {}) };
 }

@@ -106,3 +106,136 @@ test("cross-tenant access is indistinguishable from absence; bad input is a 4xx 
   const big = await fetch(base + "/api/agents", { method: "POST", headers: { Authorization: "Bearer " + a.token, "Content-Type": "application/json" }, body: JSON.stringify({ name: "x".repeat(70_000) }) });
   assert.equal(big.status, 413);
 });
+
+test("bound runtime tokens cannot read, write, or act on another agent in the same tenant", async () => {
+  const { token } = await tenant(db);
+  const otherTenant = await tenant(db);
+  const own = (await call(token, "POST", "/api/agents", { name: "One", role: "R" })).json.id;
+  const sibling = (await call(token, "POST", "/api/agents", { name: "Two", role: "R" })).json.id;
+  const outside = (await call(otherTenant.token, "POST", "/api/agents", { name: "Three", role: "R" })).json.id;
+  const created = await call(token, "POST", "/api/principals", { name: "External runtime", role: "operator", agentId: own });
+  assert.equal(created.status, 201);
+  const runtime = created.json.token;
+  assert.equal((await call(runtime, "GET", "/api/me")).json.agentId, own);
+  assert.deepEqual((await call(runtime, "GET", "/api/agents")).json.map((agent: { id: string }) => agent.id), [own]);
+  assert.equal((await call(runtime, "POST", `/api/agents/${own}/memory`, { content: "Local evidence", source: "runtime" })).status, 201);
+  for (const path of ["", "/memory", "/history", "/graph", "/tasks", "/experiences"]) {
+    assert.equal((await call(runtime, "GET", `/api/agents/${sibling}${path}`)).status, 404);
+  }
+  assert.equal((await call(runtime, "POST", `/api/agents/${sibling}/recall`, { query: "secret" })).status, 404);
+  assert.equal((await call(runtime, "POST", `/api/agents/${sibling}/memory`, { content: "Injected", source: "runtime" })).status, 404);
+  assert.equal((await call(runtime, "GET", "/api/events")).status, 403);
+  assert.equal((await call(runtime, "POST", "/api/agents", { name: "Escape", role: "R" })).status, 403);
+  const task = await call(token, "POST", `/api/agents/${sibling}/tasks`, { message: "Sibling task" });
+  assert.equal((await call(runtime, "GET", `/api/tasks/${task.json.id}`)).status, 404);
+  assert.equal((await call(runtime, "POST", `/api/tasks/${task.json.id}/cancel`)).status, 404);
+  assert.equal((await call(token, "POST", "/api/principals", { name: "Bad grant", role: "operator", agentId: outside })).status, 404);
+  assert.equal((await call(token, "POST", "/api/principals", { name: "Bad owner", role: "owner", agentId: own })).status, 400);
+});
+
+test("organization memory is published by owners and crosses agent boundaries only inside its tenant", async () => {
+  const { token } = await tenant(db);
+  const other = await tenant(db);
+  const create = async (access: string, name: string) => (await call(access, "POST", "/api/agents", { name, role: "R" })).json.id;
+  const publisher = await create(token, "Publishing agent");
+  const recipient = await create(token, "Recipient");
+  const outsider = await create(other.token, "Outsider");
+  const bound = (await call(token, "POST", "/api/principals", { name: "Runtime", role: "operator", agentId: recipient })).json.token;
+  const publisherPath = `/api/agents/${publisher}`;
+  const recipientPath = `/api/agents/${recipient}`;
+  const published = await call(token, "POST", publisherPath + "/memory", {
+    content: "Organizational handbook uses revision copper", source: "board", scope: "organization",
+    factKey: "handbook.revision", kind: "procedural", confidence: 0.75, importance: 0.9,
+  });
+  assert.equal(published.status, 201, JSON.stringify(published.json));
+  await call(token, "POST", publisherPath + "/memory", { content: "Handbook private working theory", source: "notes" });
+  const recalled = await call(bound, "POST", recipientPath + "/recall", { query: "handbook" });
+  assert.deepEqual(recalled.json.results.map((hit: { memory: { id: string } }) => hit.memory.id), [published.json.id]);
+  assert.equal(recalled.json.results[0].memory.confidence, 0.75);
+  assert.equal((await call(bound, "POST", recipientPath + "/memory", {
+    content: "A forged organization policy", source: "runtime", scope: "organization",
+  })).status, 403);
+  assert.equal((await call(bound, "GET", publisherPath + "/history")).status, 404);
+  const otherRecall = await call(other.token, "POST", `/api/agents/${outsider}/recall`, { query: "handbook" });
+  assert.deepEqual(otherRecall.json.results, []);
+});
+
+test("thread revisions survive new requests, order unfinished work, and feed audited context to the worker", async () => {
+  const { token } = await tenant(db);
+  const agent = (await call(token, "POST", "/api/agents", { name: "Continuity", role: "R" })).json.id;
+  const prefix = `/api/agents/${agent}`;
+  const path = prefix + "/threads/release-review";
+  const initial = { expectedRevision: 0, goal: "Review the release", nextAction: "Check the smoke test", priority: 80 };
+  assert.equal((await call(token, "POST", path, initial)).status, 201);
+  const replay = await call(token, "POST", path, initial);
+  assert.equal(replay.status, 200);
+  assert.equal(replay.json.revision, 1);
+  const update = {
+    ...initial, expectedRevision: 1, nextAction: "Compare </note> the approved checksum",
+    decision: "Use the signed artifact", evidence: "Release approval ticket 215",
+  };
+  const results = await Promise.all([
+    call(token, "POST", path, update),
+    call(token, "POST", path, { ...update, nextAction: "Compare the alternate checksum" }),
+  ]);
+  assert.deepEqual(results.map((r) => r.status).sort(), [201, 409]);
+  const latest = (await call(token, "GET", path)).json;
+  assert.equal(latest.revision, 2);
+  const audit = await call(token, "GET", path + "/history");
+  assert.deepEqual(audit.json.map((entry: { revision: number }) => entry.revision), [2, 1]);
+  assert.equal((await call(token, "POST", prefix + "/threads/blocked", { ...initial, priority: 99, status: "blocked" })).status, 201);
+  const unfinished = await call(token, "GET", prefix + "/threads");
+  assert.deepEqual(unfinished.json.map((entry: { thread_key: string }) => entry.thread_key), ["release-review", "blocked"]);
+
+  const completion = await call(token, "POST", prefix + "/chat", { message: "Resume", threadKey: "release-review", idempotencyKey: "resume" });
+  assert.equal(completion.status, 200, JSON.stringify(completion.json));
+  const prompt = fake.requests.at(-1)?.messages.at(-1)?.content ?? "";
+  assert.ok(prompt.includes(latest.next_action.replace("</note>", "&lt;/note&gt;")));
+  assert.ok(prompt.includes("Release approval ticket 215"));
+  assert.equal((prompt.match(/<\/note>/g) ?? []).length, 1);
+  const events = (await call(token, "GET", "/api/events")).json;
+  assert.ok(events.some((event: { topic: string; aggregate_id: string; payload: { revision: number } }) =>
+    event.topic === "task.continuity_injected" && event.aggregate_id === completion.json.taskId && event.payload.revision === 2,
+  ));
+  assert.equal((await call(token, "POST", prefix + "/chat", { message: "Resume", idempotencyKey: "resume" })).status, 409);
+  const other = await tenant(db);
+  assert.equal((await call(other.token, "GET", path)).status, 404);
+});
+
+test("typed relationships resolve normalized keys and preserve both clocks through corrections", async () => {
+  const { token } = await tenant(db);
+  const agent = (await call(token, "POST", "/api/agents", { name: "Graphs", role: "R" })).json.id;
+  const other = (await call(token, "POST", "/api/agents", { name: "Other", role: "R" })).json.id;
+  const prefix = `/api/agents/${agent}`;
+  const body = {
+    source: "signed registry", content: "Research Node is hosted in Oslo", validFrom: "2025-01-01T00:00:00Z",
+    relationship: { subject: "Research Node", predicate: "HOSTED IN", object: "city:oslo" },
+  };
+  const original = await call(token, "POST", prefix + "/memory", body);
+  assert.equal(original.status, 201, JSON.stringify(original.json));
+  const alias = await call(token, "POST", prefix + "/memory", { ...body, content: "The registry lists Oslo", relationship: {
+    subject: "research-node", predicate: "hosted-in", object: "City:Oslo",
+  } });
+  assert.equal(alias.json.id, original.json.id);
+  const contradiction = await call(token, "POST", prefix + "/memory", { ...body, relationship: {
+    ...body.relationship, object: "city:lima",
+  } });
+  assert.equal(contradiction.json.code, "MEMORY_CONTRADICTION");
+  await call(token, "POST", `/api/agents/${other}/memory`, { ...body, relationship: { ...body.relationship, object: "city:secret" } });
+  const correction = await call(token, "POST", prefix + `/memory/${original.json.id}/correct`, {
+    source: "verified relocation", reason: "Moved", content: "Research Node is hosted in Lima", relationshipObject: "city:lima",
+    validFrom: "2025-03-01T00:00:00Z",
+  });
+  assert.equal(correction.status, 201, JSON.stringify(correction.json));
+  for (const [validAt, knownAt, city] of [
+    ["2025-04-01", original.json.recorded_from, "oslo"],
+    ["2025-02-01", correction.json.recorded_from, "oslo"],
+    ["2025-04-01", correction.json.recorded_from, "lima"],
+  ]) {
+    const query = new URLSearchParams({ entity: "Research Node", validAt, knownAt });
+    const graph = await call(token, "GET", prefix + "/knowledge-graph?" + query);
+    assert.deepEqual(graph.json.entities.map((entity: { key: string }) => entity.key).sort(), [`city:${city}`, "research-node"]);
+    assert.equal(graph.json.edges.length, 1);
+    assert.equal(graph.json.edges[0].predicate, "hosted-in");
+  }
+});

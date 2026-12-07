@@ -104,8 +104,8 @@ export function tokenize(text: string): string[] {
 /** A token nobody else uses is worth far more than one everybody uses. This is
  *  the idf half of tf-idf, computed over the candidate set rather than a
  *  corpus -- the candidate set *is* the corpus at retrieval time. */
-function inverseDocumentFrequency(candidates: string[][], token: string): number {
-  const containing = candidates.filter((tokens) => tokens.includes(token)).length;
+function inverseDocumentFrequency(candidates: Set<string>[], token: string): number {
+  const containing = candidates.filter((tokens) => tokens.has(token)).length;
   return Math.log((candidates.length + 1) / (containing + 1)) + 1;
 }
 
@@ -202,24 +202,23 @@ export function rankMemories<T extends RankableMemory>(
     }));
   }
 
-  const tokenizedCandidates = candidates.map((memory) => tokenize(`${memory.content} ${memory.tags.join(" ")}`));
+  const tokenizedCandidates = candidates.map((memory) => new Set(tokenize(`${memory.content} ${memory.tags.join(" ")}`)));
   const idf = new Map(queryTokens.map((token) => [token, inverseDocumentFrequency(tokenizedCandidates, token)]));
   const maxIdf = Math.max(...idf.values(), 1);
 
-  const ranked = candidates.map((memory, index) => {
-    const tokens = new Set(tokenizedCandidates[index]);
-    const tagTokens = new Set(tokenize(memory.tags.join(" ")));
+  const ranked = candidates.flatMap((memory, index) => {
+    const tokens = tokenizedCandidates[index]!;
     const matched = queryTokens.filter((token) => tokens.has(token));
+    // Recency and importance cannot turn an unrelated memory into a match.
+    if (!matched.length) return [];
+    const tagTokens = new Set(tokenize(memory.tags.join(" ")));
 
     // Coverage: what share of the question this memory speaks to.
     const coverage = matched.length / queryTokens.length;
 
     // Rare-term: did it match the *distinctive* words. "SNTL-4471" matching is
     // worth more than "sentinel" matching in a corpus about Sentinel.
-    const rare =
-      matched.length === 0
-        ? 0
-        : Math.max(...matched.map((token) => idf.get(token) ?? 1)) / maxIdf;
+    const rare = Math.max(...matched.map((token) => idf.get(token) ?? 1)) / maxIdf;
 
     const tagHit = queryTokens.some((token) => tagTokens.has(token)) ? 1 : 0;
 
@@ -228,7 +227,7 @@ export function rankMemories<T extends RankableMemory>(
         name: "lexical_coverage",
         weight: RANKING_WEIGHTS.lexical_coverage,
         score: coverage,
-        detail: matched.length ? `matched ${matched.join(", ")}` : "no query terms matched",
+        detail: `matched ${matched.join(", ")}`,
       },
       { name: "rare_term", weight: RANKING_WEIGHTS.rare_term, score: rare },
       { name: "tag_match", weight: RANKING_WEIGHTS.tag_match, score: tagHit },
@@ -248,21 +247,11 @@ export function rankMemories<T extends RankableMemory>(
       },
     ];
 
-    return { memory, score: factors.reduce((sum, factor) => sum + factor.weight * factor.score, 0), factors };
+    return [{ memory, score: factors.reduce((sum, factor) => sum + factor.weight * factor.score, 0), factors }];
   });
 
-  // A memory that matches nothing in the question is not a weak match, it is a
-  // non-match. Without this the budget is filled by whatever ranks highest on
-  // recency and value alone -- which is precisely the behaviour being replaced.
-  const relevant = ranked.filter((entry) => {
-    const coverage = entry.factors.find((factor) => factor.name === "lexical_coverage")?.score ?? 0;
-    return coverage > 0;
-  });
-
-  const pool = relevant.length > 0 ? relevant : [];
-  pool.sort((a, b) => b.score - a.score || a.memory.id.localeCompare(b.memory.id));
-
+  ranked.sort((a, b) => b.score - a.score || a.memory.id.localeCompare(b.memory.id));
   const floor = options.relativeFloor ?? 0.45;
-  const best = pool[0]?.score ?? 0;
-  return pool.filter((entry) => entry.score >= best * floor).slice(0, options.limit);
+  const best = ranked[0]?.score ?? 0;
+  return ranked.filter((entry) => entry.score >= best * floor).slice(0, options.limit);
 }

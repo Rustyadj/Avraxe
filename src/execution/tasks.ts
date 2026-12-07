@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import type { Db, Queryable, Tx } from "../db/pool.ts";
 import { withTransaction } from "../db/pool.ts";
 import { AppError, conflict, notFound } from "../errors.ts";
@@ -5,6 +6,7 @@ import { emit } from "../events/outbox.ts";
 import { getAgent } from "../agents/agents.ts";
 import type { Principal } from "../identity/principals.ts";
 import { requirePermission } from "../identity/principals.ts";
+import { getCheckpoint, threadKey } from "../intelligence/threads.ts";
 import type { RuntimeRegistry } from "../runtimes/runtime.ts";
 import { text } from "../validate.ts";
 
@@ -16,7 +18,7 @@ export interface Task {
   tenant_id: string;
   agent_id: string;
   kind: "chat";
-  input: { message: string };
+  input: { message: string; threadKey?: string };
   idempotency_key: string;
   status: TaskStatus;
   at_most_once: boolean;
@@ -54,16 +56,22 @@ export async function enqueueChat(
 ): Promise<{ task: Task; created: boolean }> {
   requirePermission(principal, "write");
   const message = text(body.message, "Message", 4000);
+  const thread = body.threadKey === undefined ? undefined : threadKey(body.threadKey);
+  const input = { message, ...(thread ? { threadKey: thread } : {}) };
   const key = body.idempotencyKey === undefined ? crypto.randomUUID() : text(body.idempotencyKey, "idempotencyKey", 200);
+  // Preserve the legacy tenant-wide key for human clients, while runtime
+  // retries are namespaced to their agent across token rotations.
+  const scopedKey = principal.agentId ? createHash("sha256").update(JSON.stringify([agentId, key])).digest("hex") : key;
   return withTransaction(db, async (tx) => {
     const agent = await getAgent(tx, principal, agentId);
     if (!agent.enabled) throw conflict("Agent is disabled");
+    if (thread) await getCheckpoint(tx, principal, agentId, thread);
     const { runtime, model } = registry.resolve(agent.runtime, agent.model);
     const inserted = await tx.query<Task>(
       `INSERT INTO tasks (tenant_id, agent_id, kind, input, idempotency_key, at_most_once, runtime, requested_model, requested_by)
        VALUES ($1, $2, 'chat', $3, $4, $5, $6, $7, $8)
        ON CONFLICT (tenant_id, idempotency_key) DO NOTHING RETURNING *`,
-      [principal.tenantId, agentId, JSON.stringify({ message }), key, runtime.atMostOnce, runtime.id, model, principal.principalId],
+      [principal.tenantId, agentId, JSON.stringify(input), scopedKey, runtime.atMostOnce, runtime.id, model, principal.principalId],
     );
     if (inserted.rows[0]) {
       const task = inserted.rows[0];
@@ -71,8 +79,8 @@ export async function enqueueChat(
       await tx.query("SELECT pg_notify($1, '')", [TASK_NOTIFY_CHANNEL]);
       return { task, created: true };
     }
-    const existing = (await tx.query<Task>("SELECT * FROM tasks WHERE tenant_id = $1 AND idempotency_key = $2", [principal.tenantId, key])).rows[0]!;
-    if (existing.agent_id !== agentId || existing.input.message !== message) {
+    const existing = (await tx.query<Task>("SELECT * FROM tasks WHERE tenant_id = $1 AND idempotency_key = $2", [principal.tenantId, scopedKey])).rows[0]!;
+    if (existing.agent_id !== agentId || existing.input.message !== message || existing.input.threadKey !== thread) {
       throw conflict("idempotencyKey was already used for a different request");
     }
     return { task: existing, created: false };
@@ -81,7 +89,7 @@ export async function enqueueChat(
 
 export async function getTask(q: Queryable, principal: Principal, taskId: string): Promise<Task> {
   requirePermission(principal, "read");
-  const { rows } = await q.query<Task>("SELECT * FROM tasks WHERE tenant_id = $1 AND id = $2", [principal.tenantId, taskId]);
+  const { rows } = await q.query<Task>("SELECT * FROM tasks WHERE tenant_id = $1 AND id = $2 AND ($3::uuid IS NULL OR agent_id = $3)", [principal.tenantId, taskId, principal.agentId ?? null]);
   if (!rows[0]) throw notFound("Task");
   return rows[0];
 }
@@ -101,8 +109,8 @@ export async function cancelTask(db: Db, principal: Principal, taskId: string): 
   return withTransaction(db, async (tx) => {
     const { rows } = await tx.query<Task>(
       `UPDATE tasks SET status = 'cancelled', finished_at = clock_timestamp(), updated_at = clock_timestamp()
-        WHERE tenant_id = $1 AND id = $2 AND status = 'queued' RETURNING *`,
-      [principal.tenantId, taskId],
+        WHERE tenant_id = $1 AND id = $2 AND ($3::uuid IS NULL OR agent_id = $3) AND status = 'queued' RETURNING *`,
+      [principal.tenantId, taskId, principal.agentId ?? null],
     );
     if (!rows[0]) {
       const task = await getTask(tx, principal, taskId);
@@ -168,9 +176,11 @@ export async function recordContextAndDispatch(
   task: Task,
   workerId: string,
   context: { memoryId: string; rank: number; injected: boolean }[],
+  continuity?: { threadKey: string; revision: number },
 ): Promise<void> {
   await withTransaction(db, async (tx) => {
     await owned(tx, task, workerId, "dispatched_at = clock_timestamp()", []);
+    if (continuity) await emit(tx, task.tenant_id, "task.continuity_injected", task.id, { ...continuity, attempt: task.attempts });
     for (const c of context) {
       await tx.query("INSERT INTO task_context (task_id, attempt, memory_id, rank, injected) VALUES ($1, $2, $3, $4, $5)", [
         task.id,

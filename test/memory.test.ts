@@ -100,3 +100,45 @@ test("graph shows correction lineage at each knowledge instant without leaking o
   const past = await graphView(db, principal, a.id, at(3000, original.recorded_from));
   assert.deepEqual(past.nodes.map((n) => n.id), [original.id]);
 });
+
+test("observation retries and concurrent identical facts consolidate; contradictions require correction", async () => {
+  const { principal } = await tenant(db);
+  const agent = await createAgent(db, principal, { name: "A", role: "R" });
+  const observation = {
+    content: "Orion queue is available", source: "status log", kind: "semantic", factKey: "queue.orion.state",
+    validFrom: "2025-01-01T00:00:00Z", confidence: 0.8,
+  };
+  const items = await Promise.all(Array.from({ length: 8 }, (_, index) =>
+    observe(db, principal, agent.id, { ...observation, idempotencyKey: index < 4 ? "retry" : "independent-" + index }),
+  ));
+  assert.equal(new Set(items.map((item) => item.id)).size, 1);
+  await assert.rejects(observe(db, principal, agent.id, { ...observation, source: "another", idempotencyKey: "retry" }),
+    { code: "CONFLICT" });
+  await assert.rejects(observe(db, principal, agent.id, { ...observation, content: "Orion queue is offline" }),
+    { code: "MEMORY_CONTRADICTION" });
+  const original = items[0]!;
+  const updated = await correct(db, principal, agent.id, original.id, {
+    content: "Orion queue is offline", source: "incident log", reason: "Verified outage",
+    validFrom: "2025-03-01T00:00:00Z", confidence: 1,
+  });
+  assert.equal(updated.fact_key, observation.factKey);
+  assert.equal(updated.confidence, 1);
+  const retry = await observe(db, principal, agent.id, { ...observation, idempotencyKey: "retry" });
+  assert.equal(retry.id, original.id, "the idempotency key always refers to the original mutation");
+  const january = await snapshot(db, principal, agent.id, { validAt: new Date("2025-01-15"), knownAt: updated.recorded_from });
+  assert.equal(january[0]?.content, original.content);
+  assert.equal(january[0]?.confidence, 0.8);
+});
+
+test("expired working memory stays available at historical valid time but leaves live recall", async () => {
+  const { principal } = await tenant(db);
+  const agent = await createAgent(db, principal, { name: "A", role: "R" });
+  const note = await observe(db, principal, agent.id, {
+    content: "Temporary north gate code", kind: "working", source: "shift handoff", validFrom: "2025-01-01T00:00:00Z",
+  });
+  assert.equal(note.valid_to?.toISOString(), "2025-01-02T00:00:00.000Z");
+  const current = await snapshot(db, principal, agent.id, { validAt: null, knownAt: null });
+  assert.equal(current.length, 0);
+  const historical = await snapshot(db, principal, agent.id, { validAt: new Date("2025-01-01T12:00:00Z"), knownAt: note.recorded_from });
+  assert.equal(historical[0]?.id, note.id);
+});

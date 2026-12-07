@@ -4,11 +4,12 @@ import { randomUUID } from "node:crypto";
 import type { Db } from "../db/pool.ts";
 import { schemaIsCurrent } from "../db/migrate.ts";
 import { AppError, badRequest, notFound } from "../errors.ts";
-import { authenticate, createPrincipal, revokePrincipalTokens, requirePermission, type Principal } from "../identity/principals.ts";
+import { authenticate, createPrincipal, revokePrincipalTokens, requirePermission, requireTenantWide, type Principal } from "../identity/principals.ts";
 import { createAgent, getAgent, listAgents } from "../agents/agents.ts";
-import { correct, history, listExperiences, observe, recordExperience, snapshot } from "../memory/memory.ts";
+import { correct, entityKey, history, listExperiences, observe, recordExperience, snapshot } from "../memory/memory.ts";
 import { recall } from "../memory/retrieval.ts";
-import { graphView } from "../memory/graph.ts";
+import { checkpoint, checkpointHistory, getCheckpoint, THREAD_KEY_PATTERN, unfinishedThreads } from "../intelligence/threads.ts";
+import { graphView, knowledgeGraph } from "../memory/graph.ts";
 import type { Embedder } from "../memory/embeddings.ts";
 import { readEvents } from "../events/outbox.ts";
 import { cancelTask, enqueueChat, getTask, listTasks, TERMINAL, type Task } from "../execution/tasks.ts";
@@ -45,6 +46,7 @@ type Handler = (ctx: Context) => Promise<{ status: number; body: unknown }>;
 interface Context {
   principal: Principal;
   params: string[];
+  thread: string | undefined;
   query: URLSearchParams;
   body: () => Promise<Record<string, unknown>>;
 }
@@ -55,6 +57,7 @@ interface Route {
 }
 
 const ID = "([0-9a-fA-F-]{36})";
+const THREAD = `(?<thread>${THREAD_KEY_PATTERN})`;
 const ok = (body: unknown, status = 200) => ({ status, body });
 
 async function readJson(req: IncomingMessage): Promise<Record<string, unknown>> {
@@ -116,6 +119,15 @@ export function createApp(deps: AppDeps): Server {
       handler: async ({ principal, params, query }) => ok(await graphView(db, principal, params[0]!, timePoint(query.get("validAt"), query.get("knownAt")))),
     },
     {
+      method: "GET",
+      pattern: new RegExp(`^/api/agents/${ID}/knowledge-graph$`),
+      handler: async ({ principal, params, query }) => {
+        const entity = query.get("entity");
+        return ok(await knowledgeGraph(db, principal, params[0]!, timePoint(query.get("validAt"), query.get("knownAt")),
+          entity === null ? null : entityKey(entity)));
+      },
+    },
+    {
       method: "POST",
       pattern: new RegExp(`^/api/agents/${ID}/recall$`),
       handler: async ({ principal, params, body }) => {
@@ -123,6 +135,17 @@ export function createApp(deps: AppDeps): Server {
         return ok(await recall(db, principal, params[0]!, b.query, timePoint(b.validAt, b.knownAt), retrievalOptions));
       },
     },
+    { method: "GET", pattern: new RegExp(`^/api/agents/${ID}/threads$`),
+      handler: async ({ principal, params }) => ok(await unfinishedThreads(db, principal, params[0]!)) },
+    { method: "GET", pattern: new RegExp(`^/api/agents/${ID}/threads/${THREAD}$`),
+      handler: async ({ principal, params, thread }) => ok(await getCheckpoint(db, principal, params[0]!, thread!)) },
+    { method: "GET", pattern: new RegExp(`^/api/agents/${ID}/threads/${THREAD}/history$`),
+      handler: async ({ principal, params, thread }) => ok(await checkpointHistory(db, principal, params[0]!, thread!)) },
+    { method: "POST", pattern: new RegExp(`^/api/agents/${ID}/threads/${THREAD}$`),
+      handler: async ({ principal, params, thread, body }) => {
+        const saved = await checkpoint(db, principal, params[0]!, thread!, await body());
+        return ok(saved.checkpoint, saved.created ? 201 : 200);
+      } },
     { method: "GET", pattern: new RegExp(`^/api/agents/${ID}/experiences$`), handler: async ({ principal, params }) => ok(await listExperiences(db, principal, params[0]!)) },
     {
       method: "POST",
@@ -157,6 +180,7 @@ export function createApp(deps: AppDeps): Server {
       pattern: /^\/api\/events$/,
       handler: async ({ principal, query }) => {
         requirePermission(principal, "read");
+        requireTenantWide(principal);
         return ok(await readEvents(db, principal.tenantId, query.get("after") ?? "0:0", Number(query.get("limit") ?? 100) || 100));
       },
     },
@@ -197,11 +221,13 @@ export function createApp(deps: AppDeps): Server {
     const route = candidates.find((r) => r.method === method);
     if (!route) throw candidates.length ? new AppError(405, "METHOD_NOT_ALLOWED", "Method not allowed") : notFound("Route");
     const principal = await authenticate(db, req.headers.authorization);
-    const params = route.pattern.exec(url.pathname)!.slice(1).map((p) => {
+    const match = route.pattern.exec(url.pathname)!;
+    const thread = match.groups?.thread;
+    const params = match.slice(1, thread ? -1 : undefined).map((p) => {
       if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(p)) throw notFound("Resource");
       return p.toLowerCase();
     });
-    const result = await route.handler({ principal, params, query: url.searchParams, body: () => readJson(req) });
+    const result = await route.handler({ principal, params, thread, query: url.searchParams, body: () => readJson(req) });
     send(res, result.status, result.body, requestId);
   }
 
