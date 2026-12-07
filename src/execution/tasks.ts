@@ -256,6 +256,10 @@ export async function retryOrFail(db: Db, task: Task, workerId: string, error: s
 export async function failTask(db: Db, task: Task, workerId: string, error: string) {
   return withTransaction(db, async (tx) => {
     const failed = await owned(tx, task, workerId, `status = 'failed', operation_stage = CASE WHEN kind = 'operation' THEN 'BLOCKED'::operation_stage END, error = $4, ${RELEASE}, finished_at = clock_timestamp()`, [error]);
+    if (failed.kind === "operation") await tx.query(
+      "INSERT INTO operation_history (task_id, stage, event, detail) VALUES ($1, 'BLOCKED', 'kernel_failed', jsonb_build_object('claim', $2::int))",
+      [task.id, task.attempts],
+    );
     await emit(tx, task.tenant_id, "task.failed", task.id, { attempt: task.attempts, error });
     return failed;
   });

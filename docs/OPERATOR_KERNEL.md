@@ -10,6 +10,7 @@ Avraxe runs Take the Wheel on the same PostgreSQL queue as conversational tasks.
 | `POST /api/agents/{agentId}/operations` | Queue an objective using `mode: "take_the_wheel"`, an installed `capability`, and its `parameters`. Give retries an `idempotencyKey`. Use `runAt` for one scheduled execution or `threadKey` to associate an existing agent checkpoint with the run. |
 | `GET /api/operations/{taskId}` | Read the stage, attempt history, and any independent evidence. |
 | `POST /api/operations/{taskId}/reauthorize` | A tenant owner can reauthorize an operation awaiting authority. The existing approach and restart budgets still apply. |
+| `POST /api/operations/{taskId}/promote` | A tenant owner records a reusable procedure from a verified run. The lesson links to the run and describes the successful strategy, independent verifier, and observed failure causes. |
 | `PATCH /api/agents/{agentId}/model` | A tenant owner changes the agent's preferred model. The agent ID, credentials, memories and threads persist. Already queued chat tasks retain their original model binding. |
 | `POST /api/agents/{agentId}/memory/contradictions` | Compare `content` to visible stored prose and return paired quotes for recognized opposing assertions. Optional `validAt` and `knownAt` use the existing temporal scope. |
 
@@ -23,7 +24,7 @@ The main lifecycle proceeds through `RECEIVED`, `UNDERSTOOD`, `PLANNED`, `EXECUT
 - `memory.capture` accepts `content`, `source`, and optional `factKey`. It writes agent-private semantic memory under a task-stable idempotency key. Recovery can read the durable receipt or reconcile an already matching record. Completion depends on reading the committed version.
 - `http.health` is available when trusted service configuration provides `AVRAXE_HEALTH_TARGETS`. Each entry declares `tenantId`, `agentId`, `id`, and the exact URLs for `liveness`, `readiness`, `status`, and `acceptance`. The first three URLs must differ. The acceptance endpoint must return HTTP success and a top-level Boolean true at `field` (defaults to `ok`). Clients send a `target` identifier. The service uses configured URLs, rejects redirects, and independently checks the acceptance response.
 
-The prose detector recognizes direct oppositions such as enabled versus disabled and exact same-unit differences for recognized quantities such as retention periods. It returns candidates with source quotations for review and does not edit either assertion.
+The prose detector recognizes direct oppositions such as enabled versus disabled and exact same-unit differences for recognized quantities such as retention periods. It returns candidates with source quotations for review through the existing memory correction workflow.
 
 ## Hermes, Claude Code, and Codex
 

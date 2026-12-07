@@ -15,7 +15,7 @@ import type { Embedder } from "../memory/embeddings.ts";
 import { readEvents } from "../events/outbox.ts";
 import { cancelTask, enqueueChat, getTask, listTasks, TERMINAL, type Task } from "../execution/tasks.ts";
 import { createCapabilityRegistry } from "../operations/capabilities.ts";
-import { enqueueOperation, operationDetails, reauthorizeOperation } from "../operations/kernel.ts";
+import { enqueueOperation, operationDetails, promoteOperationProcedure, reauthorizeOperation } from "../operations/kernel.ts";
 import type { CapabilityRegistry } from "../operations/registry.ts";
 import type { RuntimeRegistry } from "../runtimes/runtime.ts";
 import { instant, object, text, uuid } from "../validate.ts";
@@ -180,6 +180,8 @@ export function createApp(deps: AppDeps): Server {
     } },
     { method: "GET", pattern: new RegExp(`^/api/operations/${ID}$`), handler: async ({ principal, params }) =>
       ok(await operationDetails(db, principal, params[0]!)) },
+    { method: "POST", pattern: new RegExp(`^/api/operations/${ID}/promote$`), handler: async ({ principal, params }) =>
+      ok(await promoteOperationProcedure(db, principal, params[0]!), 201) },
     { method: "POST", pattern: new RegExp(`^/api/operations/${ID}/reauthorize$`), handler: async ({ principal, params }) =>
       ok(publicTask(await reauthorizeOperation(db, principal, params[0]!)), 202) },
     { method: "GET", pattern: new RegExp(`^/api/agents/${ID}/tasks$`), handler: async ({ principal, params }) => ok((await listTasks(db, principal, params[0]!)).map(publicTask)) },

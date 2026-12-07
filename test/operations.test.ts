@@ -287,3 +287,23 @@ test("a long-running operation stays fenced across its initial expiry and verifi
   assert.equal(result.task.operation_stage, "VERIFIED_COMPLETE");
   assert.equal(result.history.filter(({ event }) => event === "attempt_started").length, 1);
 });
+
+test("a reusable procedure requires an owner and verified provenance; repeated promotion consolidates", async () => {
+  const { promoteOperationProcedure } = await import("../src/operations/kernel.ts");
+  const registry = fixtureRegistry([
+    async () => { throw refusal("model_limitation"); },
+    async () => ({ valid: true }),
+    async () => ({ valid: true }),
+  ], async () => ({ observed: true }));
+  const { task, principal, agent } = await submit(registry, { parameters: { privateInput: "private fixture data" } });
+  await assert.rejects(promoteOperationProcedure(db, principal, task.id), { code: "CONFLICT" });
+  await run(registry);
+  const observer = { ...principal, role: "operator", agentId: agent.id } as const;
+  await assert.rejects(promoteOperationProcedure(db, observer, task.id), { code: "FORBIDDEN" });
+  const lesson = await promoteOperationProcedure(db, principal, task.id);
+  assert.match(lesson.content, /a1 approach.*independent-check.*a0: model_limitation/);
+  assert.doesNotMatch(lesson.content, /private fixture data/);
+  assert.equal(lesson.source, `operation:${task.id}`);
+  assert.equal(lesson.kind, "procedural");
+  assert.equal((await promoteOperationProcedure(db, principal, task.id)).id, lesson.id);
+});

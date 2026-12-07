@@ -6,6 +6,7 @@ import { badRequest, conflict, notFound } from "../errors.ts";
 import { emit } from "../events/outbox.ts";
 import { getTask, requireOperationDispatch, TASK_NOTIFY_CHANNEL, withTaskLease, type OperationStage, type Task } from "../execution/tasks.ts";
 import { requirePermission, type Principal } from "../identity/principals.ts";
+import { observe } from "../memory/memory.ts";
 import { getCheckpoint, threadKey } from "../intelligence/threads.ts";
 import { instant, object, text } from "../validate.ts";
 import { classifyFailure, OperationFailure, type CapabilityRegistry, type Failure, type OperationContext } from "./registry.ts";
@@ -264,5 +265,25 @@ export async function reauthorizeOperation(db: Db, principal: Principal, taskId:
     await emit(tx, principal.tenantId, "task.queued", taskId, { agentId: resumed.agent_id, reauthorizedBy: principal.principalId });
     await tx.query("SELECT pg_notify($1, '')", [TASK_NOTIFY_CHANNEL]);
     return resumed;
+  });
+}
+
+/** Publish an auditable procedure from a verified run without copying its raw inputs or outputs. */
+export async function promoteOperationProcedure(db: Db, principal: Principal, taskId: string) {
+  requirePermission(principal, "admin");
+  const { task, history, evidence } = await operationDetails(db, principal, taskId);
+  if (task.operation_stage !== "VERIFIED_COMPLETE" || !evidence || !task.input.operation) {
+    throw conflict("Only independently verified operations can yield a procedure");
+  }
+  const failures = history.filter((step) => step.event === "attempt_failed").map((step) =>
+    `${step.approach}: ${String(step.detail.cause)} (${String(step.detail.code)})`);
+  const content = [
+    `Verified procedure for ${task.input.operation.capability}.`,
+    `Use the ${evidence.approach} approach and independently check it with ${evidence.verifier}.`,
+    failures.length ? `Observed failures in this run: ${failures.join(", ")}.` : "",
+  ].filter(Boolean).join(" ");
+  return observe(db, principal, task.agent_id, {
+    content, source: `operation:${task.id}`, kind: "procedural", factKey: `operation:${task.id}:procedure`,
+    idempotencyKey: `operation:${task.id}:procedure`,
   });
 }

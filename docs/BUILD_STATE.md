@@ -185,7 +185,7 @@ strategy history, independent proof, or persisted recovery state. The new
 operations API and native MCP bridge share one durable policy, runtime
 authority, recovery log, and database-backed completion gate.
 
-Local verification passed 48 tests, TypeScript, production and full dependency
+Local verification passed 49 tests, TypeScript, production and full dependency
 audits with zero reported vulnerabilities, and the populated migration test.
 New cases cover bad proof, provider refusals, revoked authority, owner
 reauthorization, an interrupted memory write, a healthy lease beyond its
