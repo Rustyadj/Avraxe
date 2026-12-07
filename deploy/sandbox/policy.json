@@ -1,0 +1,22 @@
+{
+  "$comment": "Default sandbox policy (docs/EXECUTION_INFRA_API.md). Copy to config/sandbox-policy.json to change it; deploy.sh uses that file when present and the broker reloads it on SIGHUP. Tenants not listed get `default`: shell only, no network, no tool secrets.",
+  "global": { "maxSessions": 16, "idleTtlSeconds": 1800, "maxTtlSeconds": 86400 },
+  "profiles": {
+    "shell": { "image": "avraxe-sandbox-shell:1", "description": "Debian with bash, coreutils, git, curl, jq, python3", "shmMb": 64 },
+    "browser": { "image": "avraxe-sandbox-browser:1", "description": "Headless Chromium with Playwright for Node", "shmMb": 512 }
+  },
+  "default": {
+    "profiles": ["shell"],
+    "network": ["none"],
+    "maxSessions": 4,
+    "maxMemoryMb": 1024,
+    "maxCpus": 1,
+    "maxPids": 256,
+    "maxTimeoutMs": 600000,
+    "maxOutputBytes": 1048576,
+    "maxFileBytes": 10485760,
+    "maxWorkspaceMb": 2048,
+    "secrets": []
+  },
+  "tenants": {}
+}

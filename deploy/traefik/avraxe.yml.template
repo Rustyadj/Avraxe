@@ -8,7 +8,7 @@ http:
       entryPoints: [__TRAEFIK_ENTRYPOINT__]
       tls:
         certResolver: __TRAEFIK_CERT_RESOLVER__
-      middlewares: [avraxe-headers, avraxe-ratelimit]
+      middlewares: [avraxe-headers, avraxe-ratelimit, avraxe-inflight, avraxe-retry]
       service: avraxe
 
   middlewares:
@@ -25,13 +25,22 @@ http:
       rateLimit:
         average: 20
         burst: 60
+    avraxe-inflight:
+      inFlightReq:
+        amount: 50
+    # A replica being replaced refuses connections; the request goes to the other one.
+    avraxe-retry:
+      retry:
+        attempts: 3
+        initialInterval: 100ms
 
   services:
     avraxe:
       loadBalancer:
         servers:
           - url: "http://__AVRAXE_UPSTREAM_HOST__:__AVRAXE_HOST_PORT__"
+          - url: "http://__AVRAXE_UPSTREAM_HOST__:__AVRAXE_HOST_PORT_B__"
         healthCheck:
-          path: /healthz
-          interval: 15s
-          timeout: 5s
+          path: /readyz
+          interval: 5s
+          timeout: 3s

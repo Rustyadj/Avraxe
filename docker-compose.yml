@@ -1,16 +1,23 @@
 # Avraxe OS production stack. Independent of Sentinel by construction:
-# its own Compose project, networks, volumes, secrets and loopback port.
+# its own Compose project, networks, volumes, secrets and loopback ports.
 # Deploy with scripts/deploy.sh, which refuses to operate on any other project.
 name: avraxe
 
-x-app: &app
-  image: avraxe-os:${AVRAXE_IMAGE_TAG:-local}
-  build: .
-  restart: unless-stopped
+x-logging: &logging
+  driver: json-file
+  options: { max-size: "20m", max-file: "5" }
+
+x-hardening: &hardening
   read_only: true
   tmpfs: [/tmp]
   cap_drop: [ALL]
   security_opt: ["no-new-privileges:true"]
+
+x-app: &app
+  <<: *hardening
+  image: avraxe-os:${AVRAXE_IMAGE_TAG:-local}
+  build: .
+  restart: unless-stopped
   environment: &env
     DATABASE_URL_FILE: /run/secrets/database_url
     AVRAXE_MODEL_URL: ${AVRAXE_MODEL_URL:-}
@@ -19,14 +26,35 @@ x-app: &app
     AVRAXE_EMBEDDING_URL: ${AVRAXE_EMBEDDING_URL:-}
     AVRAXE_EMBEDDING_KEY_FILE: /run/secrets/embedding_key
     AVRAXE_EMBEDDING_MODEL: ${AVRAXE_EMBEDDING_MODEL:-}
-  secrets: [database_url, model_key, embedding_key]
-  networks: [data, egress]
+    # Execution infrastructure (docs/EXECUTION_INFRA_API.md), consumed through src/sandbox/client.ts.
+    AVRAXE_SANDBOX_URL: http://sandbox-broker:8700
+    AVRAXE_SANDBOX_TOKEN_FILE: /run/secrets/sandbox_token
+  secrets: [database_url, model_key, embedding_key, sandbox_token]
+  networks: [data, egress, sandbox]
   depends_on:
     migrate:
       condition: service_completed_successfully
-  logging:
-    driver: json-file
-    options: { max-size: "20m", max-file: "5" }
+  logging: *logging
+
+x-serve: &serve
+  <<: *app
+  command: ["serve"]
+  environment:
+    <<: *env
+    AVRAXE_HOST: 0.0.0.0
+    AVRAXE_BEHIND_PROXY: "true"
+    AVRAXE_PORT: "3000"
+  healthcheck:
+    test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/readyz').then(r=>process.exit(r.ok?0:1),()=>process.exit(1))"]
+    interval: 15s
+    timeout: 5s
+    retries: 3
+    start_period: 15s
+  # In-flight requests (chat waits up to AVRAXE_CHAT_WAIT_MS) finish before the process exits.
+  stop_grace_period: 75s
+  deploy:
+    resources:
+      limits: { cpus: "1", memory: 512m }
 
 services:
   postgres:
@@ -36,6 +64,8 @@ services:
       POSTGRES_DB: avraxe
       POSTGRES_USER: avraxe
       POSTGRES_PASSWORD_FILE: /run/secrets/postgres_password
+    command: ["postgres", "-c", "max_connections=100", "-c", "idle_in_transaction_session_timeout=60000",
+              "-c", "log_min_duration_statement=2000", "-c", "log_lock_waits=on"]
     secrets: [postgres_password]
     volumes: [pgdata:/var/lib/postgresql/data]
     networks: [data]
@@ -45,6 +75,8 @@ services:
       timeout: 5s
       retries: 20
     shm_size: 256mb
+    stop_grace_period: 60s
+    logging: *logging
     deploy:
       resources:
         limits: { cpus: "2", memory: 2g }
@@ -60,25 +92,16 @@ services:
       resources:
         limits: { cpus: "0.5", memory: 256m }
 
+  # Two identical API replicas: Traefik balances across both, and deploy.sh
+  # replaces them one at a time, so a release never takes the API down.
   app:
-    <<: *app
-    command: ["serve"]
-    environment:
-      <<: *env
-      AVRAXE_HOST: 0.0.0.0
-      AVRAXE_BEHIND_PROXY: "true"
-      AVRAXE_PORT: "3000"
+    <<: *serve
     # Loopback only. The host's Traefik is the single public ingress and terminates TLS.
     ports: ["127.0.0.1:${AVRAXE_HOST_PORT:-3100}:3000"]
-    healthcheck:
-      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/readyz').then(r=>process.exit(r.ok?0:1),()=>process.exit(1))"]
-      interval: 15s
-      timeout: 5s
-      retries: 3
-      start_period: 15s
-    deploy:
-      resources:
-        limits: { cpus: "1", memory: 512m }
+
+  app-b:
+    <<: *serve
+    ports: ["127.0.0.1:${AVRAXE_HOST_PORT_B:-3101}:3000"]
 
   worker:
     <<: *app
@@ -92,6 +115,68 @@ services:
     deploy:
       resources:
         limits: { cpus: "1", memory: 512m }
+
+  # The only Avraxe process with Docker access: it builds every sandbox spec itself.
+  # Reachable only on the internal `sandbox` network, with a bearer token.
+  sandbox-broker:
+    <<: *hardening
+    image: avraxe-os:${AVRAXE_IMAGE_TAG:-local}
+    restart: unless-stopped
+    entrypoint: ["node", "--experimental-strip-types", "--disable-warning=ExperimentalWarning", "src/sandbox/main.ts", "broker"]
+    group_add: ["${AVRAXE_DOCKER_GID:-988}"]
+    environment:
+      AVRAXE_SANDBOX_TOKEN_FILE: /run/secrets/sandbox_token
+      AVRAXE_EGRESS_KEY_FILE: /run/secrets/egress_key
+      AVRAXE_SANDBOX_PROJECT: ${AVRAXE_PROJECT:-avraxe}
+      AVRAXE_SANDBOX_POLICY_FILE: /etc/avraxe/sandbox-policy.json
+      AVRAXE_SANDBOX_RUNTIME: ${AVRAXE_SANDBOX_RUNTIME:-}
+      AVRAXE_SANDBOX_EGRESS_VOLUME: ${AVRAXE_PROJECT:-avraxe}_sandbox_egress
+      AVRAXE_SANDBOX_SECRETS_DIR: /run/tool-secrets
+      AVRAXE_SANDBOX_AUDIT_DIR: /audit
+      AVRAXE_SANDBOX_AUDIT_DAYS: ${AVRAXE_SANDBOX_AUDIT_DAYS:-90}
+    secrets: [sandbox_token, egress_key]
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - ${AVRAXE_SANDBOX_POLICY:-./deploy/sandbox/policy.json}:/etc/avraxe/sandbox-policy.json:ro
+      - ./secrets/tools:/run/tool-secrets:ro
+      - sandbox_audit:/audit
+    networks: [sandbox]
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8700/healthz').then(r=>process.exit(r.ok?0:1),()=>process.exit(1))"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    logging: *logging
+    deploy:
+      resources:
+        limits: { cpus: "0.5", memory: 256m }
+
+  # Outbound HTTP(S) for sandboxes granted network "egress", via a Unix socket only.
+  sandbox-egress:
+    <<: *hardening
+    image: avraxe-os:${AVRAXE_IMAGE_TAG:-local}
+    restart: unless-stopped
+    entrypoint: ["node", "--experimental-strip-types", "--disable-warning=ExperimentalWarning", "src/sandbox/main.ts", "egress"]
+    environment:
+      AVRAXE_EGRESS_KEY_FILE: /run/secrets/egress_key
+      AVRAXE_EGRESS_PORTS: ${AVRAXE_EGRESS_PORTS:-80,443}
+      AVRAXE_EGRESS_DENY: ${AVRAXE_EGRESS_DENY:-}
+      AVRAXE_SANDBOX_AUDIT_DIR: /audit
+    secrets: [egress_key]
+    volumes:
+      - sandbox_egress:/run/egress
+      - sandbox_audit:/audit
+    networks: [egress]
+    healthcheck:
+      test: ["CMD", "node", "-e", "process.exit(require('fs').statSync('/run/egress/proxy.sock').isSocket()?0:1)"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+    logging: *logging
+    deploy:
+      resources:
+        limits: { cpus: "0.5", memory: 256m }
 
   backup:
     image: pgvector/pgvector:0.8.0-pg16
@@ -116,6 +201,7 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
+    logging: *logging
     deploy:
       resources:
         limits: { cpus: "0.5", memory: 256m }
@@ -125,12 +211,20 @@ networks:
   data:
     internal: true
   egress: {}
+  # Kernel ↔ sandbox broker only.
+  sandbox:
+    internal: true
 
 volumes:
   pgdata: {}
+  sandbox_audit: {}
+  sandbox_egress:
+    name: ${AVRAXE_PROJECT:-avraxe}_sandbox_egress
 
 secrets:
   postgres_password: { file: ./secrets/postgres_password }
   database_url: { file: ./secrets/database_url }
   model_key: { file: ./secrets/model_key }
   embedding_key: { file: ./secrets/embedding_key }
+  sandbox_token: { file: ./secrets/sandbox_token }
+  egress_key: { file: ./secrets/egress_key }

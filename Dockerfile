@@ -1,4 +1,5 @@
-# Avraxe OS — one image, three roles (serve / worker / migrate), chosen by command.
+# Avraxe OS — one image: serve / worker / migrate (src/cli.ts) and the sandbox
+# broker / egress proxy (src/sandbox/main.ts), chosen by command.
 FROM node:22-bookworm-slim AS deps
 WORKDIR /app
 COPY package.json package-lock.json ./
@@ -24,7 +25,9 @@ COPY public ./public
 # Application files stay root-owned and the container filesystem is read-only.
 ARG AVRAXE_UID=10001
 RUN groupadd --system --gid "$AVRAXE_UID" avraxe \
- && useradd --system --uid "$AVRAXE_UID" --gid "$AVRAXE_UID" --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin avraxe
+ && useradd --system --uid "$AVRAXE_UID" --gid "$AVRAXE_UID" --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin avraxe \
+ && mkdir -p /run/egress /audit && chown "$AVRAXE_UID:$AVRAXE_UID" /run/egress /audit && chmod 0755 /run/egress && chmod 0700 /audit
+# /run/egress and /audit seed the sandbox volumes with this ownership on first use.
 USER ${AVRAXE_UID}:${AVRAXE_UID}
 EXPOSE 3000
 ENTRYPOINT ["node", "--experimental-strip-types", "--disable-warning=ExperimentalWarning", "src/cli.ts"]
