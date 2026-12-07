@@ -60,7 +60,7 @@ x-serve: &serve
 
 services:
   postgres:
-    image: pgvector/pgvector:0.8.0-pg16
+    image: pgvector/pgvector:0.8.0-pg16@sha256:a132765ec351c65111b5b675928a3a0515a466a40f97277329db8b8209ad8bc9
     restart: unless-stopped
     environment:
       POSTGRES_DB: avraxe
@@ -70,6 +70,11 @@ services:
               "-c", "log_min_duration_statement=2000", "-c", "log_lock_waits=on"]
     secrets: [postgres_password]
     volumes: [pgdata:/var/lib/postgresql/data]
+    # The entrypoint starts as root only to fix data-directory ownership, then drops to
+    # the postgres user: these are the only capabilities it needs for that.
+    cap_drop: [ALL]
+    cap_add: [CHOWN, DAC_OVERRIDE, FOWNER, SETGID, SETUID]
+    security_opt: ["no-new-privileges:true"]
     networks: [data]
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U avraxe -d avraxe"]
@@ -182,9 +187,12 @@ services:
         limits: { cpus: "0.5", memory: 256m }
 
   backup:
-    image: pgvector/pgvector:0.8.0-pg16
+    image: pgvector/pgvector:0.8.0-pg16@sha256:a132765ec351c65111b5b675928a3a0515a466a40f97277329db8b8209ad8bc9
     restart: unless-stopped
     entrypoint: ["/bin/bash", "/scripts/backup.sh", "--loop"]
+    # Root inside, without capabilities: it reads the root-owned password file and writes root-owned dumps.
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
     environment:
       PGHOST: postgres
       PGUSER: avraxe

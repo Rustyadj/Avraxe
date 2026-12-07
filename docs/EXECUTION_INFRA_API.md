@@ -1,0 +1,121 @@
+# Execution infrastructure API
+
+The contract between the execution kernel (`src/operations`, owned by the kernel work)
+and the isolated execution environments (`src/sandbox`, owned by infrastructure). The
+kernel decides *what* to run and verifies results. The sandbox broker decides *how*
+it runs: isolation, limits, network, credentials and audit. Neither re-implements the
+other. A capability that needs a shell, files or a browser calls the broker through
+`src/sandbox/client.ts`; it never talks to Docker.
+
+## Topology
+
+```
+app / worker ──(internal "sandbox" network, bearer token)──▶ sandbox-broker ──(docker.sock)──▶ sandbox containers
+                                                                                    │ network none
+                                                                                    └─ /run/egress/proxy.sock ─▶ sandbox-egress ─▶ internet (80/443)
+```
+
+- `sandbox-broker` is the only Avraxe process with the Docker socket. It builds every
+  container spec itself; a request can only choose among values the policy allows.
+- A sandbox runs with **no network interface but loopback**, a read-only root
+  filesystem, all capabilities dropped, `no-new-privileges`, an init process, pid,
+  memory and CPU limits, a tmpfs `/tmp`, and uid 10002. `/workspace` is a named
+  volume per tenant and workspace name; it outlives sessions.
+- A session granted `network: "egress"` gets the egress proxy's Unix socket mounted;
+  `HTTP(S)_PROXY` point at `127.0.0.1:3128` inside the sandbox (forwarded to the
+  socket). The proxy authenticates the session (HMAC of the session id), allows only
+  ports 80/443 (`AVRAXE_EGRESS_PORTS`), resolves the name itself and connects only
+  to public addresses: private, loopback, link-local, CGNAT, metadata and every
+  address of this host are refused, including names that resolve to them.
+- Runtime: Docker's default (runc). `AVRAXE_SANDBOX_RUNTIME=runsc` switches to gVisor
+  once the owner has installed it (see "Owner decisions" in BUILD_STATE.md).
+
+## Client
+
+```ts
+import { sandboxClientFromEnv, SandboxError } from "../sandbox/client.ts";
+const sandbox = sandboxClientFromEnv();   // null when AVRAXE_SANDBOX_URL is unset
+const session = await sandbox.openSession({ tenantId: principal.tenantId, agentId, workspace: "default" });
+const r = await sandbox.exec(principal.tenantId, session.sessionId, { argv: ["git", "status"], timeoutMs: 60_000 }, ctx.signal);
+```
+
+The broker trusts the `tenantId` and `agentId` it is given. **Callers must pass the
+authenticated principal's tenant and the agent the operation runs for**, never values
+from model output or request bodies.
+
+| Method | HTTP | Notes |
+|---|---|---|
+| `health()` | `GET /v1/health` | Docker, runtime, egress and per-profile availability. `GET /healthz` is unauthenticated liveness. |
+| `profiles(tenantId?)` | `GET /v1/profiles` | `shell`, `browser`; with a tenant, whether each is permitted. |
+| `limits(tenantId)` | `GET /v1/limits` | The tenant's effective policy. |
+| `openSession({tenantId, agentId, workspace?, profile?, network?, memoryMb?, cpus?, pids?, ttlSeconds?, reuse?})` | `POST /v1/sessions` | With `reuse: true`, an idle session for the same tenant, agent, workspace, profile and network is returned instead of a new one. |
+| `listSessions(tenantId)` / `getSession` / `closeSession` | `GET`/`DELETE /v1/sessions[/:id]` | Another tenant's session is `404`, indistinguishable from absent. |
+| `exec(tenantId, sessionId, {argv, cwd?, env?, secrets?, timeoutMs?, maxOutputBytes?}, signal?)` | `POST /v1/sessions/:id/exec` | `argv` only, no shell parsing. Killed at `timeoutMs` (`timedOut`, exit 137). Output capped (`stdoutTruncated`). `secrets` are names injected as env vars for this exec only and redacted from its output. |
+| `writeFile` / `readFile` | `PUT`/`GET /v1/sessions/:id/files` | Paths are relative to `/workspace`; `..` escapes are refused. Size limit `maxFileBytes`. |
+
+`ExecResult.terminated` means the broker's own deadline destroyed the sandbox: open
+a new session (the workspace persists). `ExecResult.overQuota` means the workspace
+exceeds `maxWorkspaceMb`; further writes are refused until files are removed.
+
+### Errors → kernel failure causes
+
+`SandboxError.failureCause` maps broker errors onto `FailureCause` in
+`src/operations/registry.ts`, so capabilities can classify without parsing messages:
+
+| HTTP | code | failureCause | Meaning for recovery |
+|---|---|---|---|
+| 400, 413 | `BAD_REQUEST`, `FILE_TOO_LARGE` | `insufficient_context` | Fix the request; another approach may work. |
+| 401 | `UNAUTHORIZED` | `security` | Misconfiguration; do not retry. |
+| 403 | `POLICY_DENIED` | `authorization` | The tenant's policy forbids it; owner action needed. |
+| 404 | `NOT_FOUND` | `technical` | Session gone (reaped, expired, restarted): open a new one. |
+| 429, 503, 507, 0 | `QUOTA_EXCEEDED`, `*_UNAVAILABLE`, `WORKSPACE_QUOTA`, `BROKER_UNREACHABLE` | `tool_unavailable` | Retry later or choose an approach without the sandbox. |
+| 502 | `RUNTIME_ERROR` | `technical` | Docker failed; retryable. |
+
+## Policy
+
+`config/sandbox-policy.json` (created from `deploy/sandbox/policy.json` on first
+deploy). Strict JSON: unknown keys are errors. Reload: `docker compose -p avraxe kill -s HUP sandbox-broker`;
+an invalid file is rejected and the previous policy stays in force.
+
+Tenants not listed get `default`: **shell only, no network, no tool secrets**, 4
+sessions, 1 GB / 1 CPU / 256 pids each, 10 min per exec, 1 MB output, 10 MB files,
+2 GB workspace. A tenant entry overrides only the keys it names:
+
+```json
+"tenants": { "<tenant uuid>": { "profiles": ["shell", "browser"], "network": ["none", "egress"], "secrets": ["GITHUB_TOKEN"] } }
+```
+
+Granting `egress`, `browser` or a secret is an owner decision, made in this file.
+
+## Tool credentials
+
+A secret named `GITHUB_TOKEN` is the file `secrets/tools/GITHUB_TOKEN` (owner 10001,
+mode 0400, created by root on the host). It is readable only by the broker, injected
+only into an exec that names it and whose tenant's policy lists it, never written to
+the sandbox filesystem, and replaced by `[REDACTED:GITHUB_TOKEN]` in returned output.
+Agents never see the credential store.
+
+## Audit and recovery
+
+- Every session open/close, exec (argv, exit code, duration, byte counts, secret
+  *names*), file write/read, policy denial and egress connection (host, port, resolved
+  IP, decision, bytes) is a JSON line in the `sandbox_audit` volume
+  (`sandbox-YYYY-MM-DD.jsonl`, `egress-YYYY-MM-DD.jsonl`), kept `AVRAXE_SANDBOX_AUDIT_DAYS` (90).
+  Output content and secret values are never logged.
+- Sandboxes carry labels; a restarted broker adopts the running ones (`recovered: true`),
+  so a broker restart or deploy does not interrupt agents. Containers left exited are removed.
+- A reaper closes sessions idle longer than `idleTtlSeconds` (30 min) or older than
+  `maxTtlSeconds` (24 h). Workspaces are kept; they are part of the daily volume snapshot.
+
+## Verified (staging, 2026-12-07)
+
+`test/e2e/sandbox-smoke.mjs` (also in CI) and manual runs: uid 10002, CapEff 0,
+NoNewPrivs 1, read-only rootfs, only `lo`; 2 s timeout kills `sleep 30`; 1 KB output
+cap of 5 MB; 400 forks hit the pid limit; a 900 MB allocation is OOM-killed under a
+512 MB limit; traversal refused; cross-tenant exec 404 and same workspace name isolated
+per tenant; default policy denies egress, browser and secrets; workspace persists across
+sessions; egress session reaches https://example.com (200) and is refused (403) for the
+host's public IP, the Docker gateway, 169.254.169.254, a name resolving to 127.0.0.1 and
+port 22; forged proxy credentials get 407; bypassing the proxy has no route; secret
+injected and redacted, absent from the next exec; headless Chromium rendered
+example.com and saved a 71 KB PNG; broker restarted during a deploy adopted 2 live sessions.

@@ -226,3 +226,59 @@ multi-agent delegation, and broad semantic inference are outside this release.
 ## Phase 4
 
 See [Phase 4 operational intelligence](PHASE4_RESULTS.md) for reproducible held-out retrieval measurements, the earlier benchmark comparison, operation dependency semantics, and the integration contract for the existing sandbox broker.
+
+# Operational readiness (infrastructure)
+
+_Branch `infra/operational-readiness`, 2026-12-07. Infrastructure only: the execution
+kernel (`src/operations`) is unchanged; it reaches sandboxes through
+`src/sandbox/client.ts` per [EXECUTION_INFRA_API.md](EXECUTION_INFRA_API.md)._
+
+Added: sandbox broker and egress proxy (`src/sandbox`, `deploy/sandbox`), two API
+replicas with drain-before-close and rolling deploys, config validation before any
+change, encrypted off-site backup shipping with automated restore verification,
+volume snapshots, a monitor with self-healing, systemd timers, redacted diagnostics,
+break-glass `recover-owner`, capability-dropped Postgres/backup, digest-pinned base
+images, Dependabot, and CI for all of it. Runbook: [OPERATIONS.md](OPERATIONS.md).
+
+## Acceptance evidence (staging project `avraxe-staging`, same host, loopback only)
+
+| Criterion | Command / observation | Result |
+|---|---|---|
+| Worker crash recovery | Earlier cycle: SIGKILL mid-task → lease recovery, attempt 2 succeeded; host `kill -9` → Docker restart. CI: monitor heals a stopped worker | pass |
+| Server restart recovery | `docker kill` of all 7 containers (Docker treats it as a manual stop, as when a stack is not brought back after reboot) → `scripts/monitor.sh` started all services in dependency order; ready on the 3rd run; tenants/memory counts unchanged | pass |
+| Persistent memory after redeploy | Eight releases deployed over the same data (09b50f5 → 00b8547 → … → zdt4); the agent, its memory version, the tenant and the owner token survived (`/api/me` 200 with the token issued on 09b50f5); broker restarts adopted live sandboxes (`adopted: 2`) | pass |
+| Backup restoration | `scripts/offsite.sh run`: 14 files encrypted, shipped to a directory destination and verified; newest dump fetched back, decrypted, both checksums matched, restored into a scratch DB (8 migrations, 1 tenant, 1 memory version). Decrypted independently with an owner-only key: checksum identical. A 1-byte change at the destination is detected | pass |
+| Reliable rollback | Earlier cycle: auto-rollback on a failing migration, code-only and `--restore` rollbacks. CI: deploy `ci2`, `rollback.sh` → `ci`, both replicas ready | pass |
+| Zero-downtime deploys | Throwaway Traefik (production image) in front of both replicas, 50 req/s during `deploy.sh`: without drain 13 errors of 5382; with drain **0 of 6316** | pass |
+| Isolation from other services | Only `avraxe-staging-*` / `avraxe-*` containers, volumes and networks touched; Sentinel and Traefik untouched; sandbox egress refused for the host's public IP, Docker gateway, metadata IP and loopback-resolving names | pass |
+| Secure credential handling | Secrets 0400 in a root-only 0700 dir, owned by root or uid 10001 (no host account); no secret value in any container log or audit file; tool secret redacted from output and absent from the next exec; diagnostics redact tokens/URLs/keys | pass |
+| Reliable health monitoring | `scripts/monitor.sh`: 19 checks incl. worker LISTEN, stuck leases, broker, disk/mem/load, backup and restore freshness; JSON status; webhook on state change | pass |
+| Controlled autonomous tool execution | `test/e2e/sandbox-smoke.mjs` (15 checks, in CI) plus manual: no network, no caps, read-only, pid/mem/time/output limits, tenant isolation, default-deny policy, audit log, browser screenshot through the proxy | pass |
+| External agent integration readiness | Typed client with failure-cause mapping; broker API documented; operator MCP bridge from the kernel work unchanged | ready, not exercised by a live external agent |
+
+Other results: `npm test` 57/57 against pgvector 16 (incl. 7 sandbox unit tests and
+owner recovery); `tsc` clean; shellcheck clean; `npm audit` 0; Trivy 0 fixable
+HIGH/CRITICAL in `avraxe-os`, `avraxe-sandbox-shell` and `avraxe-sandbox-browser`
+(after removing npm from the browser image); fresh Postgres init works with the
+reduced capability set.
+
+Bugs found and fixed during verification: an IPv4-mapped IPv6 deny rule made Node's
+`BlockList` deny every IPv4 address (regression test added); a file bind mount hid
+policy edits from SIGHUP reload (now a directory mount); off-site verify picked an
+arbitrary file instead of the newest; the manifest was written before the ciphertext
+existed; rolling deploys dropped ~0.25 % of requests until drain-before-close.
+
+## Not verified
+
+- A real host reboot (needs an owner maintenance window; Docker `live-restore` is off, so a daemon restart also restarts Sentinel).
+- An rclone remote (no destination chosen; the directory destination was used).
+- gVisor runtime (`AVRAXE_SANDBOX_RUNTIME=runsc`): not installed.
+- Any capability in `src/operations` actually calling the sandbox: the contract exists, wiring a capability to it is kernel work.
+
+## Owner decisions needed
+
+1. **Domain + DNS** for public exposure (`AVRAXE_DOMAIN=… scripts/deploy.sh`).
+2. **Off-site destination** for backups: a second disk/mount (free) or a cloud remote (may cost money; not activated).
+3. **Owner backup certificate** in `config/backup-recipients/` so backups can be decrypted without this server.
+4. **gVisor** (`runsc`) for stronger sandbox isolation: requires installing a runtime and reloading Docker's configuration on the shared host.
+5. **Sandbox grants**: which tenants get `egress`, `browser`, or tool credentials (default: none).
