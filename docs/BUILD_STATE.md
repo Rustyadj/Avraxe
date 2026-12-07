@@ -254,6 +254,7 @@ images, Dependabot, and CI for all of it. Runbook: [OPERATIONS.md](OPERATIONS.md
 | Secure credential handling | Secrets 0400 in a root-only 0700 dir, owned by root or uid 10001 (no host account); no secret value in any container log or audit file; tool secret redacted from output and absent from the next exec; diagnostics redact tokens/URLs/keys | pass |
 | Reliable health monitoring | `scripts/monitor.sh`: 19 checks incl. worker LISTEN, stuck leases, broker, disk/mem/load, backup and restore freshness; JSON status; webhook on state change | pass |
 | Controlled autonomous tool execution | `test/e2e/sandbox-smoke.mjs` (15 checks, in CI) plus manual: no network, no caps, read-only, pid/mem/time/output limits, tenant isolation, default-deny policy, audit log, browser screenshot through the proxy | pass |
+| Kernel ↔ sandbox integration (live) | The kernel's `workspace.file.verify` against the live broker on staging: an agent-bound operator token queued Take the Wheel operations; the agent's file built inside its sandbox → `VERIFIED_COMPLETE` with stored broker read-back evidence (sha256, 36 bytes); a wrong digest → `BLOCKED`, no evidence. Required switching broker session ids to UUIDs (the kernel validates them as UUIDs; 24-hex ids would always have failed) | pass |
 | External agent integration readiness | Typed client with failure-cause mapping; broker API documented; operator MCP bridge from the kernel work unchanged | ready, not exercised by a live external agent |
 
 Other results: `npm test` 57/57 against pgvector 16 (incl. 7 sandbox unit tests and
@@ -273,7 +274,7 @@ existed; rolling deploys dropped ~0.25 % of requests until drain-before-close.
 - A real host reboot (needs an owner maintenance window; Docker `live-restore` is off, so a daemon restart also restarts Sentinel).
 - An rclone remote (no destination chosen; the directory destination was used).
 - gVisor runtime (`AVRAXE_SANDBOX_RUNTIME=runsc`): not installed.
-- Any capability in `src/operations` actually calling the sandbox: the contract exists, wiring a capability to it is kernel work.
+- Capabilities that *execute* in the sandbox (the kernel's only sandbox capability so far reads and verifies a file).
 
 ## Owner decisions needed
 
