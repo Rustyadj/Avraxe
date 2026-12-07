@@ -129,3 +129,57 @@ test("managed planning reconstructs bounded memory and independently verifies th
   assert.equal(result.objective.stage, "VERIFIED_COMPLETE");
   assert.ok(result.events.some(({ event }) => event === "managed_plan_returned"));
 });
+
+test("a security-blocked step cannot be rerouted by an objective planner", async () => {
+  const { principal } = await tenant(db);
+  const agent = await createAgent(db, principal, { name: "Bound planner", role: "Operator" });
+  const credentials = await createPrincipal(db, principal, { name: "Boundary planner", role: "operator", agentId: agent.id });
+  const actor = { ...principal, principalId: credentials.principalId, role: "operator" as const, agentId: agent.id };
+  let dispatched = 0;
+  const registry = createCapabilityRegistry().register({
+    id: "fixture.boundary", description: "Exercise a binding security boundary", validate: (value) => value,
+    approaches: ["first", "alternative"].map((id) => ({
+      id, description: "Check a registered route", async research() { return { available: true, reason: "Known route" }; },
+      async execute() {
+        dispatched++;
+        throw new OperationFailure({ cause: "security", code: "FIXTURE_DENIED", message: "A binding security boundary was reached" });
+      },
+    })),
+    verifier: { id: "fixture-boundary-verifier", async check() { return { passed: true, facts: { checked: true } }; } },
+  });
+  const objective = await createObjective(db, registry, principal, agent.id, {
+    goal: "Check the fixture boundary", idempotencyKey: "objective-boundary", allowedCapabilities: ["fixture.boundary"],
+    acceptance: { capability: "memory.verify", objective: "Check a result", parameters: { content: "Unreachable definition" } },
+  });
+  const claim = await claimObjective(db, actor, objective.id);
+  await submitObjectivePlan(db, registry, actor, objective.id, { leaseToken: claim.leaseToken, rationale: "Try the first allowed route",
+    steps: [{ key: "fixture", capability: "fixture.boundary", objective: "Exercise the denial" }] });
+  const task = await claimNext(db, "boundary-test", 30000);
+  assert.ok(task);
+  await runOperation(db, task, "boundary-test", registry, new AbortController().signal);
+  await advanceObjective(db, registry);
+  const blocked = await objectiveDetails(db, actor, objective.id);
+  assert.equal(blocked.objective.stage, "BLOCKED");
+  assert.equal(blocked.steps[0]?.failure_cause, "security");
+  assert.equal(dispatched, 1);
+  assert.equal(blocked.objective.acceptance_task_id, null);
+  await assert.rejects(claimObjective(db, actor, objective.id), { status: 409 });
+});
+
+test("the idle worker emits one durable warning when an objective deadline approaches", async () => {
+  const { principal } = await tenant(db);
+  const planner = await createAgent(db, principal, { name: "Deadline planner", role: "Operator" });
+  const registry = createCapabilityRegistry();
+  const objective = await createObjective(db, registry, principal, planner.id, {
+    goal: "Watch an upcoming deadline", idempotencyKey: "deadline-fixture", allowedCapabilities: ["memory.verify"],
+    deadline: new Date(Date.now() + 180000).toISOString(),
+    acceptance: { capability: "memory.verify", objective: "Check the deadline handoff", parameters: { content: "Expected deadline evidence" } },
+  });
+  const worker = new Worker({ db, registry: fakeRuntime().registry, capabilities: registry, workerId: "deadline-worker", log: () => {} });
+  assert.equal(await worker.tick(), false);
+  await db.query("UPDATE agent_objectives SET next_check=now() WHERE id=$1", [objective.id]);
+  await worker.tick();
+  const result = await objectiveDetails(db, principal, objective.id);
+  assert.equal(result.events.filter((event) => event.event === "deadline_approaching").length, 1);
+  assert.equal(result.objective.stage, "RECEIVED");
+});
