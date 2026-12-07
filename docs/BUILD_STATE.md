@@ -289,3 +289,7 @@ existed; rolling deploys dropped ~0.25 % of requests until drain-before-close.
 
 See [Phase 5 intelligence quality and execution](PHASE5_RESULTS.md) for the real-provider retrieval comparison, live broker and research evaluation, and remaining integration limits.
 
+
+## Phase 6
+
+See [Phase 6 live operations and evaluation](PHASE6_RESULTS.md) for published-broker acceptance, native client results, recurring authorization, and full-scale memory measurements.
