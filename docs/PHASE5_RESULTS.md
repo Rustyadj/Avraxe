@@ -19,6 +19,17 @@ This comparison follows research that treats sparse, dense, and fused ranking as
 
 The benchmark uses a shared four-vCPU AMD EPYC 9354P host with 15.6 GiB RAM, PostgreSQL 16.10, pgvector 0.8.0, Node v22.23.5, and four concurrent requests. Pilot measurements overlapped corpus encoding. Timings include HTTP inference and repository ranking, while model loading and corpus ingestion are outside the timed queries. Each profile gets its own provider instance in the caller and a fresh query-embedding cache. Existing temporal intent rules remain active. Three of the 300 pilot queries yielded no authorized vector candidates.
 
+### Fully embedded 25,000-memory comparison
+
+| Profile | Recall@5 | Recall@10 | MRR | p95 |
+|---|---:|---:|---:|---:|
+| Lexical | 56.81% | 62.21% | 0.491 | 79.76 ms |
+| Balanced hybrid | 63.09% | 68.33% | 0.553 | 404.69 ms |
+| Semantic-first hybrid | 65.77% | 72.41% | 0.563 | 406.83 ms |
+| Dense only | 64.68% | 71.79% | 0.566 | 329.53 ms |
+
+Semantic-first led Recall@10 in both embedded experiments. At 25,000 it gained 10.21 percentage points over lexical and 4.08 over balanced hybrid. Dense-only gave up 0.62 points of Recall@10 in exchange for 77.30 ms lower p95 and a slightly higher MRR. The 90% recall target remains open. In this run all 25,000 memories had real vectors, encoding finished before queries started, and the provider ran with one ONNX thread. Corpus encoding took 727.6 seconds on the shared VPS. The larger sweep below measures lexical performance.
+
 ### Lexical scale sweep
 
 | Memories | Recall@10 | MRR | p95 |
@@ -67,5 +78,9 @@ A separate browser acceptance test exercised the existing broker transport direc
 - `workspace.artifact.create` accepts `target` and UTF-8 `content` up to 4,000 bytes. `AVRAXE_WORKSPACE_ARTIFACT_GRANTS` is a JSON array of `{tenantId, agentId, id, workspace, file}` with a file basename. The kernel derives an agent-specific workspace and an operation-specific filename. Broker file creation is lease-fenced and independently re-read. Session IDs follow the broker's 24-hex contract.
 - `research.repository.inspect` accepts `collection`, `query`, and an expected `quote`. `AVRAXE_REPOSITORY_COLLECTIONS` grants three scopes using `{tenantId, agentId, id, sources}`. Each source has `owner`, `repository`, a 40-hex commit `revision`, and optional `directory`. The kernel searches bounded public tree results, ranks filenames and checks candidate text against a fresh canonical blob read.
 - The kernel requeues retryable discovery failures when unused avenues remain and a claim budget is available. Classified authorization failures and explicit provider refusals preserve their boundary. The pending operation API and agent-bound MCP tool expose work waiting for execution, verification or authorization.
+
+### Integration handoff
+
+An isolated trial merge with infrastructure PR #5 at `db31156` passed type checking and 69 tests after combining the startup options and build notes. Merge both the kernel's `retrievalProfile` and infrastructure's `isDraining` in `src/cli.ts`, and retain both sections in `docs/BUILD_STATE.md`. This check ran in a disposable worktree. [Infrastructure PR #5](https://github.com/Rustyadj/Avraxe/pull/5)
 
 Open work includes real dense evaluation at 100,000 and 250,000, a learned cross-encoder, approximate index evaluation, multihop graph retrieval, and meeting the recall target. Kernel dispatch for general shell commands, browser workflows, desktop actions, and native external clients remains incomplete. The existing MCP stdio protocol is tested with an agent-bound client. Installed Hermes, Claude Code and Codex applications were outside the live evaluation. Repository discovery is scoped to granted public sources and explicit evidence criteria. Autonomous hypothesis generation and broad web research remain open.
