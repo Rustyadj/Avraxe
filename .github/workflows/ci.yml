@@ -96,6 +96,13 @@ jobs:
             'ADMIN_URL="postgresql://avraxe:$(cat /run/secrets/postgres_password)@postgres:5432/postgres" BACKUP_DIR=/backups /scripts/restore-drill.sh'
       - name: Execution sandbox isolation, policy and persistence
         run: sudo docker compose -p "$AVRAXE_PROJECT" exec -T app node --experimental-strip-types --input-type=module - < test/e2e/sandbox-smoke.mjs
+      - name: Encrypted off-site copy comes back, decrypts and restores
+        run: |
+          mkdir -p "$RUNNER_TEMP/offsite"
+          sudo --preserve-env=AVRAXE_PROJECT,AVRAXE_HOST_PORT AVRAXE_BACKUP_DIR="$RUNNER_TEMP/backups" \
+            AVRAXE_OFFSITE_REMOTE="$RUNNER_TEMP/offsite" scripts/offsite.sh run
+          ls "$RUNNER_TEMP/offsite/$AVRAXE_PROJECT" | grep -q '\.dump\.cms$'
+          ! sudo grep -l PGDMP "$RUNNER_TEMP/offsite/$AVRAXE_PROJECT"/*.cms
       - name: Monitor reports healthy, then heals a stopped worker and a killed stack
         run: |
           sudo --preserve-env=AVRAXE_PROJECT,AVRAXE_HOST_PORT AVRAXE_BACKUP_DIR="$RUNNER_TEMP/backups" scripts/monitor.sh || test $? = 1
@@ -106,13 +113,6 @@ jobs:
             sleep 5
           done
           sudo --preserve-env=AVRAXE_PROJECT,AVRAXE_HOST_PORT AVRAXE_BACKUP_DIR="$RUNNER_TEMP/backups" scripts/monitor.sh
-      - name: Encrypted off-site copy comes back, decrypts and restores
-        run: |
-          mkdir -p "$RUNNER_TEMP/offsite"
-          sudo --preserve-env=AVRAXE_PROJECT,AVRAXE_HOST_PORT AVRAXE_BACKUP_DIR="$RUNNER_TEMP/backups" \
-            AVRAXE_OFFSITE_REMOTE="$RUNNER_TEMP/offsite" scripts/offsite.sh run
-          ls "$RUNNER_TEMP/offsite/$AVRAXE_PROJECT" | grep -q '\.dump\.cms$'
-          ! sudo grep -l PGDMP "$RUNNER_TEMP/offsite/$AVRAXE_PROJECT"/*.cms
       - name: Deploy a second release, then roll back to the first
         run: |
           sudo --preserve-env=AVRAXE_PROJECT,AVRAXE_HOST_PORT AVRAXE_IMAGE_TAG=ci2 AVRAXE_BACKUP_DIR="$RUNNER_TEMP/backups" scripts/deploy.sh
