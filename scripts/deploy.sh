@@ -149,9 +149,9 @@ log "Avraxe ready on 127.0.0.1:$HOST_PORT and :$HOST_PORT_B (release $AVRAXE_IMA
 # Keep the current, previous and one older release image. Only release tags
 # (commit hashes) are pruned; any other avraxe-os tag is not this script's.
 keep="$(printf '%s\n' "$AVRAXE_IMAGE_TAG" "$previous" | grep -v '^$' | sort -u)"
-docker images avraxe-os --format '{{.CreatedAt}}\t{{.Tag}}' | sort -r | cut -f2 \
-  | grep -E '^[0-9a-f]{7,40}(-dirty)?$' | grep -vxF "$keep" | tail -n +2 \
-  | while read -r old; do docker rmi "avraxe-os:$old" >/dev/null 2>&1 || true; done
+old_tags="$(docker images avraxe-os --format '{{.CreatedAt}}\t{{.Tag}}' | sort -r | cut -f2 \
+  | { grep -E '^[0-9a-f]{7,40}(-dirty)?$' || true; } | { grep -vxF "$keep" || true; } | tail -n +2)"
+for old in $old_tags; do docker rmi "avraxe-os:$old" >/dev/null 2>&1 || true; done
 
 if [[ -z "$DOMAIN" ]]; then
   log "AVRAXE_DOMAIN not set: no public route installed (loopback only)"
