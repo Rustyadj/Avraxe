@@ -6,11 +6,12 @@ The benchmark uses all 300 judged SciFact test queries and preserves the full Sc
 
 | Search profile | Memories | Recall@5 | Recall@10 | MRR | p95 |
 |---|---:|---:|---:|---:|---:|
-| Phase 4 lexical | 25,000 | 57.47% | 62.21% | 0.492 | 88.20 ms |
+| Phase 3 lexical, `69de900` | 25,000 | 60.69% | 63.96% | 0.513 | 9,275.58 ms |
+| Phase 4 lexical, `ef73ee2` | 25,000 | 57.47% | 62.21% | 0.492 | 88.20 ms |
 | Phase 4 lexical | 100,000 | 51.19% | 56.31% | 0.451 | 292.42 ms |
 | Phase 4 lexical | 250,000 | 48.53% | 52.81% | 0.431 | 670.56 ms |
 
-The quality target was missed at all sizes. The latency target was reached at the first two sizes. The scale run used a VPS with four visible AMD EPYC 9354P vCPUs and 15.6 GiB RAM, Node v22.23.5, PostgreSQL 16.10, pgvector 0.8.0, and four concurrent queries. The host was shared during measurement, including with the baseline process. Times include application and database work after ingestion and vacuum. Setup is excluded. Abstracts and titles are joined and capped at 2,000 characters. Unjudged comparisons remain unjudged in the source dataset. A judged hit means the returned document ID is among the positive relevance judgments for that query.
+On the same held-out 25,000-memory dataset, Phase 4 reduced latency and lost 1.75 percentage points of Recall@10. The quality target was missed at all sizes. The latency target was reached at the first two sizes. The scale run used a VPS with four visible AMD EPYC 9354P vCPUs and 15.6 GiB RAM, Node v22.23.5, PostgreSQL 16.10, pgvector 0.8.0, and four concurrent queries. The host was shared during measurement, including with the baseline process. The Phase 3 baseline ran on PostgreSQL 16.14 and pgvector 0.8.5 on that host. Times include application and database work after ingestion and vacuum. Setup is excluded. Abstracts and titles are joined and capped at 2,000 characters. Unjudged comparisons remain unjudged in the source dataset. A judged hit means the returned document ID is among the positive relevance judgments for that query.
 
 Download and checksum the public archives using the BEIR manifest. [BEIR datasets](https://github.com/beir-cellar/beir#beir-datasets)
 
@@ -50,7 +51,7 @@ The earlier 25,024-memory scenario was rerun with its original 36 queries, four-
 | Phase 3, `69de900` | Hybrid | 61.11% | 0.833 | 2,465.37 ms |
 | Phase 4, `ef73ee2` | Hybrid | 55.56% | 1.000 | 178.15 ms |
 
-The faster path loses recall on this regression fixture. The first relevant result improved in hybrid mode, but the second relevant item falls out of the top ten more often. Structured contradictions scored 24/24, temporal checks 36/36, and cross-session continuity 12/12 on both revisions. The Phase 3 rerun used the local pgvector 16 image and the Phase 4 rerun used the CI-pinned pgvector 0.8.0 image. Both ran on the same shared host, so the latency figures are indicative rather than a controlled hardware comparison.
+The faster path loses recall on this regression fixture. The first relevant result improved in hybrid mode, but the second relevant item falls out of the top ten more often. Structured contradictions scored 24/24, temporal checks 36/36, and cross-session continuity 12/12 on both revisions. The Phase 3 rerun used PostgreSQL 16.14 and pgvector 0.8.5. The Phase 4 rerun used the CI-pinned PostgreSQL 16.10 and pgvector 0.8.0 image. Both ran on the same shared host under variable load, which limits the precision of the latency comparison.
 
 ## Operator contracts
 

@@ -56,8 +56,11 @@ async function main(argv: string[]) {
   const db = createPool(config.databaseUrl);
   const registry = new RuntimeRegistry();
   if (config.model) registry.register(openAiCompatibleRuntime(config.model));
-  const capabilities = createCapabilityRegistry({ healthTargets: process.env.AVRAXE_HEALTH_TARGETS,
-    researchCollections: process.env.AVRAXE_RESEARCH_COLLECTIONS, workspace: workspaceOptions(process.env), });
+  const capabilities = createCapabilityRegistry({
+    healthTargets: process.env.AVRAXE_HEALTH_TARGETS,
+    researchCollections: process.env.AVRAXE_RESEARCH_COLLECTIONS,
+    workspace: workspaceOptions(process.env),
+  });
   const embedder = config.embedding ? openAiCompatibleEmbedder(config.embedding) : null;
 
   switch (command) {
