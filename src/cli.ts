@@ -17,7 +17,8 @@ const USAGE = `Usage: avraxe <command>
                                             break-glass: print a new owner token once
   serve                                     run the HTTP API and console
   worker                                    run the durable task worker
-  operator-mcp                              serve the agent-bound operator tools over stdio`;
+  operator-mcp                              serve the agent-bound operator tools over stdio
+  operator-agent --provider <codex|claude>  launch assigned objective planners over agent-bound MCP`;
 
 function flag(args: string[], name: string): string {
   const i = args.indexOf(`--${name}`);
@@ -53,6 +54,10 @@ async function main(argv: string[]) {
   if (command === "operator-mcp") {
     const { serveOperatorMcp } = await import("./integrations/operator-mcp.ts");
     return serveOperatorMcp();
+  }
+  if (command === "operator-agent") {
+    const { serveNativeAgent } = await import("./integrations/native-command.ts");
+    return serveNativeAgent(flag(args, "provider"), args.includes("--once"));
   }
   const config = loadConfig();
   const db = createPool(config.databaseUrl);

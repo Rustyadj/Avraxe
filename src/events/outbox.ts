@@ -16,7 +16,12 @@ export type Topic =
   | "task.retrying"
   | "task.failed"
   | "task.needs_review"
-  | "task.cancelled";
+  | "task.cancelled"
+  | "objective.received"
+  | "objective.replanning"
+  | "objective.blocked"
+  | "objective.deadline_approaching"
+  | "objective.verified";
 
 /** Append an event. Call with the transaction that made the change it describes. */
 export async function emit(q: Queryable, tenantId: string, topic: Topic, aggregateId: string, payload: Record<string, unknown> = {}) {

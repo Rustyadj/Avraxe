@@ -32,7 +32,7 @@ async function append(q: Queryable, taskId: string, stage: OperationStage, event
     [taskId, stage, event, approach, JSON.stringify(detail)]);
 }
 
-function prepareOperation(registry: CapabilityRegistry, body: Record<string, unknown>) {
+export function prepareOperation(registry: CapabilityRegistry, body: Record<string, unknown>) {
   if (body.mode !== "take_the_wheel") throw badRequest('Operation mode must be "take_the_wheel"');
   const message = text(body.objective, "objective");
   const capabilityId = text(body.capability, "capability", 100);
@@ -51,7 +51,7 @@ function prepareOperation(registry: CapabilityRegistry, body: Record<string, unk
   return { input, capability, parameters, thread, runAt, key, dependsOn };
 }
 
-const operationKey = (prefix: string, values: string[]) =>
+export const operationKey = (prefix: string, values: string[]) =>
   prefix + ":" + createHash("sha256").update(JSON.stringify(values)).digest("hex");
 
 export async function enqueueOperation(
@@ -82,25 +82,7 @@ export async function assignOperation(db: Db, registry: CapabilityRegistry, prin
       const { matches: _matches, ...task } = original;
       return { task, created: false };
     }
-    const { rows } = await tx.query<{ id: string }>(
-      `SELECT a.id FROM agents a
-        LEFT JOIN LATERAL (
-          SELECT count(*) FILTER (WHERE status IN ('running','queued')) AS active,
-                 count(*) FILTER (WHERE operation_stage = 'VERIFIED_COMPLETE') AS verified,
-                 count(*) FILTER (WHERE status = 'failed') AS failed
-            FROM tasks
-           WHERE tenant_id = a.tenant_id AND agent_id = a.id AND kind = 'operation'
-             AND input#>>'{operation,capability}' = $2
-             AND (finished_at IS NULL OR finished_at > statement_timestamp() - interval '30 days')
-        ) metrics ON true
-        WHERE a.tenant_id = $1 AND a.enabled
-        ORDER BY metrics.active, (metrics.verified + 1.0) / (metrics.verified + metrics.failed + 2) DESC, a.id`,
-      [principal.tenantId, capability.id],
-    );
-    const chosen = rows.find(({ id }) => {
-      const identity = { ...principal, agentId: id };
-      return capability.eligible?.(parameters, identity) ?? !capability.visible;
-    });
+    const chosen = await chooseOperationAgent(tx, principal, capability, parameters);
     if (!chosen) throw conflict("No enabled agent has a grant for the requested capability");
     const assigned = await persistOperation(tx, principal, chosen.id, prepared, key);
     await append(tx, assigned.task.id, "RECEIVED", "agent_assigned", { capability: capability.id, agentId: chosen.id });
@@ -108,7 +90,31 @@ export async function assignOperation(db: Db, registry: CapabilityRegistry, prin
   });
 }
 
-async function persistOperation(tx: Queryable, principal: Principal, agentId: string,
+export async function chooseOperationAgent(q: Queryable, principal: Principal,
+  capability: ReturnType<typeof prepareOperation>["capability"], parameters: Record<string, unknown>, eligibleIds: string[] | null = null) {
+  const { rows } = await q.query<{ id: string }>(
+    `SELECT a.id FROM agents a
+      LEFT JOIN LATERAL (
+        SELECT count(*) FILTER (WHERE status IN ('running','queued')) AS active,
+               count(*) FILTER (WHERE operation_stage = 'VERIFIED_COMPLETE') AS verified,
+               count(*) FILTER (WHERE status = 'failed') AS failed
+          FROM tasks
+         WHERE tenant_id = a.tenant_id AND agent_id = a.id AND kind = 'operation'
+           AND input#>>'{operation,capability}' = $2
+           AND (finished_at IS NULL OR finished_at > statement_timestamp() - interval '30 days')
+      ) metrics ON true
+      WHERE a.tenant_id = $1 AND a.enabled AND ($3::uuid[] IS NULL OR a.id = ANY($3))
+      ORDER BY metrics.active, (metrics.verified + 1.0) / (metrics.verified + metrics.failed + 2) DESC, a.id`,
+    [principal.tenantId, capability.id, eligibleIds],
+  );
+  const chosen = rows.find(({ id }) => {
+    const identity = { ...principal, agentId: id };
+    return capability.eligible?.(parameters, identity) ?? !capability.visible;
+  });
+  return chosen ?? null;
+}
+
+export async function persistOperation(tx: Queryable, principal: Principal, agentId: string,
   prepared: ReturnType<typeof prepareOperation>, idempotencyKey: string) {
   const { input, capability, thread, runAt, dependsOn } = prepared;
   const capabilityId = capability.id;
