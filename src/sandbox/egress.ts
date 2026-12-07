@@ -25,7 +25,16 @@ export interface EgressConfig {
 const PRIVATE_V4 = ["0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8", "169.254.0.0/16", "172.16.0.0/12",
   "192.0.0.0/24", "192.0.2.0/24", "192.88.99.0/24", "192.168.0.0/16", "198.18.0.0/15", "198.51.100.0/24", "203.0.113.0/24",
   "224.0.0.0/4", "240.0.0.0/4"];
-const PRIVATE_V6 = ["::/128", "::1/128", "::ffff:0:0/96", "64:ff9b::/96", "100::/64", "fc00::/7", "fe80::/10", "ff00::/8"];
+// No ::ffff:0:0/96 here: BlockList applies IPv4-mapped rules to plain IPv4, which would
+// deny every IPv4 address. Mapped addresses are unwrapped to IPv4 before checking instead.
+const PRIVATE_V6 = ["::/128", "::1/128", "64:ff9b::/96", "100::/64", "fc00::/7", "fe80::/10", "ff00::/8"];
+
+/** "::ffff:10.0.0.1" → "10.0.0.1" so it is judged by the IPv4 rules. */
+export function unmap(address: string): { address: string; family: 4 | 6 } {
+  const m = /^::ffff:(\d+\.\d+\.\d+\.\d+)$/i.exec(address);
+  if (m) return { address: m[1]!, family: 4 };
+  return { address, family: isIP(address) === 6 ? 6 : 4 };
+}
 
 /** Non-public ranges plus any extra CIDRs (the host's own public addresses). */
 export function denyList(extra: string[]): BlockList {
@@ -39,6 +48,25 @@ export function denyList(extra: string[]): BlockList {
     list.addSubnet(a!, Number(p ?? (family === 4 ? 32 : 128)), family === 4 ? "ipv4" : "ipv6");
   }
   return list;
+}
+
+/** Connect to the first address that answers; every candidate was already checked. */
+function connectFirst(addresses: string[], port: number): Promise<{ socket: Socket; ip: string }> {
+  return new Promise((resolve, reject) => {
+    const attempt = (i: number) => {
+      if (i >= addresses.length) return reject(new Refused(502, "no allowed address answered"));
+      const socket = connect({ host: addresses[i]!, port, timeout: 10_000 });
+      socket.once("connect", () => { socket.setTimeout(0); socket.removeAllListeners("error"); resolve({ socket, ip: addresses[i]! }); });
+      socket.once("timeout", () => { socket.destroy(); attempt(i + 1); });
+      socket.once("error", () => { socket.destroy(); attempt(i + 1); });
+    };
+    attempt(0);
+  });
+}
+async function firstReachable(addresses: string[], port: number): Promise<string> {
+  const { socket, ip } = await connectFirst(addresses, port);
+  socket.destroy();
+  return ip;
 }
 
 class Refused extends Error {
@@ -66,16 +94,19 @@ export class EgressProxy {
     return session;
   }
 
-  /** Resolve and pick an address that is allowed; refuse if none is. */
-  async #target(host: string, port: number): Promise<string> {
+  /** Resolve and return the allowed addresses, IPv4 first; refuse if there are none. */
+  async targets(host: string, port: number): Promise<string[]> {
     if (!this.#c.ports.includes(port)) throw new Refused(403, `port ${port} is not allowed`);
     const bare = host.replace(/^\[(.*)\]$/, "$1");
     const addresses = isIP(bare) ? [{ address: bare, family: isIP(bare) }]
       : await (this.#c.resolve ?? ((h) => lookup(h, { all: true, verbatim: true })))(bare).catch(() => []);
     if (addresses.length === 0) throw new Refused(502, `cannot resolve ${host}`);
-    const allowed = addresses.find(({ address, family }) => !this.#c.deny.check(address, family === 6 ? "ipv6" : "ipv4"));
-    if (!allowed) throw new Refused(403, `${host} resolves only to denied addresses`);
-    return allowed.address;
+    const allowed = addresses.map(({ address }) => unmap(address))
+      .filter(({ address, family }) => !this.#c.deny.check(address, family === 6 ? "ipv6" : "ipv4"))
+      .sort((a, b) => a.family - b.family)
+      .map(({ address }) => address);
+    if (allowed.length === 0) throw new Refused(403, `${host} resolves only to denied addresses`);
+    return allowed;
   }
 
   async #audit(entry: Record<string, unknown>) {
@@ -94,7 +125,7 @@ export class EgressProxy {
         const url = new URL(req.url ?? "");
         if (url.protocol !== "http:") throw new Refused(400, "only http:// is forwarded; use CONNECT for https");
         const port = Number(url.port || 80);
-        const ip = await this.#target(url.hostname, port);
+        const ip = await firstReachable(await this.targets(url.hostname, port), port);
         await this.#audit({ session, method: req.method, host: url.hostname, port, ip, decision: "allow" });
         const headers = { ...req.headers };
         delete headers["proxy-authorization"];
@@ -120,17 +151,16 @@ export class EgressProxy {
         if (!m) throw new Refused(400, "CONNECT target must be host:port");
         const host = m[1]!;
         const port = Number(m[2]);
-        const ip = await this.#target(host, port);
-        const upstream = connect({ host: ip, port, timeout: 30_000 });
+        const candidates = await this.targets(host, port);
+        const { socket: upstream, ip } = await connectFirst(candidates, port);
         let bytes = 0;
-        upstream.once("connect", () => {
-          upstream.setTimeout(0);
+        {
           client.write("HTTP/1.1 200 Connection Established\r\n\r\n");
           if (head.length) upstream.write(head);
           upstream.on("data", (d: Buffer) => { bytes += d.length; });
           upstream.pipe(client);
           client.pipe(upstream);
-        });
+        }
         const done = () => { client.destroy(); upstream.destroy(); };
         upstream.on("timeout", done);
         upstream.on("error", () => { if (!client.destroyed) client.end("HTTP/1.1 502 Bad Gateway\r\n\r\n"); });
