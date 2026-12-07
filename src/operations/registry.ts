@@ -1,15 +1,16 @@
 import type { Db, Queryable } from "../db/pool.ts";
 import { AppError } from "../errors.ts";
-import { RuntimeDeclined } from "../runtimes/runtime.ts";
+import { RuntimeDeclined, RuntimeError } from "../runtimes/runtime.ts";
 import type { Principal } from "../identity/principals.ts";
 
 export type FailureCause = "missing_knowledge" | "technical" | "tool_unavailable" | "insufficient_context"
-  | "model_limitation" | "security" | "authorization" | "verification_failed";
+  | "unsupported_operation" | "model_limitation" | "security" | "authorization" | "verification_failed";
 
 export interface Failure {
   cause: FailureCause;
   code: string;
   message: string;
+  retryable?: boolean;
 }
 export class OperationFailure extends Error {
   readonly failure: Failure;
@@ -22,12 +23,28 @@ export class OperationFailure extends Error {
 export function classifyFailure(error: unknown): Failure {
   if (error instanceof OperationFailure) return error.failure;
   if (error instanceof RuntimeDeclined) return { cause: "security", code: "PROVIDER_REFUSAL", message: error.message };
+  if (error instanceof RuntimeError) {
+    if (error.status === 401 || error.status === 403) {
+      return { cause: "authorization", code: "PROVIDER_DENIED", message: "The provider rejected access" };
+    }
+    if (error.status === 404) return { cause: "model_limitation", code: "PROVIDER_MODEL_OR_ENDPOINT_MISSING", message: "The requested provider resource is unavailable" };
+    if (error.status === 501) return { cause: "unsupported_operation", code: "PROVIDER_UNSUPPORTED", message: "The provider does not support this operation" };
+    return { cause: error.retryable ? "tool_unavailable" : "technical", code: "PROVIDER_FAILURE",
+      message: "The provider could not complete the request", retryable: error.retryable };
+  }
   if (error instanceof AppError) {
     switch (error.status) {
       case 401:
       case 403: return { cause: "authorization", code: error.code, message: "The operation lacks authority" };
       case 400:
       case 422: return { cause: "insufficient_context", code: error.code, message: error.message };
+      case 405:
+      case 415:
+      case 501: return { cause: "unsupported_operation", code: error.code, message: "The endpoint does not support the requested operation" };
+      case 408:
+      case 429:
+      case 502:
+      case 504: return { cause: "tool_unavailable", code: error.code, message: "The endpoint is temporarily unavailable", retryable: true };
       case 404: return { cause: "missing_knowledge", code: error.code, message: error.message };
     }
     if (error.code === "MODEL_UNAVAILABLE") return { cause: "model_limitation", code: error.code, message: "The selected model is unavailable" };

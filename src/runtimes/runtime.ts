@@ -37,10 +37,12 @@ export interface Runtime {
 /** Retryable: the request may succeed if sent again later. */
 export class RuntimeError extends Error {
   readonly retryable: boolean;
-  constructor(message: string, retryable: boolean) {
+  readonly status?: number;
+  constructor(message: string, retryable: boolean, status?: number) {
     super(message);
     this.name = "RuntimeError";
     this.retryable = retryable;
+    if (status !== undefined) this.status = status;
   }
 }
 

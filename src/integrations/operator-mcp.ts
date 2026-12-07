@@ -31,6 +31,12 @@ const tools: Tool[] = [
     annotations: { readOnlyHint: false, idempotentHint: true },
   },
   {
+    name: "avraxe_unfinished_operations",
+    description: "Find this agent's queued, running, or authorization-blocked operations and outstanding prerequisites.",
+    inputSchema: { type: "object", additionalProperties: false },
+    annotations: { readOnlyHint: true },
+  },
+  {
     name: "avraxe_operation_status",
     description: "Read the operation's persisted phase, recovery history and verification evidence by task ID.",
     inputSchema: { type: "object", properties: { taskId: { type: "string", format: "uuid" } }, required: ["taskId"], additionalProperties: false },
@@ -93,6 +99,9 @@ export async function serveOperatorMcp(env: NodeJS.ProcessEnv = process.env): Pr
             runAt: args.runAt,
             dependsOn: args.dependsOn,
           });
+          break;
+        case "avraxe_unfinished_operations":
+          result = { operations: await request(`/api/agents/${agentId}/operations/unfinished`, signal) };
           break;
         case "avraxe_operation_status":
           result = await request(`/api/operations/${uuid(args.taskId, "taskId")}`, signal);

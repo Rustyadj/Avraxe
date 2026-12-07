@@ -19,10 +19,10 @@ const TRANSITIONS: Partial<Record<OperationStage, readonly OperationStage[]>> = 
   RECEIVED: ["UNDERSTOOD", "AWAITING_AUTHORIZATION", "BLOCKED"],
   UNDERSTOOD: ["RESEARCHING", "AWAITING_AUTHORIZATION", "BLOCKED"],
   RESEARCHING: ["RESEARCHING", "PLANNED", "AWAITING_AUTHORIZATION", "BLOCKED"],
-  PLANNED: ["EXECUTING", "REPLANNING", "AWAITING_AUTHORIZATION", "BLOCKED"],
+  PLANNED: ["EXECUTING", "REPLANNING", "RECOVERING", "AWAITING_AUTHORIZATION", "BLOCKED"],
   EXECUTING: ["VERIFYING", "RECOVERING", "AWAITING_AUTHORIZATION", "BLOCKED"],
   VERIFYING: ["VERIFIED_COMPLETE", "RECOVERING", "AWAITING_AUTHORIZATION", "BLOCKED"],
-  RECOVERING: ["RESEARCHING", "REPLANNING", "AWAITING_AUTHORIZATION", "BLOCKED"],
+  RECOVERING: ["RECOVERING", "RESEARCHING", "REPLANNING", "AWAITING_AUTHORIZATION", "BLOCKED"],
   REPLANNING: ["RETRYING", "AWAITING_AUTHORIZATION", "BLOCKED"],
   RETRYING: ["EXECUTING", "AWAITING_AUTHORIZATION", "BLOCKED"],
 };
@@ -146,6 +146,24 @@ async function persistOperation(tx: Queryable, principal: Principal, agentId: st
   return { task: original, created: false };
 }
 
+/** Return actionable operation state without returning inputs, evidence or prerequisite contents. */
+export async function unfinishedOperations(q: Queryable, principal: Principal, agentId: string) {
+  await getAgent(q, principal, agentId);
+  const { rows } = await q.query(
+    `SELECT t.id, t.status, t.operation_stage, t.input->>'message' AS objective,
+            t.input#>>'{operation,capability}' AS capability, t.run_after, t.updated_at, t.attempts,
+            (SELECT count(*)::int FROM operation_dependencies d JOIN tasks p
+              ON p.tenant_id = d.tenant_id AND p.id = d.prerequisite_id
+              WHERE d.tenant_id = t.tenant_id AND d.operation_id = t.id
+                AND p.operation_stage IS DISTINCT FROM 'VERIFIED_COMPLETE') AS outstanding_prerequisites
+       FROM tasks t WHERE tenant_id = $1 AND agent_id = $2 AND kind = 'operation'
+          AND status IN ('queued', 'running', 'needs_review')
+       ORDER BY CASE WHEN status = 'needs_review' THEN 0 WHEN status = 'running' THEN 1 ELSE 2 END, run_after, id
+       LIMIT 100`, [principal.tenantId, agentId],
+  );
+  return rows;
+}
+
 export async function operationDetails(q: Queryable, principal: Principal, taskId: string) {
   const task = await getTask(q, principal, taskId);
   if (task.kind !== "operation") throw notFound("Operation");
@@ -251,6 +269,7 @@ export async function runOperation(db: Db, task: Task, workerId: string, registr
   )).rows.map(({ approach }) => approach);
   const attempted = new Set(previous);
   const research = [];
+  const interruptedResearch = new Set<string>();
   for (const approach of capability.approaches.slice(0, policy.approach_limit)) {
     signal.throwIfAborted();
     try {
@@ -259,6 +278,7 @@ export async function runOperation(db: Db, task: Task, workerId: string, registr
       await stage("RESEARCHING", "approach_researched", { description: approach.description, ...check }, approach.id);
     } catch (error) {
       const failure = classifyFailure(error);
+      if (failure.retryable && !attempted.has(approach.id)) interruptedResearch.add(approach.id);
       research.push({ approach, available: false });
       await stage("RESEARCHING", "approach_researched", { available: false, ...failure }, approach.id);
       if (isBoundary(failure)) return stop(failure);
@@ -313,6 +333,22 @@ export async function runOperation(db: Db, task: Task, workerId: string, registr
       );
       await append(tx, task.id, "VERIFIED_COMPLETE", "verified", { evidenceId: id, verifier: capability.verifier.id }, approach.id);
       await emit(tx, task.tenant_id, "task.succeeded", task.id, { evidenceId: id, verifier: capability.verifier.id });
+    });
+  }
+  if (interruptedResearch.size && attempted.size < policy.approach_limit && task.attempts < task.max_attempts) {
+    const backoffSeconds = Math.min(60, 2 ** task.attempts);
+    return withTaskLease(db, task, workerId, async (tx, current) => {
+      signal.throwIfAborted();
+      checkTransition(current, "RECOVERING");
+      await tx.query(
+        `UPDATE tasks SET status = 'queued', operation_stage = 'RECOVERING', updated_at = clock_timestamp(),
+            run_after = clock_timestamp() + make_interval(secs => $2), lease_owner = NULL, lease_token = NULL,
+            lease_expires_at = NULL WHERE id = $1`, [task.id, backoffSeconds],
+      );
+      await append(tx, task.id, "RECOVERING", "research_retry_scheduled", {
+        approaches: [...interruptedResearch], claim: task.attempts, backoffSeconds,
+      });
+      await emit(tx, task.tenant_id, "task.queued", task.id, { reason: "RESEARCH_RETRY" });
     });
   }
   const lastFailure = failure;
