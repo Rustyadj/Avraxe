@@ -297,3 +297,44 @@ See [Phase 6 live operations and evaluation](PHASE6_RESULTS.md) for published-br
 ## Phase 8
 
 See [Phase 8 agent command and memory evaluation](PHASE8_RESULTS.md) for the durable objective protocol, native handoff, migration and deployment coordination, and matched and expanded memory benchmarks.
+
+## Phase 8 recovery and managed planning
+
+PR #14 was already merged with passing test, image, and stack checks. The
+Phase 8 checkout is `/root/avraxe-phase8` on
+`codex/phase8-objective-evidence`. Claude's broker v2 is in
+`/root/avraxe-infra` on `infra/live-execution` (PR #15).
+Hermes planning consumes the existing broker session, exec, and cleanup
+contract. Set `AVRAXE_HERMES_AGENT_GRANTS` to a JSON list of
+`{tenantId, agentId, provider}` grants and set `AVRAXE_HERMES_MODEL` for
+agents without a model. The broker policy must allow the agents profile,
+provider egress, and the provider credential for that tenant.
+
+The first test run failed because `AVRAXE_TEST_DATABASE_URL` was unset.
+CI's pinned image, the existing disposable Phase 8 instance, and the
+existing infrastructure test instance were reviewed. A fresh container
+using CI's image was selected to isolate the suite and benchmark from each
+other's prior runs and from Claude's infrastructure tests.
+
+```sh
+docker run -d --rm --name avraxe-phase8-verify-pg \
+  --tmpfs /var/lib/postgresql/data -p 127.0.0.1::5432 \
+  -e POSTGRES_PASSWORD=avraxe_ci pgvector/pgvector:0.8.0-pg16
+export AVRAXE_TEST_DATABASE_URL="postgresql://postgres:avraxe_ci@$(docker port avraxe-phase8-verify-pg 5432)/postgres"
+npm run typecheck
+npm test
+node --experimental-strip-types scripts/evaluate-native-mcp.ts codex --objective-handoff claude
+```
+
+Typechecking and 76 tests passed. The missing-variable run now reports
+the setup error without a secondary cleanup exception. The managed
+planning regression runs two approaches, feeds the first failed
+acceptance result back to the planner, and verifies completion through
+an authoritative read. It retains both plan revisions.
+
+The live Codex-to-Claude handoff completed in two revisions after
+`MEMORY_NOT_FOUND`. A separate executor reached `VERIFIED_COMPLETE`,
+the authoritative version read passed, and the recovery produced a
+persisted procedure. Hermes CLI flags and zero available tool schemas
+were checked in the agents image. Hermes provider calls require an
+authorized credential grant and were not verified in this run.

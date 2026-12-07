@@ -16,7 +16,7 @@ import { tenant, testDatabase } from "./helpers.ts";
 let db: Db;
 let drop: () => Promise<void>;
 before(async () => ({ db, drop } = await testDatabase()));
-after(async () => drop());
+after(async () => drop?.());
 
 test("an external planner can recover a lease, replan across agents, and earn independent goal evidence", async () => {
   const owner = await tenant(db);
@@ -83,6 +83,7 @@ test("an external planner can recover a lease, replan across agents, and earn in
   const followup = await claimObjective(db, actor, objective.id);
   const plan = await submitObjectivePlan(db, registry, actor, objective.id, { leaseToken: followup.leaseToken,
     rationale: "Replace the failing probe with a governed handoff and verify the result",
+    hypothesis: { statement: "The alternate handoff is readable after capture", expected: "A verified memory version", stepKey: "review" },
     steps: [{ key: "capture", capability: "memory.capture", objective: "Write the handoff",
       parameters: { content: "Verified handoff", source: "objective" } },
     { key: "review", ...acceptance, dependsOn: ["capture"] }] });
@@ -98,10 +99,15 @@ test("an external planner can recover a lease, replan across agents, and earn in
   const complete = await objectiveDetails(db, actor, objective.id);
   assert.equal(complete.objective.stage, "VERIFIED_COMPLETE");
   assert.ok(complete.objective.evidence_id);
+  assert.deepEqual(complete.stepHistory.map(({ revision, step_key }) => [revision, step_key]),
+    [[1, "probe"], [2, "capture"], [2, "review"]]);
+  const probe = complete.events.find(({ event }) => event === "hypothesis_check_finished")?.detail;
+  assert.equal(probe?.outcome, "verified");
+  assert.equal(probe?.evidenceId, complete.steps.find(({ step_key }) => step_key === "review")?.evidence);
   assert.equal((await objectiveInbox(db, actor)).length, 0);
 });
 
-test("managed planning reconstructs bounded memory and independently verifies the objective", async () => {
+test("managed planning replans after failed acceptance and independently verifies the alternative", async () => {
   const { principal } = await tenant(db);
   const agent = await createAgent(db, principal, { name: "Managed planner", role: "Operator" });
   const registry = createCapabilityRegistry();
@@ -111,21 +117,24 @@ test("managed planning reconstructs bounded memory and independently verifies th
     goal: "Reconstruct the Amethyst handoff", idempotencyKey: "managed-fixture", plannerMode: "model",
     allowedCapabilities: ["memory.capture"], acceptance,
   });
+  let proposals = 0;
   const fake = fakeRuntime({}, async () => ({ actualModel: "managed-fixture-model", text: JSON.stringify({
     rationale: "Apply historical operating instructions",
-    steps: [{ key: "apply", capability: "memory.capture", objective: "Capture the handoff", parameters: acceptance.parameters }],
+    steps: [{ key: "apply", capability: "memory.capture", objective: "Capture the handoff",
+      parameters: ++proposals === 1 ? { ...acceptance.parameters, content: "Unverified draft" } : acceptance.parameters }],
   }) }));
   assert.equal(await planWithModel(db, registry, fake.registry, null), true);
   assert.match(fake.requests[0]?.messages[1]?.content ?? "", /Amethyst handoff instructions/);
   const worker = new Worker({ db, registry: fake.registry, capabilities: registry, workerId: "managed-test", log: () => {} });
-  await worker.tick();
-  await worker.drain();
-  await db.query("UPDATE agent_objectives SET next_check=now() WHERE id=$1", [objective.id]);
-  await worker.tick();
-  await worker.drain();
-  await db.query("UPDATE agent_objectives SET next_check=now() WHERE id=$1", [objective.id]);
-  await worker.tick();
+  for (let i = 0; i < 8; i++) {
+    await db.query("UPDATE agent_objectives SET next_check=now() WHERE id=$1", [objective.id]);
+    await worker.tick();
+    await worker.drain();
+  }
   const result = await objectiveDetails(db, principal, objective.id);
+  assert.equal(proposals, 2);
+  assert.match(fake.requests[1]?.messages[1]?.content ?? "", /new_plan_needed/);
+  assert.deepEqual(result.stepHistory.map(({ revision }) => revision), [1, 2]);
   assert.equal(result.objective.stage, "VERIFIED_COMPLETE");
   assert.ok(result.events.some(({ event }) => event === "managed_plan_returned"));
 });

@@ -80,7 +80,11 @@ const tools: Tool[] = [
     description: "Commit an authorized plan. Each step is a key, objective, capability, parameters and optional dependsOn array of earlier step keys. Pass the array as JSON. The kernel selects eligible execution agents and independently verifies the goal.",
     inputSchema: { type: "object", properties: { objectiveId: { type: "string", format: "uuid" },
       leaseToken: { type: "string", format: "uuid" }, rationale: { type: "string", maxLength: 2000 },
-      stepsJson: { type: "string", maxLength: 32000 } },
+      stepsJson: { type: "string", maxLength: 32000 },
+      hypothesis: { type: "object", description: "Optional testable assumption and its read-only evidence step",
+        properties: { statement: { type: "string", maxLength: 600 }, expected: { type: "string", maxLength: 600 },
+          stepKey: { type: "string", maxLength: 40 } },
+        required: ["statement", "expected", "stepKey"], additionalProperties: false } },
       required: ["objectiveId", "leaseToken", "rationale", "stepsJson"], additionalProperties: false },
     annotations: { readOnlyHint: false, destructiveHint: false },
   },
@@ -188,6 +192,7 @@ export async function serveOperatorMcp(env: NodeJS.ProcessEnv = process.env): Pr
           try { steps = JSON.parse(json); } catch { throw badRequest("stepsJson must be a JSON array"); }
           result = await request(`/api/objectives/${uuid(args.objectiveId, "objectiveId")}/plan`, signal, {
             leaseToken: uuid(args.leaseToken, "leaseToken"), rationale: text(args.rationale, "rationale", 2000), steps,
+            ...(args.hypothesis === undefined ? {} : { hypothesis: object(args.hypothesis) }),
           });
           break;
         }

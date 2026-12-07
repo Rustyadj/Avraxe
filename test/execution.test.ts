@@ -14,7 +14,7 @@ import { Worker } from "../src/execution/worker.ts";
 let db: Db;
 let drop: () => Promise<void>;
 before(async () => ({ db, drop } = await testDatabase()));
-after(async () => drop());
+after(async () => drop?.());
 // Workers serve every tenant, so each test starts with an empty queue.
 beforeEach(() =>
   db.query(`UPDATE tasks SET status = 'cancelled', finished_at = clock_timestamp(), lease_owner = NULL, lease_token = NULL, lease_expires_at = NULL
