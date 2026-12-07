@@ -2,24 +2,39 @@
 
 **Intelligence that evolves.**
 
-Independent cognitive OS. Initial runnable, single-owner development foundation; not production-ready or multi-tenant. Sentinel remains untouched. Source migration pinned to `a183877943f7a2588259298df16a916f3c236971` (repository tree; see manifest).
+Independent cognitive OS. Sentinel is a read-only upstream; nothing here deploys over it or shares its database, network or Compose project. Source migration pinned to `a183877943f7a2588259298df16a916f3c236971` (see manifest).
 
-## Run
+## What runs today
 
-Node 22.16+ required (experimental SQLite and TypeScript support). No npm dependencies.
+- **Multi-tenant kernel on PostgreSQL/pgvector.** Per-principal API tokens (only SHA-256 stored), owner/operator/viewer roles, every query tenant-scoped.
+- **Bitemporal memory.** Valid time and recorded time are independent; corrections are atomic and row-locked, and the database itself rejects overlapping current versions of a fact.
+- **Durable execution.** Tasks live only in Postgres, with typed status, leases, idempotency keys, crash recovery, and at-most-once handling for runtimes with side effects.
+- **Transactional outbox** with a commit-order-safe cursor.
+- **Hybrid recall.** Sentinel's lexical ranker is fused with pgvector by reciprocal rank. Vector search is used only when an embedding model is configured, and the response says which mode ran.
+- **Fenced memory context.** Stored text cannot pose as instructions.
+- **Console** with the bitemporal timeline graph.
+
+See docs/BUILD_STATE.md for exactly what is verified and what is not.
+
+## Develop
+
+Node 22.16+ and a Postgres 16 server with pgvector.
 
 ```sh
-export AVRAXE_TOKEN="$(node -e 'console.log(require("node:crypto").randomBytes(32).toString("hex"))')"
-npm test
-npm start
+npm ci
+export DATABASE_URL=postgresql://avraxe:avraxe@127.0.0.1:5432/avraxe
+npm run migrate
+npm run -s bootstrap -- --tenant "Home" --owner "Me"   # prints an owner token once
+npm start            # API + console on 127.0.0.1:3000
+npm run worker       # executes queued tasks
+AVRAXE_TEST_DATABASE_URL=postgresql://postgres:...@127.0.0.1:5432/postgres npm test
+npm run typecheck
 ```
 
-Open http://127.0.0.1:3000 and enter the token. Agent identities, explicit memory observations, corrections, temporal queries, query-aware recall and owner-verified experience records persist in a local SQLite database. Optional chat uses one configured OpenAI-compatible endpoint; it returns a clear error until configured. The token grants owner access to all local agents. Do not expose this development server to the internet.
+Chat needs `AVRAXE_MODEL_URL`, `AVRAXE_MODEL_KEY` and a model (on the agent or `AVRAXE_MODEL`). Without them it fails with `MODEL_UNAVAILABLE`; it never substitutes a model.
 
-## Scope
+## Deploy
 
-The migrated Sentinel ranking and context assembly execute in the server. The timeline layout is active in the console's bitemporal graph, including clickable version nodes and supersession links. It is not a finished port of Claude's original graph surface. The original graph surface and key subsystem source are preserved in migration/reference for dependency-aware integration. No production data, phone credentials, or existing agent sessions have been migrated.
-
-Next: PostgreSQL/pgvector and scoped principals; original graph UI port; unified Hermes/Codex/Claude execution; verified learning; durable workflows; GPT-Live/Telnyx; isolated desktop and terminal; external SDK. See docs/BUILD_STATE.md and docs/MIGRATION_MANIFEST.md.
+`AVRAXE_DOMAIN=<your domain> scripts/deploy.sh` on the VPS. See docs/DEPLOYMENT.md.
 
 Source-derived code retains the upstream BSL 1.1 license. See LICENSE.

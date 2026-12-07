@@ -1,6 +1,16 @@
 # Avraxe architecture
 
-Agent ID is the authority for identity and state, independent of provider or channel. The initial local process uses explicit owner-authenticated commands and a transactional local database. This is a development vertical slice, not a replacement for production Postgres.
+Agent ID is the authority for identity and state, independent of provider or channel.
+
+## Kernel (implemented)
+
+- `src/db` — Postgres pool, transactions, checksummed additive migrations under an advisory lock.
+- `src/identity` — tenants, principals, hashed bearer tokens, role permissions. Authentication resolves a principal; every operation states the permission it needs; every query is tenant-scoped.
+- `src/agents`, `src/memory` — agents, bitemporal memory versions, experiences, hybrid recall, embedding backfill, the timeline graph view.
+- `src/execution` — durable tasks. Postgres is the single source of truth: no external queue to drift from. Claim with `FOR UPDATE SKIP LOCKED`, leases renewed by heartbeat, every transition fenced on lease ownership. A runtime declares whether re-dispatch could repeat a side effect (`atMostOnce`); such work interrupted after dispatch is parked as `needs_review`, never silently re-run.
+- `src/events` — transactional outbox, read by (txid, id) below the oldest in-flight transaction so a late commit is never skipped.
+- `src/runtimes` — runtime registry. Model resolution: agent's persisted model, then deployment default; otherwise `MODEL_UNAVAILABLE`, never a substitute. Requested and provider-reported models are both recorded.
+- `src/http` — API and console; `src/cli.ts` — `migrate`, `bootstrap`, `serve`, `worker`.
 
 Target: packages/kernel, identity, memory, knowledge, learning, execution, governance, events, runtimes, communications, workstations, sdk; API/worker/console separated by contracts. Use PostgreSQL/pgvector, scoped authorization, transactional outbox, durable workflow orchestration and benchmarked hybrid retrieval. Avoid application-specific modules.
 

@@ -326,7 +326,8 @@ export function histogram(events: ChangeEvent[], from: number, to: number, bucke
   const span = Math.max(1, to - from);
   for (const event of events) {
     if (event.at < from || event.at > to) continue;
-    counts[Math.min(buckets - 1, Math.floor(((event.at - from) / span) * buckets))] += 1;
+    const bucket = Math.min(buckets - 1, Math.floor(((event.at - from) / span) * buckets));
+    counts[bucket] = (counts[bucket] ?? 0) + 1;
   }
   return counts;
 }

@@ -1,0 +1,12 @@
+.git
+.github
+node_modules
+data
+test
+migration
+docs
+secrets
+backups
+.env
+.env.*
+*.sqlite*

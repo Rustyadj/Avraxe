@@ -7,7 +7,19 @@
     "node": ">=22.16.0"
   },
   "scripts": {
-    "start": "node --experimental-strip-types src/server.mjs",
-    "test": "node --experimental-strip-types --test test/*.test.mjs"
+    "start": "node --experimental-strip-types src/cli.ts serve",
+    "worker": "node --experimental-strip-types src/cli.ts worker",
+    "migrate": "node --experimental-strip-types src/cli.ts migrate",
+    "bootstrap": "node --experimental-strip-types src/cli.ts bootstrap",
+    "typecheck": "tsc -p .",
+    "test": "node --experimental-strip-types --test --test-concurrency=1 'test/**/*.test.ts'"
+  },
+  "dependencies": {
+    "pg": "^8.23.1"
+  },
+  "devDependencies": {
+    "@types/node": "^22.20.7",
+    "@types/pg": "^8.23.1",
+    "typescript": "^5.9.3"
   }
 }

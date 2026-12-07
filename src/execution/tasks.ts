@@ -1,0 +1,284 @@
+import type { Db, Queryable, Tx } from "../db/pool.ts";
+import { withTransaction } from "../db/pool.ts";
+import { AppError, conflict, notFound } from "../errors.ts";
+import { emit } from "../events/outbox.ts";
+import { getAgent } from "../agents/agents.ts";
+import type { Principal } from "../identity/principals.ts";
+import { requirePermission } from "../identity/principals.ts";
+import type { RuntimeRegistry } from "../runtimes/runtime.ts";
+import { text } from "../validate.ts";
+
+export type TaskStatus = "queued" | "running" | "succeeded" | "failed" | "cancelled" | "needs_review";
+export const TERMINAL: readonly TaskStatus[] = ["succeeded", "failed", "cancelled", "needs_review"];
+
+export interface Task {
+  id: string;
+  tenant_id: string;
+  agent_id: string;
+  kind: "chat";
+  input: { message: string };
+  idempotency_key: string;
+  status: TaskStatus;
+  at_most_once: boolean;
+  attempts: number;
+  max_attempts: number;
+  run_after: Date;
+  lease_owner: string | null;
+  lease_expires_at: Date | null;
+  dispatched_at: Date | null;
+  runtime: string;
+  requested_model: string;
+  actual_model: string | null;
+  output: { answer: string; injected: string[]; retrieval: string } | null;
+  error: string | null;
+  requested_by: string | null;
+  created_at: Date;
+  updated_at: Date;
+  finished_at: Date | null;
+}
+
+export const TASK_NOTIFY_CHANNEL = "avraxe_tasks";
+
+/**
+ * Queue a chat task. Idempotent per (tenant, key): repeating a request returns
+ * the original task instead of running it twice; reusing a key for a
+ * different request is a conflict. The model is resolved now, so a missing
+ * model fails the request instead of failing later in the background.
+ */
+export async function enqueueChat(
+  db: Db,
+  registry: RuntimeRegistry,
+  principal: Principal,
+  agentId: string,
+  body: Record<string, unknown>,
+): Promise<{ task: Task; created: boolean }> {
+  requirePermission(principal, "write");
+  const message = text(body.message, "Message", 4000);
+  const key = body.idempotencyKey === undefined ? crypto.randomUUID() : text(body.idempotencyKey, "idempotencyKey", 200);
+  return withTransaction(db, async (tx) => {
+    const agent = await getAgent(tx, principal, agentId);
+    if (!agent.enabled) throw conflict("Agent is disabled");
+    const { runtime, model } = registry.resolve(agent.runtime, agent.model);
+    const inserted = await tx.query<Task>(
+      `INSERT INTO tasks (tenant_id, agent_id, kind, input, idempotency_key, at_most_once, runtime, requested_model, requested_by)
+       VALUES ($1, $2, 'chat', $3, $4, $5, $6, $7, $8)
+       ON CONFLICT (tenant_id, idempotency_key) DO NOTHING RETURNING *`,
+      [principal.tenantId, agentId, JSON.stringify({ message }), key, runtime.atMostOnce, runtime.id, model, principal.principalId],
+    );
+    if (inserted.rows[0]) {
+      const task = inserted.rows[0];
+      await emit(tx, principal.tenantId, "task.queued", task.id, { agentId, runtime: runtime.id, requestedModel: model });
+      await tx.query("SELECT pg_notify($1, '')", [TASK_NOTIFY_CHANNEL]);
+      return { task, created: true };
+    }
+    const existing = (await tx.query<Task>("SELECT * FROM tasks WHERE tenant_id = $1 AND idempotency_key = $2", [principal.tenantId, key])).rows[0]!;
+    if (existing.agent_id !== agentId || existing.input.message !== message) {
+      throw conflict("idempotencyKey was already used for a different request");
+    }
+    return { task: existing, created: false };
+  });
+}
+
+export async function getTask(q: Queryable, principal: Principal, taskId: string): Promise<Task> {
+  requirePermission(principal, "read");
+  const { rows } = await q.query<Task>("SELECT * FROM tasks WHERE tenant_id = $1 AND id = $2", [principal.tenantId, taskId]);
+  if (!rows[0]) throw notFound("Task");
+  return rows[0];
+}
+
+export async function listTasks(q: Queryable, principal: Principal, agentId: string): Promise<Task[]> {
+  await getAgent(q, principal, agentId);
+  const { rows } = await q.query<Task>(
+    "SELECT * FROM tasks WHERE tenant_id = $1 AND agent_id = $2 ORDER BY created_at DESC LIMIT 200",
+    [principal.tenantId, agentId],
+  );
+  return rows;
+}
+
+/** Only a queued task can be cancelled; a running one may already have acted. */
+export async function cancelTask(db: Db, principal: Principal, taskId: string): Promise<Task> {
+  requirePermission(principal, "write");
+  return withTransaction(db, async (tx) => {
+    const { rows } = await tx.query<Task>(
+      `UPDATE tasks SET status = 'cancelled', finished_at = clock_timestamp(), updated_at = clock_timestamp()
+        WHERE tenant_id = $1 AND id = $2 AND status = 'queued' RETURNING *`,
+      [principal.tenantId, taskId],
+    );
+    if (!rows[0]) {
+      const task = await getTask(tx, principal, taskId);
+      throw new AppError(409, "NOT_CANCELLABLE", `Task is ${task.status}`);
+    }
+    await emit(tx, principal.tenantId, "task.cancelled", taskId, { by: principal.principalId });
+    return rows[0];
+  });
+}
+
+// ── Worker-side transitions. Every one is fenced on (status = running AND
+// lease_owner = me): a worker that lost its lease can never overwrite the
+// outcome recorded by whoever holds the task now.
+
+export async function claimNext(db: Db, workerId: string, leaseMs: number): Promise<Task | null> {
+  return withTransaction(db, async (tx) => {
+    const { rows } = await tx.query<Task>(
+      `UPDATE tasks SET status = 'running', lease_owner = $1,
+              lease_expires_at = clock_timestamp() + make_interval(secs => $2::double precision / 1000),
+              attempts = attempts + 1, dispatched_at = NULL, updated_at = clock_timestamp()
+        WHERE id = (SELECT id FROM tasks WHERE status = 'queued' AND run_after <= clock_timestamp()
+                     ORDER BY run_after, created_at FOR UPDATE SKIP LOCKED LIMIT 1)
+        RETURNING *`,
+      [workerId, leaseMs],
+    );
+    const task = rows[0];
+    if (task) await emit(tx, task.tenant_id, "task.started", task.id, { attempt: task.attempts, worker: workerId });
+    return task ?? null;
+  });
+}
+
+const OWNED = "id = $1 AND lease_owner = $2 AND status = 'running'";
+
+export async function renewLease(q: Queryable, task: Task, workerId: string, leaseMs: number): Promise<boolean> {
+  const result = await q.query(
+    `UPDATE tasks SET lease_expires_at = clock_timestamp() + make_interval(secs => $3::double precision / 1000), updated_at = clock_timestamp()
+      WHERE ${OWNED}`,
+    [task.id, workerId, leaseMs],
+  );
+  return result.rowCount === 1;
+}
+
+export class LeaseLost extends Error {
+  constructor() {
+    super("Task lease lost");
+    this.name = "LeaseLost";
+  }
+}
+
+async function owned(tx: Tx, task: Task, workerId: string, sql: string, params: unknown[]): Promise<Task> {
+  const { rows } = await tx.query<Task>(`UPDATE tasks SET ${sql}, updated_at = clock_timestamp() WHERE ${OWNED} RETURNING *`, [
+    task.id,
+    workerId,
+    ...params,
+  ]);
+  if (!rows[0]) throw new LeaseLost();
+  return rows[0];
+}
+
+/** Record what the execution will receive, then mark the point of no return. */
+export async function recordContextAndDispatch(
+  db: Db,
+  task: Task,
+  workerId: string,
+  context: { memoryId: string; rank: number; injected: boolean }[],
+): Promise<void> {
+  await withTransaction(db, async (tx) => {
+    await owned(tx, task, workerId, "dispatched_at = clock_timestamp()", []);
+    for (const c of context) {
+      await tx.query("INSERT INTO task_context (task_id, attempt, memory_id, rank, injected) VALUES ($1, $2, $3, $4, $5)", [
+        task.id,
+        task.attempts,
+        c.memoryId,
+        c.rank,
+        c.injected,
+      ]);
+    }
+  });
+}
+
+export async function completeTask(db: Db, task: Task, workerId: string, output: NonNullable<Task["output"]>, actualModel: string | null) {
+  return withTransaction(db, async (tx) => {
+    const done = await owned(
+      tx,
+      task,
+      workerId,
+      "status = 'succeeded', output = $3, actual_model = $4, error = NULL, lease_owner = NULL, lease_expires_at = NULL, finished_at = clock_timestamp()",
+      [JSON.stringify(output), actualModel],
+    );
+    await emit(tx, task.tenant_id, "task.succeeded", task.id, { attempt: task.attempts, actualModel });
+    return done;
+  });
+}
+
+const RELEASE = "lease_owner = NULL, lease_expires_at = NULL";
+
+/** Back to the queue after `delayMs`, or failed when attempts are exhausted. */
+export async function retryOrFail(db: Db, task: Task, workerId: string, error: string, delayMs: number) {
+  return withTransaction(db, async (tx) => {
+    if (task.attempts >= task.max_attempts) {
+      const failed = await owned(tx, task, workerId, `status = 'failed', error = $3, ${RELEASE}, finished_at = clock_timestamp()`, [error]);
+      await emit(tx, task.tenant_id, "task.failed", task.id, { attempt: task.attempts, error });
+      return failed;
+    }
+    const queued = await owned(
+      tx,
+      task,
+      workerId,
+      `status = 'queued', error = $3, ${RELEASE}, run_after = clock_timestamp() + make_interval(secs => $4::double precision / 1000)`,
+      [error, delayMs],
+    );
+    await emit(tx, task.tenant_id, "task.retrying", task.id, { attempt: task.attempts, error, delayMs });
+    return queued;
+  });
+}
+
+export async function failTask(db: Db, task: Task, workerId: string, error: string) {
+  return withTransaction(db, async (tx) => {
+    const failed = await owned(tx, task, workerId, `status = 'failed', error = $3, ${RELEASE}, finished_at = clock_timestamp()`, [error]);
+    await emit(tx, task.tenant_id, "task.failed", task.id, { attempt: task.attempts, error });
+    return failed;
+  });
+}
+
+/** Park a task whose side effects may already have happened. A person decides. */
+export async function parkForReview(db: Db, task: Task, workerId: string, error: string) {
+  return withTransaction(db, async (tx) => {
+    const parked = await owned(tx, task, workerId, `status = 'needs_review', error = $3, ${RELEASE}, finished_at = clock_timestamp()`, [error]);
+    await emit(tx, task.tenant_id, "task.needs_review", task.id, { attempt: task.attempts, error });
+    return parked;
+  });
+}
+
+/** Graceful shutdown before the work finished: give the attempt back. */
+export async function releaseTask(db: Db, task: Task, workerId: string) {
+  return withTransaction(db, async (tx) => {
+    const released = await owned(tx, task, workerId, `status = 'queued', attempts = attempts - 1, ${RELEASE}, run_after = clock_timestamp()`, []);
+    await tx.query("SELECT pg_notify($1, '')", [TASK_NOTIFY_CHANNEL]);
+    return released;
+  });
+}
+
+/**
+ * Recover tasks whose worker vanished (crash, OOM kill, network partition).
+ * One atomic statement, safe to run from every worker at once: row locks make
+ * each expired task recovered exactly once.
+ *
+ *  - dispatched on an at-most-once runtime → needs_review (may have acted)
+ *  - attempts exhausted                     → failed
+ *  - otherwise                              → queued again
+ */
+export async function recoverExpiredLeases(db: Db): Promise<{ id: string; status: TaskStatus }[]> {
+  const { rows } = await db.query<{ id: string; status: TaskStatus }>(
+    `WITH expired AS (
+       SELECT id FROM tasks WHERE status = 'running' AND lease_expires_at < clock_timestamp() FOR UPDATE SKIP LOCKED
+     ), recovered AS (
+       UPDATE tasks t SET
+         status = (CASE
+           WHEN t.dispatched_at IS NOT NULL AND t.at_most_once THEN 'needs_review'
+           WHEN t.attempts >= t.max_attempts THEN 'failed'
+           ELSE 'queued' END)::task_status,
+         error = 'Worker lease expired during attempt ' || t.attempts,
+         lease_owner = NULL, lease_expires_at = NULL,
+         finished_at = CASE WHEN (t.dispatched_at IS NOT NULL AND t.at_most_once) OR t.attempts >= t.max_attempts
+                            THEN clock_timestamp() END,
+         run_after = clock_timestamp(), updated_at = clock_timestamp()
+       FROM expired WHERE t.id = expired.id
+       RETURNING t.id, t.tenant_id, t.status, t.attempts
+     ), events AS (
+       INSERT INTO outbox (tenant_id, topic, aggregate_id, payload)
+       SELECT tenant_id,
+              CASE status WHEN 'queued' THEN 'task.retrying' WHEN 'failed' THEN 'task.failed' ELSE 'task.needs_review' END,
+              id, jsonb_build_object('attempt', attempts, 'error', 'lease expired')
+         FROM recovered
+     )
+     SELECT id, status FROM recovered`,
+  );
+  return rows;
+}

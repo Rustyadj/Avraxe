@@ -1,0 +1,43 @@
+import { RuntimeError, type Runtime } from "./runtime.ts";
+
+/**
+ * Chat Completions-compatible endpoint. A plain completion has no side effects
+ * beyond its cost, so it is safe to retry after an interruption.
+ */
+export function openAiCompatibleRuntime(options: {
+  url: string;
+  apiKey: string;
+  defaultModel: string | null;
+  timeoutMs?: number;
+}): Runtime {
+  return {
+    id: "openai-compatible",
+    atMostOnce: false,
+    defaultModel: options.defaultModel,
+    async execute(request, signal) {
+      let response: Response;
+      try {
+        response = await fetch(options.url, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Authorization: `Bearer ${options.apiKey}` },
+          body: JSON.stringify({ model: request.model, messages: request.messages }),
+          signal: AbortSignal.any([signal, AbortSignal.timeout(options.timeoutMs ?? 120_000)]),
+        });
+      } catch (error) {
+        throw new RuntimeError(`Model request failed: ${error instanceof Error ? error.message : "network error"}`, true);
+      }
+      if (!response.ok) {
+        // 408/429/5xx are transient; anything else (bad model, auth) will not fix itself.
+        const retryable = response.status === 408 || response.status === 429 || response.status >= 500;
+        throw new RuntimeError(`Model request failed: HTTP ${response.status}`, retryable);
+      }
+      const json = (await response.json().catch(() => null)) as {
+        model?: unknown;
+        choices?: { message?: { content?: unknown } }[];
+      } | null;
+      const text = json?.choices?.[0]?.message?.content;
+      if (typeof text !== "string") throw new RuntimeError("Invalid provider response", false);
+      return { text, actualModel: typeof json?.model === "string" ? json.model : null };
+    },
+  };
+}

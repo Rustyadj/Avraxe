@@ -1,0 +1,227 @@
+import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
+import { readFile } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
+import type { Db } from "../db/pool.ts";
+import { schemaIsCurrent } from "../db/migrate.ts";
+import { AppError, badRequest, notFound } from "../errors.ts";
+import { authenticate, createPrincipal, revokePrincipalTokens, requirePermission, type Principal } from "../identity/principals.ts";
+import { createAgent, getAgent, listAgents } from "../agents/agents.ts";
+import { correct, history, listExperiences, observe, recordExperience, snapshot } from "../memory/memory.ts";
+import { recall } from "../memory/retrieval.ts";
+import { graphView } from "../memory/graph.ts";
+import type { Embedder } from "../memory/embeddings.ts";
+import { readEvents } from "../events/outbox.ts";
+import { cancelTask, enqueueChat, getTask, listTasks, TERMINAL, type Task } from "../execution/tasks.ts";
+import type { RuntimeRegistry } from "../runtimes/runtime.ts";
+import { instant, object, uuid } from "../validate.ts";
+
+export interface AppDeps {
+  db: Db;
+  registry: RuntimeRegistry;
+  embedder: Embedder | null;
+  vectorMaxDistance: number;
+  chatWaitMs: number;
+  log?: (message: string, fields?: Record<string, unknown>) => void;
+}
+
+const MAX_BODY = 64 * 1024;
+const SECURITY_HEADERS = {
+  "X-Content-Type-Options": "nosniff",
+  "Referrer-Policy": "no-referrer",
+  "Cache-Control": "no-store",
+};
+const STATIC: Record<string, string> = {
+  "/": "index.html",
+  "/app.js": "app.js",
+  "/style.css": "style.css",
+};
+const TYPES: Record<string, string> = {
+  "index.html": "text/html; charset=utf-8",
+  "app.js": "text/javascript; charset=utf-8",
+  "style.css": "text/css; charset=utf-8",
+};
+
+type Handler = (ctx: Context) => Promise<{ status: number; body: unknown }>;
+interface Context {
+  principal: Principal;
+  params: string[];
+  query: URLSearchParams;
+  body: () => Promise<Record<string, unknown>>;
+}
+interface Route {
+  method: string;
+  pattern: RegExp;
+  handler: Handler;
+}
+
+const ID = "([0-9a-fA-F-]{36})";
+const ok = (body: unknown, status = 200) => ({ status, body });
+
+async function readJson(req: IncomingMessage): Promise<Record<string, unknown>> {
+  const type = req.headers["content-type"] ?? "";
+  if (!type.startsWith("application/json")) throw new AppError(415, "UNSUPPORTED_MEDIA_TYPE", "Content-Type must be application/json");
+  let size = 0;
+  const chunks: Buffer[] = [];
+  for await (const chunk of req as AsyncIterable<Buffer>) {
+    size += chunk.length;
+    if (size > MAX_BODY) throw new AppError(413, "PAYLOAD_TOO_LARGE", "Request too large");
+    chunks.push(chunk);
+  }
+  const raw = Buffer.concat(chunks).toString("utf8");
+  try {
+    return object(raw ? JSON.parse(raw) : {});
+  } catch (error) {
+    if (error instanceof AppError) throw error;
+    throw badRequest("Body is not valid JSON");
+  }
+}
+
+const timePoint = (validAt: unknown, knownAt: unknown) => ({ validAt: instant(validAt, "validAt"), knownAt: instant(knownAt, "knownAt") });
+
+export function createApp(deps: AppDeps): Server {
+  const { db, registry } = deps;
+  const log = deps.log ?? ((message, fields) => console.log(JSON.stringify({ level: "info", message, ...fields })));
+  const retrievalOptions = { embedder: deps.embedder, maxVectorDistance: deps.vectorMaxDistance };
+
+  async function awaitTask(principal: Principal, task: Task, waitMs: number): Promise<Task> {
+    const deadline = Date.now() + waitMs;
+    let current = task;
+    while (!TERMINAL.includes(current.status) && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 250));
+      current = await getTask(db, principal, task.id);
+    }
+    return current;
+  }
+
+  const routes: Route[] = [
+    { method: "GET", pattern: /^\/api\/me$/, handler: async ({ principal }) => ok(principal) },
+    { method: "GET", pattern: /^\/api\/agents$/, handler: async ({ principal }) => ok(await listAgents(db, principal)) },
+    { method: "POST", pattern: /^\/api\/agents$/, handler: async ({ principal, body }) => ok(await createAgent(db, principal, await body()), 201) },
+    { method: "GET", pattern: new RegExp(`^/api/agents/${ID}$`), handler: async ({ principal, params }) => ok(await getAgent(db, principal, params[0]!)) },
+    {
+      method: "GET",
+      pattern: new RegExp(`^/api/agents/${ID}/memory$`),
+      handler: async ({ principal, params, query }) => ok(await snapshot(db, principal, params[0]!, timePoint(query.get("validAt"), query.get("knownAt")))),
+    },
+    { method: "POST", pattern: new RegExp(`^/api/agents/${ID}/memory$`), handler: async ({ principal, params, body }) => ok(await observe(db, principal, params[0]!, await body()), 201) },
+    {
+      method: "POST",
+      pattern: new RegExp(`^/api/agents/${ID}/memory/${ID}/correct$`),
+      handler: async ({ principal, params, body }) => ok(await correct(db, principal, params[0]!, uuid(params[1], "memory id"), await body()), 201),
+    },
+    { method: "GET", pattern: new RegExp(`^/api/agents/${ID}/history$`), handler: async ({ principal, params }) => ok(await history(db, principal, params[0]!)) },
+    {
+      method: "GET",
+      pattern: new RegExp(`^/api/agents/${ID}/graph$`),
+      handler: async ({ principal, params, query }) => ok(await graphView(db, principal, params[0]!, timePoint(query.get("validAt"), query.get("knownAt")))),
+    },
+    {
+      method: "POST",
+      pattern: new RegExp(`^/api/agents/${ID}/recall$`),
+      handler: async ({ principal, params, body }) => {
+        const b = await body();
+        return ok(await recall(db, principal, params[0]!, b.query, timePoint(b.validAt, b.knownAt), retrievalOptions));
+      },
+    },
+    { method: "GET", pattern: new RegExp(`^/api/agents/${ID}/experiences$`), handler: async ({ principal, params }) => ok(await listExperiences(db, principal, params[0]!)) },
+    {
+      method: "POST",
+      pattern: new RegExp(`^/api/agents/${ID}/experiences$`),
+      handler: async ({ principal, params, body }) => ok(await recordExperience(db, principal, params[0]!, await body()), 201),
+    },
+    { method: "GET", pattern: new RegExp(`^/api/agents/${ID}/tasks$`), handler: async ({ principal, params }) => ok(await listTasks(db, principal, params[0]!)) },
+    {
+      method: "POST",
+      pattern: new RegExp(`^/api/agents/${ID}/tasks$`),
+      handler: async ({ principal, params, body }) => {
+        const { task, created } = await enqueueChat(db, registry, principal, params[0]!, await body());
+        return ok(task, created ? 202 : 200);
+      },
+    },
+    {
+      // Conversational convenience over the durable path: queue, then wait a bounded time.
+      method: "POST",
+      pattern: new RegExp(`^/api/agents/${ID}/chat$`),
+      handler: async ({ principal, params, body }) => {
+        const { task } = await enqueueChat(db, registry, principal, params[0]!, await body());
+        const done = await awaitTask(principal, task, deps.chatWaitMs);
+        if (done.status === "succeeded") return ok({ agentId: done.agent_id, taskId: done.id, answer: done.output!.answer, injected: done.output!.injected });
+        if (TERMINAL.includes(done.status)) throw new AppError(502, "TASK_" + done.status.toUpperCase(), done.error ?? `Task ${done.status}`, { taskId: done.id });
+        return ok({ agentId: done.agent_id, taskId: done.id, status: done.status }, 202);
+      },
+    },
+    { method: "GET", pattern: new RegExp(`^/api/tasks/${ID}$`), handler: async ({ principal, params }) => ok(await getTask(db, principal, params[0]!)) },
+    { method: "POST", pattern: new RegExp(`^/api/tasks/${ID}/cancel$`), handler: async ({ principal, params }) => ok(await cancelTask(db, principal, params[0]!)) },
+    {
+      method: "GET",
+      pattern: /^\/api\/events$/,
+      handler: async ({ principal, query }) => {
+        requirePermission(principal, "read");
+        return ok(await readEvents(db, principal.tenantId, query.get("after") ?? "0:0", Number(query.get("limit") ?? 100) || 100));
+      },
+    },
+    { method: "POST", pattern: /^\/api\/principals$/, handler: async ({ principal, body }) => ok(await createPrincipal(db, principal, await body()), 201) },
+    {
+      method: "POST",
+      pattern: new RegExp(`^/api/principals/${ID}/revoke$`),
+      handler: async ({ principal, params }) => ok({ revoked: await revokePrincipalTokens(db, principal, params[0]!) }),
+    },
+  ];
+
+  function send(res: ServerResponse, status: number, body: unknown, requestId: string) {
+    res.writeHead(status, { ...SECURITY_HEADERS, "Content-Type": "application/json; charset=utf-8", "X-Request-Id": requestId });
+    res.end(JSON.stringify(body));
+  }
+
+  async function handle(req: IncomingMessage, res: ServerResponse, requestId: string) {
+    const url = new URL(req.url ?? "/", "http://localhost");
+    const method = req.method ?? "GET";
+
+    if (method === "GET" && url.pathname === "/healthz") return send(res, 200, { ok: true }, requestId);
+    if (method === "GET" && url.pathname === "/readyz") {
+      const ready = await db.query("SELECT 1").then(() => schemaIsCurrent(db)).catch(() => false);
+      return send(res, ready ? 200 : 503, { ready }, requestId);
+    }
+    const file = method === "GET" ? STATIC[url.pathname] : undefined;
+    if (file) {
+      res.writeHead(200, {
+        ...SECURITY_HEADERS,
+        "Content-Type": TYPES[file]!,
+        "Content-Security-Policy": "default-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
+      });
+      return res.end(await readFile(new URL(`../../public/${file}`, import.meta.url)));
+    }
+    if (!url.pathname.startsWith("/api/")) throw notFound("Route");
+
+    const candidates = routes.filter((r) => r.pattern.test(url.pathname));
+    const route = candidates.find((r) => r.method === method);
+    if (!route) throw candidates.length ? new AppError(405, "METHOD_NOT_ALLOWED", "Method not allowed") : notFound("Route");
+    const principal = await authenticate(db, req.headers.authorization);
+    const params = route.pattern.exec(url.pathname)!.slice(1).map((p) => {
+      if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(p)) throw notFound("Resource");
+      return p.toLowerCase();
+    });
+    const result = await route.handler({ principal, params, query: url.searchParams, body: () => readJson(req) });
+    send(res, result.status, result.body, requestId);
+  }
+
+  return createServer((req, res) => {
+    const requestId = randomUUID();
+    const started = performance.now();
+    handle(req, res, requestId)
+      .catch((error: unknown) => {
+        if (res.headersSent) return void res.end();
+        if (error instanceof AppError) {
+          return send(res, error.status, { error: error.message, code: error.code, ...(error.details ?? {}) }, requestId);
+        }
+        // Unexpected: log the detail, return nothing internal.
+        log("request failed", { requestId, error: error instanceof Error ? error.stack : String(error) });
+        send(res, 500, { error: "Internal error", requestId }, requestId);
+      })
+      .finally(() => {
+        if (req.url?.startsWith("/api/")) {
+          log("request", { requestId, method: req.method, path: req.url.split("?")[0], status: res.statusCode, ms: Math.round(performance.now() - started) });
+        }
+      });
+  });
+}
