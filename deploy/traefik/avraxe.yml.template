@@ -1,13 +1,13 @@
 # Traefik dynamic configuration for Avraxe OS, rendered by scripts/deploy.sh
-# into /etc/traefik/dynamic/avraxe.yml. Every router, middleware and service
-# name is prefixed `avraxe-`, so nothing here can shadow Sentinel's routes.
+# into avraxe.yml in the directory the running Traefik file provider watches. Every
+# router, middleware and service name is prefixed `avraxe-`, so nothing here can shadow Sentinel's routes.
 http:
   routers:
     avraxe:
       rule: "Host(`__AVRAXE_DOMAIN__`)"
-      entryPoints: [websecure]
+      entryPoints: [__TRAEFIK_ENTRYPOINT__]
       tls:
-        certResolver: letsencrypt
+        certResolver: __TRAEFIK_CERT_RESOLVER__
       middlewares: [avraxe-headers, avraxe-ratelimit]
       service: avraxe
 
@@ -30,7 +30,7 @@ http:
     avraxe:
       loadBalancer:
         servers:
-          - url: "http://127.0.0.1:__AVRAXE_HOST_PORT__"
+          - url: "http://__AVRAXE_UPSTREAM_HOST__:__AVRAXE_HOST_PORT__"
         healthCheck:
           path: /healthz
           interval: 15s

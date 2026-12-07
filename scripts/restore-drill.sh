@@ -5,7 +5,7 @@
 set -euo pipefail
 
 ADMIN_URL="${ADMIN_URL:?ADMIN_URL (a role allowed to CREATE DATABASE) is required}"
-dump="${1:-$(ls -1t "${BACKUP_DIR:?}"/avraxe-*.dump 2>/dev/null | head -n1)}"
+dump="${1:-$(find "${BACKUP_DIR:?}" -maxdepth 1 -name 'avraxe-*.dump' -printf '%T@ %p\n' 2>/dev/null | sort -rn | head -n1 | cut -d' ' -f2-)}"
 [[ -f "$dump" ]] || { echo "no backup found" >&2; exit 1; }
 
 scratch="avraxe_restore_drill_$(date +%s)"
