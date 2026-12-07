@@ -2,7 +2,7 @@ import { badRequest } from "./errors.ts";
 
 /** Explicit allowlist parsing: request bodies never reach SQL as-is. */
 export function text(value: unknown, label: string, max = 4000): string {
-  if (typeof value !== "string" || !value.trim() || value.length > max) {
+  if (typeof value !== "string" || !value.trim() || value.includes("\0") || value.length > max) {
     throw badRequest(`${label} must be nonempty and at most ${max} characters`);
   }
   return value.trim();
@@ -16,7 +16,7 @@ export function optionalText(value: unknown, label: string, max = 4000): string 
 export function instant(value: unknown, label: string): Date | null {
   if (value === undefined || value === null || value === "") return null;
   const ms = typeof value === "number" ? value : typeof value === "string" ? Date.parse(value) : Number.NaN;
-  if (!Number.isSafeInteger(ms) || ms < 0) throw badRequest(`${label} must be a valid timestamp`);
+  if (!Number.isSafeInteger(ms) || ms < 0 || ms > 8_640_000_000_000_000) throw badRequest(`${label} must be a valid timestamp`);
   return new Date(ms);
 }
 

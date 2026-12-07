@@ -8,7 +8,7 @@ import { observe } from "../src/memory/memory.ts";
 import { readEvents } from "../src/events/outbox.ts";
 import { AppError } from "../src/errors.ts";
 import { RuntimeError, RuntimeRegistry } from "../src/runtimes/runtime.ts";
-import { cancelTask, claimNext, completeTask, enqueueChat, getTask, LeaseLost, recordContextAndDispatch, type Task } from "../src/execution/tasks.ts";
+import { cancelTask, claimNext, completeTask, enqueueChat, getTask, LeaseLost, recordContextAndDispatch, renewLease, type Task } from "../src/execution/tasks.ts";
 import { Worker } from "../src/execution/worker.ts";
 
 let db: Db;
@@ -17,7 +17,7 @@ before(async () => ({ db, drop } = await testDatabase()));
 after(async () => drop());
 // Workers serve every tenant, so each test starts with an empty queue.
 beforeEach(() =>
-  db.query(`UPDATE tasks SET status = 'cancelled', finished_at = clock_timestamp(), lease_owner = NULL, lease_expires_at = NULL
+  db.query(`UPDATE tasks SET status = 'cancelled', finished_at = clock_timestamp(), lease_owner = NULL, lease_token = NULL, lease_expires_at = NULL
              WHERE status IN ('queued', 'running')`),
 );
 
@@ -159,11 +159,16 @@ test("a worker that lost its lease cannot record an outcome", async () => {
   await enqueueChat(db, fake.registry, principal, agent.id, { message: "z" });
   const stale = (await claimNext(db, "slow-worker", 30_000))!;
   await expireLease(stale);
-  await new Worker({ db, registry: fake.registry, workerId: "rescuer", log: quiet }).recover();
-  const fresh = (await claimNext(db, "new-owner", 30_000))!;
-  assert.equal(fresh.id, stale.id);
+  assert.equal(await renewLease(db, stale, "slow-worker", 30_000), false);
   await assert.rejects(completeTask(db, stale, "slow-worker", { answer: "late", injected: [], retrieval: "lexical" }, null), LeaseLost);
-  const done = await completeTask(db, fresh, "new-owner", { answer: "fresh", injected: [], retrieval: "lexical" }, null);
+  await new Worker({ db, registry: fake.registry, workerId: "rescuer", log: quiet }).recover();
+  const fresh = (await claimNext(db, "slow-worker", 30_000))!;
+  assert.equal(fresh.id, stale.id);
+  assert.notEqual(fresh.lease_token, stale.lease_token);
+  await assert.rejects(recordContextAndDispatch(db, stale, "slow-worker", []), LeaseLost);
+  await recordContextAndDispatch(db, fresh, "slow-worker", []);
+  await assert.rejects(recordContextAndDispatch(db, fresh, "slow-worker", []), LeaseLost);
+  const done = await completeTask(db, fresh, "slow-worker", { answer: "fresh", injected: [], retrieval: "lexical" }, null);
   assert.equal(done.output?.answer, "fresh");
 });
 

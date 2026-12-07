@@ -3,7 +3,7 @@ import { withTransaction } from "../db/pool.ts";
 import { notFound } from "../errors.ts";
 import { emit } from "../events/outbox.ts";
 import type { Principal } from "../identity/principals.ts";
-import { requirePermission } from "../identity/principals.ts";
+import { requirePermission, requireTenantWide } from "../identity/principals.ts";
 import { optionalText, text } from "../validate.ts";
 
 export interface Agent {
@@ -23,9 +23,10 @@ const COLUMNS = "id, tenant_id, name, role, personality, runtime, model, enabled
 /** Tenant-scoped lookup. An agent in another tenant is indistinguishable from a missing one. */
 export async function getAgent(q: Queryable, principal: Principal, agentId: string): Promise<Agent> {
   requirePermission(principal, "read");
-  const { rows } = await q.query<Agent>(`SELECT ${COLUMNS} FROM agents WHERE tenant_id = $1 AND id = $2`, [
+  const { rows } = await q.query<Agent>(`SELECT ${COLUMNS} FROM agents WHERE tenant_id = $1 AND id = $2 AND ($3::uuid IS NULL OR id = $3)`, [
     principal.tenantId,
     agentId,
+    principal.agentId ?? null,
   ]);
   if (!rows[0]) throw notFound("Agent");
   return rows[0];
@@ -33,14 +34,16 @@ export async function getAgent(q: Queryable, principal: Principal, agentId: stri
 
 export async function listAgents(q: Queryable, principal: Principal): Promise<Agent[]> {
   requirePermission(principal, "read");
-  const { rows } = await q.query<Agent>(`SELECT ${COLUMNS} FROM agents WHERE tenant_id = $1 ORDER BY created_at, id`, [
+  const { rows } = await q.query<Agent>(`SELECT ${COLUMNS} FROM agents WHERE tenant_id = $1 AND ($2::uuid IS NULL OR id = $2) ORDER BY created_at, id`, [
     principal.tenantId,
+    principal.agentId ?? null,
   ]);
   return rows;
 }
 
 export async function createAgent(db: Db, principal: Principal, body: Record<string, unknown>): Promise<Agent> {
   requirePermission(principal, "write");
+  requireTenantWide(principal);
   const name = text(body.name, "Name", 100);
   const role = text(body.role, "Role", 200);
   const personality = text(body.personality ?? "Resourceful, accurate, independent", "Personality", 2000);

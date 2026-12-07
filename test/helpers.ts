@@ -9,7 +9,7 @@ import { authenticate, bootstrapTenant, type Principal } from "../src/identity/p
  * AVRAXE_TEST_DATABASE_URL, created fresh, migrated, and dropped afterwards.
  * Tests never touch a database they did not create.
  */
-export async function testDatabase(): Promise<{ db: Db; url: string; drop: () => Promise<void> }> {
+export async function testDatabase({ applyMigrations = true } = {}): Promise<{ db: Db; url: string; drop: () => Promise<void> }> {
   const admin = process.env.AVRAXE_TEST_DATABASE_URL;
   if (!admin) throw new Error("Set AVRAXE_TEST_DATABASE_URL to a disposable Postgres server (pgvector required)");
   const name = "avraxe_test_" + randomBytes(6).toString("hex");
@@ -20,7 +20,7 @@ export async function testDatabase(): Promise<{ db: Db; url: string; drop: () =>
   const url = new URL(admin);
   url.pathname = "/" + name;
   const db = createPool(url.toString(), 20);
-  await migrate(db);
+  if (applyMigrations) await migrate(db);
   return {
     db,
     url: url.toString(),

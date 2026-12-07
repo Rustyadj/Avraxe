@@ -1,5 +1,6 @@
 import { readFileSync } from "node:fs";
 import { hostname } from "node:os";
+import { DEFAULT_CONTEXT_TOKEN_BUDGET } from "./lib/neural-engine/context-assembly.ts";
 
 /** Reads NAME, or the file named by NAME_FILE (Docker/Compose secrets). */
 function secret(env: NodeJS.ProcessEnv, name: string): string | null {
@@ -26,6 +27,7 @@ export interface Config {
   embedding: { url: string; apiKey: string; model: string } | null;
   vectorMaxDistance: number;
   chatWaitMs: number;
+  contextTokenBudget: number;
   worker: { id: string; concurrency: number; leaseMs: number };
 }
 
@@ -55,6 +57,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     model: modelUrl && modelKey ? { url: modelUrl, apiKey: modelKey, defaultModel: env.AVRAXE_MODEL?.trim() || null } : null,
     embedding: embeddingUrl && embeddingKey && embeddingModel ? { url: embeddingUrl, apiKey: embeddingKey, model: embeddingModel } : null,
     vectorMaxDistance: distance,
+    contextTokenBudget: int(env, "AVRAXE_CONTEXT_TOKEN_BUDGET", DEFAULT_CONTEXT_TOKEN_BUDGET, 0, 32_000),
     chatWaitMs: int(env, "AVRAXE_CHAT_WAIT_MS", 60_000, 0, 300_000),
     worker: {
       id: env.AVRAXE_WORKER_ID?.trim() || `${hostname()}-${process.pid}`,

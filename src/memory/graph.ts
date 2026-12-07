@@ -20,7 +20,7 @@ export async function graphView(q: Queryable, principal: Principal, agentId: str
     type: "Memory" as const,
     title: m.content,
     summary: m.source,
-    scope: "agent",
+    scope: m.scope,
     projectId: null,
     workspaceId: null,
     version: 1,
@@ -60,4 +60,26 @@ export async function graphView(q: Queryable, principal: Principal, agentId: str
     edges,
     truncated,
   };
+}
+
+/** Resolve canonical entity keys only within the authorized fact projection. */
+export async function knowledgeGraph(q: Queryable, principal: Principal, agentId: string, at: TimePoint, entity: string | null) {
+  const rows = await snapshot(q, principal, agentId, at, { relationshipEntity: entity });
+  const entities = new Map<string, { id: string; key: string; scope: string }>();
+  const edges = [];
+  for (const row of rows.slice(0, HISTORY_LIMIT)) {
+    if (!row.relation_subject || !row.relation_predicate || !row.relation_object) continue;
+    const entityId = (key: string) => {
+      const id = `${row.scope}:${key}`;
+      if (!entities.has(id)) entities.set(id, { id, key, scope: row.scope });
+      return id;
+    };
+    edges.push({
+      id: row.id, from: entityId(row.relation_subject), to: entityId(row.relation_object),
+      predicate: row.relation_predicate, logicalId: row.logical_id, confidence: row.confidence,
+      source: row.source, recordedBy: row.recorded_by, content: row.content,
+      validFrom: row.valid_from, validTo: row.valid_to, recordedFrom: row.recorded_from, recordedTo: row.recorded_to,
+    });
+  }
+  return { entities: [...entities.values()], edges, truncated: rows.length > HISTORY_LIMIT };
 }

@@ -11,6 +11,7 @@
     "worker": "node --experimental-strip-types src/cli.ts worker",
     "migrate": "node --experimental-strip-types src/cli.ts migrate",
     "bootstrap": "node --experimental-strip-types src/cli.ts bootstrap",
+    "benchmark:memory": "node --experimental-strip-types scripts/benchmark-memory.ts",
     "typecheck": "tsc -p .",
     "test": "node --experimental-strip-types --test --test-concurrency=1 'test/**/*.test.ts'"
   },

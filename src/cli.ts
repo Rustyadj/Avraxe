@@ -80,6 +80,7 @@ async function main(argv: string[]) {
         registry,
         embedder,
         maxVectorDistance: config.vectorMaxDistance,
+        contextTokenBudget: config.contextTokenBudget,
         workerId: config.worker.id,
         concurrency: config.worker.concurrency,
         leaseMs: config.worker.leaseMs,

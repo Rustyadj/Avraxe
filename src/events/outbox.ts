@@ -4,8 +4,11 @@ import { badRequest } from "../errors.ts";
 export type Topic =
   | "agent.created"
   | "memory.observed"
+  | "memory.corroborated"
   | "memory.corrected"
   | "experience.recorded"
+  | "thread.checkpointed"
+  | "task.continuity_injected"
   | "task.queued"
   | "task.started"
   | "task.succeeded"
