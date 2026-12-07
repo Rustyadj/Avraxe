@@ -1,3 +1,5 @@
+import { createHash } from "node:crypto";
+
 /** Turns text into vectors. Absent unless an embedding endpoint is configured. */
 export interface Embedder {
   readonly model: string;
@@ -15,7 +17,7 @@ export function openAiCompatibleEmbedder(options: { url: string; apiKey: string;
         body: JSON.stringify({ model: options.model, input: texts }),
         signal: signal ?? AbortSignal.timeout(options.timeoutMs ?? 30_000),
       });
-      if (!response.ok) throw new Error(`Embedding request failed: ${response.status}`);
+      if (!response.ok) throw new Error(`Embedding request failed (HTTP ${response.status})`);
       const json = (await response.json()) as { data?: { index: number; embedding: unknown }[] };
       const data = json.data;
       if (!Array.isArray(data) || data.length !== texts.length) throw new Error("Invalid embedding response");
@@ -32,3 +34,37 @@ export function openAiCompatibleEmbedder(options: { url: string; apiKey: string;
 }
 
 export const toVectorLiteral = (v: number[]) => `[${v.join(",")}]`;
+
+
+type CachedEmbedding = { expiresAt: number; vector: Promise<number[]> };
+const queryCache = new WeakMap<Embedder, Map<string, CachedEmbedding>>();
+const CACHE_SIZE = 256;
+const CACHE_TTL_MS = 60_000;
+
+/** Cache embeddings only. Visibility, ranking, and knowledge clocks are always queried afresh. */
+export async function embedQuery(embedder: Embedder, tenant: string, agent: string, query: string): Promise<number[]> {
+  let cache = queryCache.get(embedder);
+  if (!cache) {
+    cache = new Map();
+    queryCache.set(embedder, cache);
+  }
+  const key = createHash("sha256").update(JSON.stringify([tenant, agent, embedder.model, query])).digest("hex");
+  const existing = cache.get(key);
+  if (existing && existing.expiresAt > Date.now()) return existing.vector;
+  cache.delete(key);
+  if (cache.size >= CACHE_SIZE) cache.delete(cache.keys().next().value!);
+  const vector = Promise.resolve().then(async () => {
+    const [values] = await embedder.embed([query]);
+    if (!values?.length || values.length > 16000 || values.some((value) => !Number.isFinite(value) || Math.abs(value) > 3e38)) {
+      throw new Error("Invalid query embedding");
+    }
+    return values;
+  });
+  cache.set(key, { expiresAt: Date.now() + CACHE_TTL_MS, vector });
+  try {
+    return await vector;
+  } catch (error) {
+    if (cache.get(key)?.vector === vector) cache.delete(key);
+    throw error;
+  }
+}

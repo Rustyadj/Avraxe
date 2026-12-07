@@ -124,3 +124,21 @@ test("indexed candidates exclude private rows from other agents and shared rows 
   const result = await recall(db, principal, agent.id, "cutover-api releases", now);
   assert.deepEqual(result.results.map(({ memory }) => memory.id), [shared.id]);
 });
+
+test("query embedding cache scopes concurrent requests by agent and never caches memory snapshots", async () => {
+  const { principal } = await tenant(db);
+  const first = await createAgent(db, principal, { name: "First", role: "R" });
+  const second = await createAgent(db, principal, { name: "Second", role: "R" });
+  let embeds = 0;
+  const embedder: Embedder = { ...conceptEmbedder, async embed(input) {
+    embeds++;
+    return conceptEmbedder.embed(input);
+  } };
+  const run = (id: string) => recall(db, principal, id, "car", now, { embedder });
+  await Promise.all([run(first.id), run(first.id), run(second.id)]);
+  assert.equal(embeds, 2);
+  const note = await observe(db, principal, first.id, { content: "The car arrived.", source: "fixture" });
+  assert.equal((await run(first.id)).results[0]?.memory.id, note.id);
+  assert.equal((await run(second.id)).results.length, 0);
+  assert.equal(embeds, 2);
+});

@@ -4,7 +4,7 @@ import type { Principal } from "../identity/principals.ts";
 import { rankMemories, tokenize, type RankedMemory, type RankingFactor } from "../lib/knowledge/retrieval-ranking.ts";
 import { classifyTemporalIntent } from "../lib/knowledge/temporal-intent.ts";
 import { text } from "../validate.ts";
-import { toVectorLiteral, type Embedder } from "./embeddings.ts";
+import { embedQuery, toVectorLiteral, type Embedder } from "./embeddings.ts";
 import { MEMORY_COLUMNS, type MemoryVersion, type TimePoint } from "./memory.ts";
 
 export interface RecallOptions {
@@ -72,8 +72,7 @@ export async function recall(
   let dimensions = 0;
   if (options.embedder) {
     try {
-      const [embedding] = await options.embedder.embed([q]);
-      if (!embedding) throw new Error("Missing query embedding");
+      const embedding = await embedQuery(options.embedder, principal.tenantId, agentId, q);
       vector = toVectorLiteral(embedding);
       dimensions = embedding.length;
     } catch (error) {
