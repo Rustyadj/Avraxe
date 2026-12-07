@@ -226,3 +226,7 @@ multi-agent delegation, and broad semantic inference are outside this release.
 ## Phase 4
 
 See [Phase 4 operational intelligence](PHASE4_RESULTS.md) for reproducible held-out retrieval measurements, the earlier benchmark comparison, operation dependency semantics, and the integration contract for the existing sandbox broker.
+
+## Phase 5
+
+See [Phase 5 intelligence quality and execution](PHASE5_RESULTS.md) for the real-provider retrieval comparison, live broker and research evaluation, and remaining integration limits.
