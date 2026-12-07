@@ -7,6 +7,7 @@ export interface RuntimeMessage {
 
 export interface RuntimeRequest {
   model: string;
+  identity?: { tenantId: string; agentId: string };
   messages: RuntimeMessage[];
 }
 

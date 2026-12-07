@@ -5,6 +5,7 @@ import { bootstrapTenant, recoverOwner } from "./identity/principals.ts";
 import { createApp } from "./http/app.ts";
 import { Worker } from "./execution/worker.ts";
 import { RuntimeRegistry } from "./runtimes/runtime.ts";
+import { hermesRuntimeFromEnv } from "./runtimes/hermes.ts";
 import { openAiCompatibleRuntime } from "./runtimes/openai-compatible.ts";
 import { createCapabilityRegistry } from "./operations/capabilities.ts";
 import { workspaceOptions } from "./operations/workspace.ts";
@@ -63,6 +64,10 @@ async function main(argv: string[]) {
   const db = createPool(config.databaseUrl);
   const registry = new RuntimeRegistry();
   if (config.model) registry.register(openAiCompatibleRuntime(config.model));
+  if (command === "worker") {
+    const hermes = hermesRuntimeFromEnv(process.env);
+    if (hermes) registry.register(hermes);
+  }
   const capabilities = createCapabilityRegistry({
     healthTargets: process.env.AVRAXE_HEALTH_TARGETS,
     researchCollections: process.env.AVRAXE_RESEARCH_COLLECTIONS,

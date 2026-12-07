@@ -11,7 +11,7 @@ import { assembleContext } from "../src/lib/neural-engine/context-assembly.ts";
 let db: Db;
 let drop: () => Promise<void>;
 before(async () => ({ db, drop } = await testDatabase()));
-after(async () => drop());
+after(async () => drop?.());
 
 // Deterministic concept embedder: words that mean the same thing share an axis.
 const CONCEPTS: Record<string, number> = { car: 0, automobile: 0, vehicle: 0, fruit: 1, apple: 1, invoice: 2, bill: 2 };

@@ -10,7 +10,7 @@ import { AppError } from "../src/errors.ts";
 let db: Db;
 let drop: () => Promise<void>;
 before(async () => ({ db, drop } = await testDatabase()));
-after(async () => drop());
+after(async () => drop?.());
 
 const at = (validAt: number | Date | null, knownAt: Date | null) => ({
   validAt: validAt === null ? null : new Date(validAt),
