@@ -37,6 +37,7 @@ if [[ -n "$restore" ]]; then
   log "safety backup of the current database: $safety"
   compose stop app worker
   # Connect to the maintenance database, recreate avraxe, restore into it.
+  # shellcheck disable=SC2016 # $1 is expanded by the inner shell, passed as an argument
   compose exec -T backup bash -c '
     set -euo pipefail
     psql -v ON_ERROR_STOP=1 -d postgres -qc "DROP DATABASE IF EXISTS avraxe WITH (FORCE)" -c "CREATE DATABASE avraxe"
