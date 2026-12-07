@@ -87,7 +87,7 @@ export class EgressProxy {
     const header = req.headers["proxy-authorization"] ?? "";
     const decoded = /^Basic (.+)$/i.exec(header)?.[1];
     const [session, password] = decoded ? Buffer.from(decoded, "base64").toString("utf8").split(":", 2) : [];
-    if (!session || !password || !/^[0-9a-f]{24}$/.test(session)) throw new Refused(407, "proxy authentication required");
+    if (!session || !password || !/^([0-9a-f]{24}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/.test(session)) throw new Refused(407, "proxy authentication required");
     const expected = createHmac("sha256", this.#c.key).update("egress:" + session).digest();
     const given = Buffer.from(password, "hex");
     if (given.length !== expected.length || !timingSafeEqual(given, expected)) throw new Refused(407, "proxy authentication failed");

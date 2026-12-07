@@ -132,4 +132,7 @@ test("egress proxy: authenticates sessions, checks resolved addresses, prefers I
   assert.equal(await connectVia(`${session}:wrong`, `good.test:${port}`), "407");
   assert.equal(await connectVia(`${session}:${egressPassword(key, session)}`, `evil.test:${port}`), "403");
   assert.equal(await connectVia(`${session}:${egressPassword(key, session)}`, `good.test:${port}`), "200+body");
+  const uuidSession = "0f8fad5b-d9cb-469f-a165-70867728950e";
+  assert.equal(await connectVia(`${uuidSession}:${egressPassword(key, uuidSession)}`, `good.test:${port}`), "200+body");
+  assert.equal(await connectVia(`${uuidSession}:${egressPassword(key, session)}`, `good.test:${port}`), "407");
 });

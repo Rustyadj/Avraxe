@@ -29,6 +29,10 @@ x-app: &app
     # Execution infrastructure (docs/EXECUTION_INFRA_API.md), consumed through src/sandbox/client.ts.
     AVRAXE_SANDBOX_URL: http://sandbox-broker:8700
     AVRAXE_SANDBOX_TOKEN_FILE: /run/secrets/sandbox_token
+    # workspace.file.verify grants (docs/PHASE4_RESULTS.md); empty disables the capability.
+    AVRAXE_WORKSPACE_READ_GRANTS: ${AVRAXE_WORKSPACE_READ_GRANTS:-}
+    # http.health targets (docs/OPERATOR_KERNEL.md); empty disables the capability.
+    AVRAXE_HEALTH_TARGETS: ${AVRAXE_HEALTH_TARGETS:-}
   secrets: [database_url, model_key, embedding_key, sandbox_token]
   networks: [data, egress, sandbox]
   depends_on:

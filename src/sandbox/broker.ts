@@ -1,4 +1,4 @@
-import { createHmac, createHash, randomBytes, timingSafeEqual } from "node:crypto";
+import { createHmac, createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { appendFile, mkdir, readdir, readFile, unlink } from "node:fs/promises";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { posix } from "node:path";
@@ -229,7 +229,8 @@ export class Broker {
     const existingVolume = await this.#c.docker.inspectVolume(volume);
     if (existingVolume.Labels?.[`${LABEL}.tenant`] !== tenantId) throw denied("workspace volume belongs to another tenant");
 
-    const id = randomBytes(12).toString("hex");
+    // Session ids are UUIDs, like every other Avraxe id (the kernel validates them as such).
+    const id = randomUUID();
     const now = Date.now();
     const expiresAt = now + ttl * 1000;
     const env = ["HOME=/workspace", "LANG=C.UTF-8", `AVRAXE_SESSION=${id}`];

@@ -4,7 +4,8 @@ The contract between the execution kernel (`src/operations`, owned by the kernel
 and the isolated execution environments (`src/sandbox`, owned by infrastructure). The
 kernel decides *what* to run and verifies results. The sandbox broker decides *how*
 it runs: isolation, limits, network, credentials and audit. Neither re-implements the
-other. A capability that needs a shell, files or a browser calls the broker through
+other. The kernel's `workspace.file.verify` (src/operations/workspace.ts) is the first
+capability on this contract. A capability that needs a shell, files or a browser calls the broker through
 `src/sandbox/client.ts`; it never talks to Docker.
 
 ## Topology
@@ -49,7 +50,7 @@ from model output or request bodies.
 | `profiles(tenantId?)` | `GET /v1/profiles` | `shell`, `browser`; with a tenant, whether each is permitted. |
 | `limits(tenantId)` | `GET /v1/limits` | The tenant's effective policy. |
 | `openSession({tenantId, agentId, workspace?, profile?, network?, memoryMb?, cpus?, pids?, ttlSeconds?, reuse?})` | `POST /v1/sessions` | With `reuse: true`, an idle session for the same tenant, agent, workspace, profile and network is returned instead of a new one. |
-| `listSessions(tenantId)` / `getSession` / `closeSession` | `GET`/`DELETE /v1/sessions[/:id]` | Another tenant's session is `404`, indistinguishable from absent. |
+| `listSessions(tenantId)` / `getSession` / `closeSession` | `GET`/`DELETE /v1/sessions[/:id]` | Session ids are UUIDs. Another tenant's session is `404`, indistinguishable from absent. |
 | `exec(tenantId, sessionId, {argv, cwd?, env?, secrets?, timeoutMs?, maxOutputBytes?}, signal?)` | `POST /v1/sessions/:id/exec` | `argv` only, no shell parsing. Killed at `timeoutMs` (`timedOut`, exit 137). Output capped (`stdoutTruncated`). `secrets` are names injected as env vars for this exec only and redacted from its output. |
 | `writeFile` / `readFile` | `PUT`/`GET /v1/sessions/:id/files` | Paths are relative to `/workspace`; `..` escapes are refused. Size limit `maxFileBytes`. |
 
