@@ -3,9 +3,9 @@
 // Transport: the device connects out (HTTPS long-poll) and holds no listening port.
 // Commands live in Postgres, so any API replica can queue, deliver or finish them and a
 // replica restart loses nothing. Every device request is signed with the device's
-// Ed25519 key over method, path, a strictly increasing timestamp and the body hash;
-// the timestamp is checked against the device row atomically, so a captured request
-// cannot be replayed on any replica. Contract: docs/DESKTOP_CONNECTORS.md.
+// Ed25519 key over method, path, a timestamp and the body hash; each timestamp is
+// accepted once per device (a unique key in Postgres), so a captured request cannot be
+// replayed on any replica, while concurrent requests from one device still succeed. Contract: docs/DESKTOP_CONNECTORS.md.
 import { createHash, createPublicKey, randomBytes, verify } from "node:crypto";
 import type { Db, Queryable } from "../db/pool.ts";
 import { withTransaction } from "../db/pool.ts";
@@ -303,7 +303,7 @@ export interface LinkedDevice { id: string; tenantId: string; status: Device["st
 
 /**
  * Authenticate one device request. Rejects unknown devices, bad signatures, clocks
- * outside ±2 min, and any timestamp not greater than the last one accepted (replay).
+ * outside ±2 min, and a timestamp already accepted for this device (replay).
  * A revoked device gets 410 with terminate: true.
  */
 export async function authenticateDevice(db: Db, headers: Record<string, string | string[] | undefined>, method: string, path: string, body: Buffer): Promise<LinkedDevice> {
@@ -323,9 +323,11 @@ export async function authenticateDevice(db: Db, headers: Record<string, string 
   try { valid = verify(null, Buffer.from(signingPayload(method, path, ts, body)), key, Buffer.from(sig, "base64")); } catch { valid = false; }
   if (!valid) throw unauthorized("Bad signature");
   if (d.status === "revoked") throw new AppError(410, "DEVICE_REVOKED", "Device was revoked by its owner", { terminate: true });
-  const advanced = await db.query(
-    "UPDATE devices SET last_signed_at = $2, last_seen_at = clock_timestamp() WHERE id = $1 AND last_signed_at < $2", [id, t]);
-  if (!advanced.rowCount) throw unauthorized("Timestamp not newer than the last accepted request", "DEVICE_REPLAY");
+  // Each (device, timestamp) is accepted once; the skew window bounds how long that must be remembered.
+  const fresh = await db.query("INSERT INTO device_request_nonces (device_id, ts) VALUES ($1, $2) ON CONFLICT DO NOTHING", [id, t]);
+  if (!fresh.rowCount) throw unauthorized("This signed request was already used", "DEVICE_REPLAY");
+  await db.query("DELETE FROM device_request_nonces WHERE device_id = $1 AND ts < $2", [id, Date.now() - 2 * CLOCK_SKEW_MS]);
+  await db.query("UPDATE devices SET last_seen_at = clock_timestamp() WHERE id = $1", [id]);
   return { id: d.id, tenantId: d.tenant_id, status: d.status, grants: d.grants };
 }
 

@@ -31,7 +31,6 @@ CREATE TABLE devices (
   status text NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'paused', 'revoked')),
   connector_version text NOT NULL DEFAULT '',
   last_seen_at timestamptz,
-  last_signed_at bigint NOT NULL DEFAULT 0,
   enrolled_by uuid NOT NULL REFERENCES principals(id),
   created_at timestamptz NOT NULL DEFAULT clock_timestamp(),
   revoked_at timestamptz,
@@ -71,3 +70,12 @@ CREATE TABLE device_audit (
   FOREIGN KEY (tenant_id, device_id) REFERENCES devices(tenant_id, id)
 );
 CREATE INDEX device_audit_device ON device_audit (device_id, at DESC);
+
+-- Replay protection: each signed timestamp is accepted once per device. Timestamps are
+-- only valid within ±2 minutes, so rows older than that are deleted as new ones arrive.
+-- (A strictly increasing rule would reject a device's legitimately concurrent requests.)
+CREATE TABLE device_request_nonces (
+  device_id uuid NOT NULL REFERENCES devices(id) ON DELETE CASCADE,
+  ts bigint NOT NULL,
+  PRIMARY KEY (device_id, ts)
+);

@@ -10,7 +10,7 @@
 //   * Outbound only: HTTPS long-poll to the server; nothing listens on this machine
 //     (except Chromium's DevTools port on 127.0.0.1 while browser.* actions are in use).
 //   * Identity: an Ed25519 key generated here; the private key never leaves this machine.
-//     Every request is signed (method, path, increasing timestamp, body hash).
+//     Every request is signed (method, path, unique timestamp, body hash).
 //   * Grants: the server checks its grants before queuing; this connector checks its local
 //     grants before running anything. Either side can withdraw.
 //   * Owner stop: `disconnect` (or creating the DISABLED file) stops it immediately and keeps

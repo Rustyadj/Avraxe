@@ -146,6 +146,11 @@ test("signed link: bad signature, replay and clock skew are refused", async () =
     "x-avraxe-timestamp": String(t + 3), "x-avraxe-signature": sign(null, Buffer.from(signingPayload("POST", p, String(t + 3), body)), privateKey).toString("base64") },
     body: JSON.stringify({ waitMs: 1 }) });
   assert.equal(tampered.status, 401, "signature bound to body");
+  // Out of order is not a replay: a device's concurrent requests may arrive in any order.
+  const later = Date.now() + 50, earlier = later - 10;
+  assert.equal((await send(later, body)).status, 200);
+  assert.equal((await send(earlier, body)).status, 200, "an older but unused timestamp is accepted");
+  assert.equal((await send(earlier, body)).status, 401, "but only once");
   const skew = await send(Date.now() - 10 * 60_000, body);
   assert.equal(((await skew.json()) as any).code, "DEVICE_CLOCK_SKEW");
   assert.equal((await fetch(base + p, { method: "POST", headers: { "content-type": "application/json" }, body })).status, 401, "unsigned");
