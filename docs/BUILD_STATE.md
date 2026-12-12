@@ -330,3 +330,13 @@ grep's "no match" became the script's exit status 1, and the step failed without
 Reproduced (`AVRAXE_PROJECT=avraxe-repro scripts/diagnose.sh` → exit 1), fixed (→ exit 0,
 "none in the last 24h"). The CI step now names which half failed and counts leaked lines
 instead of echoing them.
+## Desktop connectors (2026-12-12)
+
+Contract and status: [DESKTOP_CONNECTORS.md](DESKTOP_CONNECTORS.md). Migration 014 (013 is
+reserved by Codex's draft #16; migrations apply by version, so order of merge does not matter).
+- `npm test`: 82/82 (77 existing + 5 device tests, real connector process vs. API + Postgres).
+- `test/e2e/desktop/acceptance.ts` on a **simulated** desktop (Xvfb in Docker): 17/17.
+- Windows: PowerShell scripts and installer parse (pwsh), C# interop compiles. **Not executed on Windows.**
+- Linux installer: enrol + run + disconnect as a non-root user in a clean container.
+- Not verified: a physical device, Wayland, a real login session; remote devices need the
+  public HTTPS route (owner decision: domain/DNS).

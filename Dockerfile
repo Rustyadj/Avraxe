@@ -21,6 +21,7 @@ COPY --from=deps /app/node_modules ./node_modules
 COPY package.json ./
 COPY src ./src
 COPY public ./public
+COPY connector ./connector
 # A dedicated uid/gid that matches no account on the host, so the secret files
 # deploy.sh gives this uid can be read by the containers and by no host user.
 # Application files stay root-owned and the container filesystem is read-only.
