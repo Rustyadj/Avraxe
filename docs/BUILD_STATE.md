@@ -283,6 +283,7 @@ existed; rolling deploys dropped ~0.25 % of requests until drain-before-close.
 2. **Off-site destination** for backups: a second disk/mount (free) or a cloud remote (may cost money; not activated).
 3. **Owner backup certificate** in `config/backup-recipients/` so backups can be decrypted without this server.
 4. **gVisor** (`runsc`) for stronger sandbox isolation: requires installing a runtime and reloading Docker's configuration on the shared host.
+   Prepared: `scripts/gvisor.sh` (status / install / verify / enable / disable / remove). Binaries are sha512-verified, the runtime is registered with `systemctl reload docker` (SIGHUP, no container restart), only the broker is recreated, and `disable` is the rollback. Every mutating step requires `AVRAXE_OWNER_APPROVED=1`. **Not run.**
 5. **Sandbox grants**: which tenants get `egress`, `browser`, or tool credentials (default: none).
 
 ## Phase 5
