@@ -20,6 +20,7 @@ import { assignOperation, enqueueOperation, operationDetails, operationSchedules
 import type { CapabilityRegistry } from "../operations/registry.ts";
 import type { RuntimeRegistry } from "../runtimes/runtime.ts";
 import { instant, object, text, uuid } from "../validate.ts";
+import { deviceRoutes, handleDeviceLink } from "../devices/http.ts";
 
 export interface AppDeps {
   db: Db;
@@ -49,6 +50,12 @@ const TYPES: Record<string, string> = {
   "index.html": "text/html; charset=utf-8",
   "app.js": "text/javascript; charset=utf-8",
   "style.css": "text/css; charset=utf-8",
+};
+
+const CONNECTOR_FILES: Record<string, { file: string; type: string }> = {
+  "/connector/avraxe-connector.mjs": { file: "avraxe-connector.mjs", type: "text/javascript; charset=utf-8" },
+  "/connector/install-linux.sh": { file: "install-linux.sh", type: "text/x-shellscript; charset=utf-8" },
+  "/connector/install-windows.ps1": { file: "install-windows.ps1", type: "text/plain; charset=utf-8" },
 };
 
 type Handler = (ctx: Context) => Promise<{ status: number; body: unknown }>;
@@ -108,6 +115,7 @@ export function createApp(deps: AppDeps): Server {
   }
 
   const routes: Route[] = [
+    ...(deviceRoutes(db) as Route[]),
     { method: "GET", pattern: /^\/api\/me$/, handler: async ({ principal }) => ok(principal) },
     { method: "GET", pattern: /^\/api\/agents$/, handler: async ({ principal }) => ok(await listAgents(db, principal)) },
     { method: "POST", pattern: /^\/api\/agents$/, handler: async ({ principal, body }) => ok(await createAgent(db, principal, await body()), 201) },
@@ -276,7 +284,16 @@ export function createApp(deps: AppDeps): Server {
       });
       return res.end(await readFile(new URL(`../../public/${file}`, import.meta.url)));
     }
+    // Desktop connector downloads (public code, no secrets): the program and its installers.
+    const download = method === "GET" ? CONNECTOR_FILES[url.pathname] : undefined;
+    if (download) {
+      res.writeHead(200, { ...SECURITY_HEADERS, "Content-Type": download.type, "Content-Disposition": `attachment; filename="${download.file}"` });
+      return res.end(await readFile(new URL(`../../connector/${download.file}`, import.meta.url)));
+    }
     if (!url.pathname.startsWith("/api/")) throw notFound("Route");
+    // Desktop connectors authenticate by device signature, not bearer token.
+    const linked = await handleDeviceLink(db, req, url.pathname, method, () => res.destroyed || req.socket.destroyed);
+    if (linked) return send(res, linked.status, linked.body, requestId);
 
     const candidates = routes.filter((r) => r.pattern.test(url.pathname));
     const route = candidates.find((r) => r.method === method);

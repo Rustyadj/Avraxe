@@ -8,6 +8,11 @@ other. The kernel's `workspace.file.verify` (src/operations/workspace.ts) is the
 capability on this contract. A capability that needs a shell, files or a browser calls the broker through
 `src/sandbox/client.ts`; it never talks to Docker.
 
+## Desktop connectors
+
+Operating owner-enrolled Windows/Linux computers (outbound signed link, grants, audit,
+emergency revoke) is specified in [DESKTOP_CONNECTORS.md](DESKTOP_CONNECTORS.md) (contract `avraxe-device-v1`).
+
 ## Topology
 
 ```

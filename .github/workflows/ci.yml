@@ -3,6 +3,36 @@ on: [push, pull_request]
 permissions:
   contents: read
 jobs:
+  desktop:
+    # Desktop connector acceptance on a simulated desktop (Xvfb in Docker), plus a parse
+    # check of every PowerShell script the Windows backend and installer use.
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: pgvector/pgvector:0.8.0-pg16
+        env:
+          POSTGRES_PASSWORD: avraxe_ci
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s --health-timeout 5s --health-retries 20
+    env:
+      AVRAXE_TEST_DATABASE_URL: postgresql://postgres:avraxe_ci@127.0.0.1:5432/postgres
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+      - run: npm ci
+      - run: docker build -q -t avraxe-desktop-e2e:1 test/e2e/desktop
+      - run: node --experimental-strip-types test/e2e/desktop/acceptance.ts
+      - name: Windows scripts parse
+        run: |
+          mkdir -p "$RUNNER_TEMP/ps"
+          node -e 'import("./connector/avraxe-connector.mjs").then(m => { const fs = require("fs"); for (const [k, v] of Object.entries(m.windowsScriptSamples())) fs.writeFileSync(process.argv[1] + "/" + k + ".ps1", v) })' "$RUNNER_TEMP/ps"
+          cp connector/install-windows.ps1 "$RUNNER_TEMP/ps/"
+          pwsh -NoProfile -Command '$bad = 0; Get-ChildItem $env:RUNNER_TEMP/ps/*.ps1 | ForEach-Object { $e = $null; $t = $null; [void][System.Management.Automation.Language.Parser]::ParseFile($_.FullName, [ref]$t, [ref]$e); if ($e.Count) { $bad++; "FAIL $($_.Name): $($e.Message)" } else { "ok $($_.Name)" } }; exit $bad'
   test:
     runs-on: ubuntu-latest
     services:
