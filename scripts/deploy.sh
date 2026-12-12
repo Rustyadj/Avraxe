@@ -77,16 +77,17 @@ for uid in "$APP_UID" 10002; do
     die "host account '$(getent passwd "$uid" | cut -d: -f1)' has uid $uid; Avraxe's container uids must match no host account"
   fi
 done
-docker build -q -t avraxe-sandbox-shell:1 -f deploy/sandbox/shell.Dockerfile deploy/sandbox >/dev/null
+build_sandbox_profile shell
 # Optional profiles: built when asked for, and rebuilt whenever already installed so they
 # keep the current supervisor (agentd) and base-image fixes.
 for profile in browser agents; do
   flag="AVRAXE_SANDBOX_${profile^^}"
   if [[ "${!flag:-0}" == 1 ]] || docker image inspect "avraxe-sandbox-$profile:1" >/dev/null 2>&1; then
     log "building sandbox profile $profile"
-    docker build -q -t "avraxe-sandbox-$profile:1" -f "deploy/sandbox/$profile.Dockerfile" deploy/sandbox >/dev/null
+    build_sandbox_profile "$profile"
   fi
 done
+record_sandbox_profiles
 
 # Host-editable, non-secret configuration. The sandbox policy starts as the
 # repository default (shell only, no network, no tool secrets); edit it, then
@@ -159,6 +160,9 @@ keep="$(printf '%s\n' "$AVRAXE_IMAGE_TAG" "$previous" | grep -v '^$' | sort -u)"
 old_tags="$(docker images avraxe-os --format '{{.CreatedAt}}\t{{.Tag}}' | sort -r | cut -f2 \
   | { grep -E '^[0-9a-f]{7,40}(-dirty)?$' || true; } | { grep -vxF "$keep" || true; } | tail -n +2)"
 for old in $old_tags; do docker rmi "avraxe-os:$old" >/dev/null 2>&1 || true; done
+# Pin what must survive host-wide image pruning: sandbox images, current and previous release.
+# shellcheck disable=SC2086 # one tag per word
+pin_images $keep
 
 if [[ -z "$DOMAIN" ]]; then
   log "AVRAXE_DOMAIN not set: no public route installed (loopback only)"

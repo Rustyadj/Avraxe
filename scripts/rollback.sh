@@ -49,4 +49,5 @@ fi
 AVRAXE_IMAGE_TAG="$target" compose up -d --no-deps sandbox-egress sandbox-broker
 if ! { roll "$target" && wait_ready 60; }; then die "release $target did not become ready"; fi
 record_state "$target" "$current"
+pin_images "$target" "$current"
 log "release $target is serving on 127.0.0.1:$HOST_PORT${current:+ (was $current)}"

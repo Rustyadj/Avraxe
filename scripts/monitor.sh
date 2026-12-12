@@ -83,6 +83,29 @@ else add tasks-stuck warn "unknown"; fi
 conns="$(psql_q "SELECT count(*) || '/' || current_setting('max_connections') FROM pg_stat_activity")"
 add db-connections ok "${conns:-unknown}"
 
+# 4a. Sandbox images and release pins. An installed profile whose image is gone (e.g.
+# removed by host-wide pruning) is rebuilt from this checkout, which is the deployed
+# release; one build at a time, at low priority. Pins are refreshed every run.
+if [[ -n "$deployed_tag" && "$HEAL" == 1 ]]; then
+  profiles="$(cat "$STATE_DIR/sandbox_profiles" 2>/dev/null || echo shell)"
+  missing=()
+  for p in $profiles; do docker image inspect "avraxe-sandbox-$p:1" >/dev/null 2>&1 || missing+=("$p"); done
+  if ((${#missing[@]})); then
+    exec 9>"$STATUS_DIR/$PROJECT-image-build.lock"
+    if flock -n 9; then
+      for p in "${missing[@]}"; do
+        if build_sandbox_profile "$p"; then healed+=("rebuilt sandbox image $p"); else add "image:sandbox-$p" crit "missing; rebuild failed"; fi
+      done
+    else add sandbox-images warn "rebuild in progress: ${missing[*]}"; fi
+    exec 9>&-
+  else add sandbox-images ok "$(paste -sd" " <<<"$profiles")"; fi
+  pin_images "$deployed_tag" "$(cat "$STATE_DIR/previous_tag" 2>/dev/null || true)"
+  prev="$(cat "$STATE_DIR/previous_tag" 2>/dev/null || true)"
+  if [[ -n "$prev" ]] && ! docker image inspect "avraxe-os:$prev" >/dev/null 2>&1; then
+    add rollback-image warn "avraxe-os:$prev missing: rollback needs it rebuilt"
+  fi
+fi
+
 # 4. Sandbox broker (from inside its network: the broker has no published port).
 if compose exec -T sandbox-broker node -e "fetch('http://127.0.0.1:8700/healthz').then(r=>r.json()).then(j=>{console.log(JSON.stringify(j));process.exit(j.ok?0:1)},()=>process.exit(1))" >/dev/null 2>&1
 then add sandbox-broker ok healthy; else add sandbox-broker crit "broker health check failed"; fi
