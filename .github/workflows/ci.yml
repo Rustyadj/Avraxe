@@ -121,7 +121,10 @@ jobs:
           curl -fsS http://127.0.0.1:3100/readyz && curl -fsS http://127.0.0.1:3101/readyz
       - name: Diagnostics never print credentials
         run: |
-          sudo --preserve-env=AVRAXE_PROJECT,AVRAXE_HOST_PORT scripts/diagnose.sh > "$RUNNER_TEMP/diag.txt"
-          ! grep -F -f <(sudo cat secrets/postgres_password secrets/sandbox_token secrets/egress_key) "$RUNNER_TEMP/diag.txt"
+          sudo --preserve-env=AVRAXE_PROJECT,AVRAXE_HOST_PORT scripts/diagnose.sh > "$RUNNER_TEMP/diag.txt" \
+            || { echo "::error::diagnose.sh exited $?"; exit 1; }
+          # Count only: a leaked credential must not be echoed into the CI log.
+          leaks="$(grep -cF -f <(sudo cat secrets/postgres_password secrets/sandbox_token secrets/egress_key) "$RUNNER_TEMP/diag.txt" || true)"
+          [ "$leaks" = 0 ] || { echo "::error::diagnostics contain a credential on $leaks line(s)"; exit 1; }
       - if: failure()
         run: sudo docker compose -p "$AVRAXE_PROJECT" logs --tail 50

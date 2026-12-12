@@ -88,3 +88,55 @@ record_state() {
   if [[ -n "${2:-}" && "$2" != "$1" ]]; then printf '%s\n' "$2" > "$STATE_DIR/previous_tag"; fi
   printf '%s\n' "$1" > "$STATE_DIR/current_tag"
 }
+
+# Image retention. Host-wide cleanup jobs (e.g. a daily `docker image prune -a`)
+# delete every image no container references. The sandbox images run only on demand
+# and the previous release image only on rollback, so without a reference they are
+# removed and the broker turns unhealthy, off-site snapshots fail and rollback has no
+# image to return to. A created-but-never-started container per image is the reference:
+# `docker image prune -a` never removes an image a container (running or not) uses.
+# Pins carry no Compose or broker labels, so neither Compose nor the broker adopts them.
+SANDBOX_PROFILES=(shell browser agents)
+pin_name() { printf '%s-pin-%s' "$PROJECT" "$1"; }
+
+# pin_image <pin-suffix> <image>: (re)create the pin so it references the image's current id.
+pin_image() {
+  local name want have
+  name="$(pin_name "$1")"
+  want="$(docker image inspect -f '{{.Id}}' "$2" 2>/dev/null)" || return 1
+  have="$(docker inspect -f '{{.Image}}' "$name" 2>/dev/null || true)"
+  [[ "$have" == "$want" ]] && return 0
+  docker rm -f "$name" >/dev/null 2>&1 || true
+  docker create --name "$name" --label "avraxe.pin=$PROJECT" --network none \
+    --entrypoint /bin/true "$2" >/dev/null
+}
+
+# pin_images [<tag>...]: pin each installed sandbox profile and the given app release tags;
+# drop pins of app releases not listed (so deploy.sh's pruning of old releases still works).
+pin_images() {
+  local p t keep=" " c
+  for p in "${SANDBOX_PROFILES[@]}"; do
+    docker image inspect "avraxe-sandbox-$p:1" >/dev/null 2>&1 && pin_image "sandbox-$p" "avraxe-sandbox-$p:1"
+  done
+  for t in "$@"; do
+    [[ -n "$t" ]] || continue
+    pin_image "release-$t" "avraxe-os:$t" && keep+="$(pin_name "release-$t") "
+  done
+  for c in $(docker ps -a --filter "label=avraxe.pin=$PROJECT" --format '{{.Names}}'); do
+    [[ "$c" == "$(pin_name release-)"* && "$keep" != *" $c "* ]] && docker rm -f "$c" >/dev/null 2>&1
+  done
+  return 0
+}
+
+# Installed sandbox profiles are recorded so a missing image can be told apart from a
+# profile that was never installed.
+record_sandbox_profiles() {
+  local p out=()
+  for p in "${SANDBOX_PROFILES[@]}"; do docker image inspect "avraxe-sandbox-$p:1" >/dev/null 2>&1 && out+=("$p"); done
+  mkdir -p "$STATE_DIR" && printf '%s\n' "${out[@]}" > "$STATE_DIR/sandbox_profiles"
+}
+
+# build_sandbox_profile <profile>: build from this checkout's deploy/sandbox, at low priority.
+build_sandbox_profile() {
+  nice -n 10 docker build -q -t "avraxe-sandbox-$1:1" -f "deploy/sandbox/$1.Dockerfile" deploy/sandbox >/dev/null
+}

@@ -297,3 +297,36 @@ See [Phase 6 live operations and evaluation](PHASE6_RESULTS.md) for published-br
 ## Phase 8
 
 See [Phase 8 agent command and memory evaluation](PHASE8_RESULTS.md) for the durable objective protocol, native handoff, migration and deployment coordination, and matched and expanded memory benchmarks.
+
+## Incident 2026-12-12: sandbox images pruned; CI credential-check flake
+
+**Production outage (execution only, API unaffected).** The host's daily
+`docker image prune -af --filter until=24h` cron removes every image no container
+references. The sandbox images run only on demand, so they were deleted (~2026-12-08):
+broker `/healthz` reported no available profile, the monitor restarted the broker every
+~3 minutes, and nightly `offsite.sh snapshot` failed (it uses `avraxe-sandbox-shell:1`).
+The previous release image `avraxe-os:37e39f1` was removed too, so `rollback.sh` would
+have refused ("image … is not on this host").
+
+Recovery (2026-12-12 07:10–07:19 UTC): rebuilt shell/browser/agents from the deployed
+tree, rebuilt `avraxe-os:37e39f1` from `git archive 37e39f1`, pinned all five images.
+Verified: broker healthy; `sandbox-smoke.mjs` in the prod app container 15/15; `offsite.sh`
+snapshotted 3 volumes and its restore drill passed (12 migrations).
+
+Fix (`scripts/lib.sh` `pin_images`): a created, never-started container
+(`<project>-pin-<image>`, label `avraxe.pin`, no network, no Compose/broker labels) per
+installed sandbox profile and for the current and previous release. `deploy.sh` and
+`rollback.sh` refresh pins; stale release pins are dropped so release pruning still works.
+`monitor.sh` rebuilds a missing installed profile (recorded in `.deploy/sandbox_profiles`;
+flock, nice) and warns when the rollback image is missing.
+Verified: a pinned labelled test image survived `docker image prune -af --filter label=…`
+and was removed once unpinned; the monitor block rebuilt a missing profile on run 1 and
+reported ok on run 2; shellcheck clean.
+
+**CI flake ("Diagnostics never print credentials", failed on #15 and #16, passed on rerun).**
+Not a leak: `diagnose.sh` runs with `pipefail` and ended with
+`compose logs | grep -E 'error|warn…' | tail`; on a stack that logged no warning or error,
+grep's "no match" became the script's exit status 1, and the step failed without output.
+Reproduced (`AVRAXE_PROJECT=avraxe-repro scripts/diagnose.sh` → exit 1), fixed (→ exit 0,
+"none in the last 24h"). The CI step now names which half failed and counts leaked lines
+instead of echoing them.

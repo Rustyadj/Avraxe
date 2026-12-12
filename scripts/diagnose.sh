@@ -42,7 +42,11 @@ section() { printf '\n===== %s =====\n' "$*"; }
   section "timers"
   systemctl list-timers 'avraxe-*' --no-pager 2>/dev/null || echo "systemd timers not installed"
   section "traefik route"
-  find / -maxdepth 4 -path '*/dynamic/avraxe.yml' 2>/dev/null | head -n1 | xargs -r grep -E 'rule|url'
+  route="$(find / -maxdepth 4 -path '*/dynamic/avraxe.yml' 2>/dev/null | head -n1)"
+  if [[ -n "$route" ]]; then grep -E 'rule|url' "$route" || echo "no rule in $route"; else echo "no route installed"; fi
   section "recent logs (errors and warnings)"
-  compose logs --no-log-prefix --since 24h 2>/dev/null | grep -E '"level":"(error|warn)"|Error|ERROR|FATAL' | tail -n 60
+  # A quiet stack has no matching lines: grep's "no match" must not become the report's
+  # exit status (it made CI's credential check fail intermittently, with no output).
+  recent="$(compose logs --no-log-prefix --since 24h 2>/dev/null | { grep -E '"level":"(error|warn)"|Error|ERROR|FATAL' || true; } | tail -n 60)"
+  printf '%s\n' "${recent:-none in the last 24h}"
 } 2>&1 | redact
