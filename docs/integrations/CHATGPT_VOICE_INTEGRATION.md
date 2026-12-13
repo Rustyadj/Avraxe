@@ -114,8 +114,13 @@ cat > /etc/avraxe-native-bridge.env <<'ENV'                              # once
 AVRAXE_NATIVE_BRIDGE_HOST=172.16.4.1
 AVRAXE_NATIVE_BRIDGE_PORT=8790
 AVRAXE_NATIVE_BRIDGE_PROGRAMS=claude,codex
-AVRAXE_NATIVE_BRIDGE_HERMES=[{"name":"nathan2","url":"http://127.0.0.1:8643/v1/chat/completions","envFile":"/docker/hermes-nathan2/data/.env"}]
+AVRAXE_NATIVE_BRIDGE_HERMES=[{"name":"nathan2","url":"http://127.0.0.1:8643/v1/chat/completions","envFile":"/run/credentials/avraxe-native-bridge.service/hermes-nathan2.env"}]
 ENV
+# The unit has no capabilities, so it cannot open a Hermes env file owned by the Hermes container user.
+# systemd hands each granted agent's file over as a credential instead:
+mkdir -p /etc/systemd/system/avraxe-native-bridge.service.d
+printf '[Service]\nLoadCredential=hermes-nathan2.env:/docker/hermes-nathan2/data/.env\n' \
+  > /etc/systemd/system/avraxe-native-bridge.service.d/hermes.conf
 systemctl daemon-reload && systemctl enable --now avraxe-native-bridge
 AVRAXE_DOMAIN=avraxe.srv1427612.hstgr.cloud AVRAXE_ROUTE_SCOPE=mcp scripts/deploy.sh
 ```
@@ -144,6 +149,43 @@ Roll back: `scripts/rollback.sh` (previous image; migration 023's tables are unu
    prompt the first time. Then: "Ask Claude Code what two plus two is." → "Switch to Codex and ask for a status
    report." → "Assign Codex a task to summarize today's activity." → "What's the status of that task?"
 
-## Status
+## Status (2026-12-13)
 
-See the table in `CHATGPT_VOICE_CHECKPOINT.md`, finalized at the end of the deploy.
+Production: `6bb7951` (PRs #35 and #36) on both API replicas and the worker; migration 023 applied; pre-deploy
+backup `/backups/avraxe-20261213T141532Z.dump`; previous release `9815dd4` kept for rollback.
+Gateway principal "ChatGPT voice gateway" (owner role); its token is only in
+`/opt/avraxe/secrets/chatgpt-gateway.json` (root, 0400). Agents: Avraxe Operator (codex, gpt-6.2-sol),
+Claude Code (claude, claude-opus-5-5), Hermes Nathan (hermes, nathan2).
+
+| # | Acceptance test | Result | Evidence (live, over public HTTPS with the official MCP client) |
+|---|---|---|---|
+| 1 | Discover agents | Verified | 24 tools; 3 available agents plus 2 disabled acceptance agents, shown as unavailable |
+| 2 | Agent status | Verified | Claude Code available |
+| 3 | Message a specific agent | Verified | durable chat task created for Claude Code |
+| 4 | Real agent response | Verified | Claude Code answered "391" to 17 × 23 |
+| 5 | Assign a task | Verified | task queued, ID returned immediately |
+| 6 | Task executes | Verified | completed by the worker through the bridge |
+| 7 | Result with honest status | Verified | "completed: not independently verified", never shown as verified |
+| 8 | Memory persists across sessions | Verified | stored in one MCP session, recalled in a new one |
+| 9 | Correction replaces stale fact | Verified | current recall returns only the corrected fact plus the kernel's correction-provenance record; history keeps the old version as not current |
+| 10 | Switch agents | Verified | switched to Codex (Avraxe Operator), then Hermes Nathan; each answered itself |
+| 11 | Agents collaborate | Verified | Claude Code and Hermes Nathan contributed; Claude Code synthesized both |
+| 12 | Tasks survive disconnect | Verified | both client sessions closed before completion; a new session read the result |
+| 13 | Unauthorized rejected | Verified | no token or bad token returns 401; `/`, `/api`, `/readyz` return 404 publicly |
+| 14 | No duplicate tasks | Verified | the same request returned the same task ID |
+| 15 | Restart keeps tasks | Verified | worker stopped, task queued, both API replicas and the worker restarted, then the task completed |
+| 16 | iPhone GPT-Live discovers the plugin | Awaiting owner | needs the Site and plugin in your ChatGPT account (steps above) |
+| 17 | Spoken instruction → real execution | Awaiting owner | same |
+| 18 | ChatGPT speaks the result | Awaiting owner | same |
+
+Also verified: Let's Encrypt certificate (valid to 2027-03-13); 2 MB body returns 413; no tokens in API, worker or
+bridge logs; bridge returns 401 without its key and refuses connections on the public address; every tool
+call is audited in `voice_audit`.
+
+Known limits:
+- IPv6 :443 is refused for every site on this host (Traefik binds IPv4 only). Clients use IPv4.
+- Unprompted spoken updates and per-agent voices are not supported by ChatGPT. Ask for status.
+- Hermes Lisa is not connected: it is Andrea's agent and needs the owner's go-ahead. Add it to
+  `AVRAXE_NATIVE_BRIDGE_HERMES` plus a `LoadCredential` line.
+- Bridge agents answer and plan without tools; changes to systems go through take-the-wheel operations.
+- Blocked by platform: custom MCP connectors on Plus, and public listing of a personal Site plugin.
