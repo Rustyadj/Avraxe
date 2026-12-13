@@ -4,7 +4,7 @@ import { testDatabase, tenant } from "./helpers.ts";
 import type { Db } from "../src/db/pool.ts";
 import { createAgent } from "../src/agents/agents.ts";
 import { correct, observe } from "../src/memory/memory.ts";
-import { backfillEmbeddings, recall } from "../src/memory/retrieval.ts";
+import { backfillEmbeddings, ensureVectorIndex, recall } from "../src/memory/retrieval.ts";
 import type { Embedder } from "../src/memory/embeddings.ts";
 import { assembleContext } from "../src/lib/neural-engine/context-assembly.ts";
 
@@ -161,4 +161,21 @@ test("semantic-first retrieval keeps vector candidates scoped to the authorized 
   const hits = await recall(db, principal, agent.id, "automobile", now, { profile: "semantic-first", embedder: conceptEmbedder, limit: 1 });
   assert.equal(hits.mode, "hybrid");
   assert.deepEqual(hits.results.map(({ memory }) => memory.id), [shared.id]);
+});
+
+test("the HNSW expression index serves approximate recall with the same scoping and results as the exact path", async () => {
+  const { principal } = await tenant(db);
+  const a = await createAgent(db, principal, { name: "A", role: "R" });
+  const b = await createAgent(db, principal, { name: "B", role: "R" });
+  const car = await observe(db, principal, a.id, { content: "The car is parked in bay four", source: "owner" });
+  await observe(db, principal, a.id, { content: "Apple harvest is in October", source: "owner" });
+  await observe(db, principal, b.id, { content: "Another agent's vehicle note", source: "owner" });
+  await backfillEmbeddings(db, conceptEmbedder);
+  await ensureVectorIndex(db, conceptEmbedder.model, 4);
+  const exact = await recall(db, principal, a.id, "where is the automobile", now, { embedder: conceptEmbedder });
+  const approx = await recall(db, principal, a.id, "where is the automobile", now, { embedder: conceptEmbedder, approximate: true });
+  assert.equal(approx.approximate, true);
+  assert.deepEqual(approx.results.map((r) => r.memory.id), exact.results.map((r) => r.memory.id));
+  assert.equal(approx.results[0]?.memory.id, car.id);
+  assert.ok(!approx.results.some((r) => r.memory.agent_id === b.id), "another agent's private memory stays out of the indexed path");
 });

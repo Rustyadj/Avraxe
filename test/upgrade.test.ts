@@ -188,7 +188,7 @@ test("Phase 9 cognitive migration preserves a populated database through 014 and
       clock_timestamp(), clock_timestamp(), $3) RETURNING id`, [principal.tenantId, agent.id, principal.principalId])).rows[0]!;
     await db.query("UPDATE memory_versions SET logical_id = id WHERE id = $1", [memory.id]);
     const pending = migrations.slice(last + 1).map(({ version }) => version);
-    assert.ok(pending.includes("015_cognitive_memory"));
+    assert.ok(pending.includes("016_cognitive_memory"));
     assert.deepEqual(await migrate(db), pending);
     assert.equal(await schemaIsCurrent(db), true);
     const row = (await db.query("SELECT content, epistemic, origin_trust, derivation, erased_at FROM memory_versions WHERE id = $1", [memory.id])).rows[0];
