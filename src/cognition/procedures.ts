@@ -7,7 +7,8 @@ import { requirePermission, requireTenantWide } from "../identity/principals.ts"
 import { getAgent } from "../agents/agents.ts";
 import { object, text, uuid } from "../validate.ts";
 import { insertMemory, trustOfRole } from "./store.ts";
-import { clip } from "./text.ts";
+import { scanSensitive } from "./guards.ts";
+import { clip, sha256 } from "./text.ts";
 
 /**
  * Evidence-linked procedural memory. A procedure is proposed by an agent or
@@ -132,6 +133,27 @@ export async function listProcedures(db: Db, principal: Principal, agentId: stri
        FROM procedures p WHERE p.tenant_id = $1 AND (p.agent_id = $2 OR (p.scope = 'organization' AND p.status = 'approved'))
       ORDER BY p.procedure_key, p.version DESC LIMIT 200`, [principal.tenantId, agentId]);
   return rows;
+}
+
+/** Portable, revision-addressed projection for a reviewed store or repository. */
+export async function exportProcedure(db: Db, principal: Principal, agentId: string, procedureId: string) {
+  await getAgent(db, principal, agentId);
+  const procedure = (await db.query(
+    `SELECT p.procedure_key,p.version,p.objective,p.preconditions,p.applicability,p.strategy,p.verification_method,
+            p.dependencies,p.failure_modes,p.evidence_task_ids
+       FROM procedures p JOIN memory_versions m ON m.tenant_id=p.tenant_id AND m.id=p.memory_id
+       LEFT JOIN memory_state s ON s.tenant_id=m.tenant_id AND s.logical_id=m.logical_id
+       WHERE p.tenant_id=$1 AND p.id=$2 AND (p.agent_id=$3 OR p.scope='organization')
+         AND p.status='approved' AND m.erased_at IS NULL AND s.archived_at IS NULL AND s.quarantined_at IS NULL`,
+    [principal.tenantId, procedureId, agentId])).rows[0];
+  if (!procedure) throw notFound("Approved procedure");
+  const { evidence_task_ids, ...revision } = procedure;
+  const traces = await verifyTraces(db, principal.tenantId, evidence_task_ids);
+  const content = JSON.stringify({ ...revision, evidence: traces
+    .sort((a, b) => a.evidenceId.localeCompare(b.evidenceId))
+    .map(({ evidenceId, capability, approach, verifier }) => ({ evidenceId, capability, approach, verifier })) });
+  if (scanSensitive(content).findings.length) throw conflict("Review sensitive content before exporting this procedure");
+  return { format: "avraxe-procedure-v1", revision: `sha256:${sha256(content)}`, content };
 }
 
 /**

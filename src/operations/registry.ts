@@ -45,6 +45,10 @@ export function describeFailure(failure: Failure) {
 
 function rawFailure(error: unknown): Failure {
   if (error instanceof OperationFailure) return error.failure;
+  if (error instanceof SandboxError && error.code === "SECRETS_UNAVAILABLE") return {
+    cause: "authorization", classification: "missing_credentials", code: error.code,
+    message: "The broker has no installed credential for the selected runtime",
+  };
   if (error instanceof SandboxError) return { cause: error.failureCause,
     code: /^[A-Z0-9_]{3,40}$/.test(error.code) ? error.code : "BROKER_FAILURE",
     message: "The sandbox broker could not complete the operation",

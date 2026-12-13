@@ -283,17 +283,18 @@ const visibleWhere = `tenant_id = $1 AND fact_namespace IN ($1, $2) AND ${ACTIVE
  * fail an observation. Returns how many rows were embedded.
  */
 export async function backfillEmbeddings(db: Db, embedder: Embedder, batch = 32): Promise<number> {
-  const { rows } = await db.query<{ id: string; content: string }>(
-    `SELECT id, content FROM memory_versions WHERE embedding IS NULL AND erased_at IS NULL ORDER BY recorded_from LIMIT $1`,
-    [batch],
+  const { rows } = await db.query<{ id: string; content: string; embedding_model: string | null }>(
+    `SELECT id, content, embedding_model FROM memory_versions WHERE erased_at IS NULL
+       AND (embedding IS NULL OR embedding_model IS DISTINCT FROM $2) ORDER BY recorded_from LIMIT $1`,
+    [batch, embedder.model],
   );
   if (rows.length === 0) return 0;
   const vectors = await embedder.embed(rows.map((r) => r.content));
   let written = 0;
   for (const [i, row] of rows.entries()) {
     const result = await db.query(
-      "UPDATE memory_versions SET embedding = $1::vector, embedding_model = $2 WHERE id = $3 AND embedding IS NULL AND erased_at IS NULL",
-      [toVectorLiteral(vectors[i]!), embedder.model, row.id],
+      "UPDATE memory_versions SET embedding = $1::vector, embedding_model = $2 WHERE id = $3 AND embedding_model IS NOT DISTINCT FROM $4 AND erased_at IS NULL",
+      [toVectorLiteral(vectors[i]!), embedder.model, row.id, row.embedding_model],
     );
     written += result.rowCount ?? 0;
   }

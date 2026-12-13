@@ -71,14 +71,18 @@ CREATE INDEX memory_state_agent ON memory_state (tenant_id, agent_id, strength);
 -- Provenance graph between versions. Content relations (derived_from,
 -- summarizes, pattern_of, lesson_from) carry source text and cascade erasure;
 -- link relations are removed with either endpoint.
+ALTER TABLE memory_versions ADD CONSTRAINT memory_versions_tenant_version UNIQUE (tenant_id,id);
+
 CREATE TABLE memory_dependencies (
   tenant_id   uuid NOT NULL REFERENCES tenants(id),
-  derived_id  uuid NOT NULL REFERENCES memory_versions(id),
-  source_id   uuid NOT NULL REFERENCES memory_versions(id),
+  derived_id  uuid NOT NULL,
+  source_id   uuid NOT NULL,
   relation    text NOT NULL CHECK (relation IN
     ('derived_from', 'summarizes', 'pattern_of', 'lesson_from', 'duplicate_of', 'supports', 'contradicts')),
   created_at  timestamptz NOT NULL DEFAULT clock_timestamp(),
   PRIMARY KEY (derived_id, source_id, relation),
+  FOREIGN KEY (tenant_id, derived_id) REFERENCES memory_versions(tenant_id,id),
+  FOREIGN KEY (tenant_id, source_id) REFERENCES memory_versions(tenant_id,id),
   CHECK (derived_id <> source_id)
 );
 CREATE INDEX memory_dependencies_source ON memory_dependencies (source_id);

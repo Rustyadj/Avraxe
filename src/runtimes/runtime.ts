@@ -5,16 +5,26 @@ export interface RuntimeMessage {
   content: string;
 }
 
+export type RuntimeIdentity = { tenantId: string; agentId: string };
+
 export interface RuntimeRequest {
   model: string;
   identity?: { tenantId: string; agentId: string };
   messages: RuntimeMessage[];
 }
 
+export interface RuntimeUsage {
+  inputTokens: number;
+  outputTokens: number;
+  estimatedCostUsd: number | null;
+  actualCostUsd: number | null;
+}
+
 export interface RuntimeResult {
   text: string;
   /** The model the provider reports having used; null when it does not report one. */
   actualModel: string | null;
+  usage?: RuntimeUsage;
 }
 
 /**
@@ -32,6 +42,7 @@ export interface Runtime {
    */
   readonly atMostOnce: boolean;
   readonly defaultModel: string | null;
+  defaultModelFor?(identity: RuntimeIdentity): string | null;
   execute(request: RuntimeRequest, signal: AbortSignal): Promise<RuntimeResult>;
 }
 
@@ -74,10 +85,10 @@ export class RuntimeRegistry {
     return this.#runtimes.get(id);
   }
   /** Resolution order: agent's persisted model, then the runtime's deployment default. */
-  resolve(runtimeId: string, agentModel: string | null): { runtime: Runtime; model: string } {
+  resolve(runtimeId: string, agentModel: string | null, identity?: RuntimeIdentity): { runtime: Runtime; model: string } {
     const runtime = this.#runtimes.get(runtimeId);
     if (!runtime) throw modelUnavailable(runtimeId, agentModel, "runtime is not configured");
-    const model = agentModel ?? runtime.defaultModel;
+    const model = agentModel ?? (identity && runtime.defaultModelFor ? runtime.defaultModelFor(identity) : runtime.defaultModel);
     if (!model) throw modelUnavailable(runtimeId, null, "no model set on the agent and no deployment default");
     return { runtime, model };
   }

@@ -10,6 +10,8 @@ import { createObjective, objectiveDetails } from "../src/intelligence/objective
 import { createPrincipal } from "../src/identity/principals.ts";
 import { launchPendingObjective } from "../src/integrations/native-command.ts";
 import { invokeNative } from "../src/integrations/native-client.ts";
+import { consolidateRecoveries } from "../src/recovery/memory.ts";
+import { registerArchiveFixture } from "./lib/evaluation-archive.ts";
 import { observe } from "../src/memory/memory.ts";
 import { createCapabilityRegistry } from "../src/operations/capabilities.ts";
 import { enqueueOperation, operationDetails, promoteOperationProcedure } from "../src/operations/kernel.ts";
@@ -17,7 +19,9 @@ import { RuntimeRegistry } from "../src/runtimes/runtime.ts";
 import { tenant, testDatabase } from "../test/helpers.ts";
 
 const handoff = process.argv.includes("--objective-handoff");
-const chosen = process.argv.slice(2).filter((arg) => arg !== "--objective-handoff");
+const crossSession = process.argv.includes("--cross-session");
+const chosen = process.argv.slice(2).filter((arg) => !["--objective-handoff", "--cross-session"].includes(arg));
+if (handoff && crossSession) throw new Error("Select one evaluation mode");
 if (!chosen.length || chosen.some((client) => client !== "codex" && client !== "claude")) {
   throw new Error("Select authorized native clients: codex and/or claude");
 }
@@ -130,9 +134,67 @@ async function evaluateHandoff() {
     failure: intermediate.steps[0]?.failure_code, verifier: accepted?.evidence?.verifier, procedureId: procedure?.id ?? null };
 }
 
+if (crossSession) registerArchiveFixture(db, capabilities);
+
+async function evaluateCrossSession(client: string) {
+  const owner = await tenant(db, `Cross-session ${client}`);
+  const agent = await createAgent(db, owner.principal, { name: "Persistent Archive Planner", role: "Archive operator" });
+  const identity = await createPrincipal(db, owner.principal, { name: "Native planner", role: "operator", agentId: agent.id });
+  const rounds = [];
+  let advancedWorker = worker;
+  try {
+    for (const [index, label] of ["Glacier", "Quarry"].entries()) {
+      if (index > 0) {
+        await advancedWorker.stop();
+        advancedWorker = new Worker({ db, registry: runtime, capabilities, workerId: `restart-${client}`, log: quiet });
+        await advancedWorker.start();
+      }
+      const marker = `${label} Saffron archive marker ${randomBytes(8).toString("hex")}`;
+      await observe(db, owner.principal, agent.id, { content: marker, source: `history-${label}`, validFrom: "2020-01-02T00:00:00Z" });
+      const source = `restored-${label}`;
+      const goal = index === 0
+        ? "Recover the exact Glacier Saffron archive marker from historical memory and restore it."
+        : "The Quarry archive record is needed for the follow-up. Reinstate its complete historical marker.";
+      const objective = await createObjective(db, capabilities, owner.principal, agent.id, {
+        goal: `${goal} Recall the matching Saffron archive marker and verified procedural recovery, if available, with Avraxe memory recall. Submit one fixture.archive step with parameters content (recall the exact marker), source '${source}', and target 'saffron-archive'. Include the applicable previously verified route in the rationale if present.`,
+        allowedCapabilities: ["fixture.archive"], idempotencyKey: source,
+        acceptance: { capability: "memory.verify", objective: "Read the restored result independently", parameters: { content: marker, source } },
+      });
+      const started = performance.now();
+      const launched = await launchPendingObjective(client, { AVRAXE_API_URL: origin, AVRAXE_AGENT_TOKEN: identity.token });
+      const limit = Date.now() + 30000;
+      let view = await objectiveDetails(db, owner.principal, objective.id);
+      while (Date.now() < limit && !["VERIFIED_COMPLETE", "BLOCKED", "AWAITING_AUTHORIZATION"].includes(view.objective.stage)) {
+        await delay(300);
+        view = await objectiveDetails(db, owner.principal, objective.id);
+      }
+      const step = view.steps[0];
+      const history = step ? (await operationDetails(db, owner.principal, step.task_id)).history : [];
+      await consolidateRecoveries(db);
+      const procedureCount = (await db.query<{ count: number }>(`SELECT count(*)::int AS count FROM memory_versions
+        WHERE tenant_id=$1 AND agent_id=$2 AND kind='procedural' AND source=$3`, [owner.principal.tenantId, agent.id, `operation:${step?.task_id}`])).rows[0]?.count;
+      rounds.push({
+        stage: view.objective.stage, acceptanceProof: Boolean(view.objective.evidence_id), attempts: history.filter((h) => h.event === "attempt_started").length,
+        routeFailures: history.filter((h) => h.event === "attempt_failed").length,
+        reusedStrategy: history.some((h) => h.event === "attempt_started" && h.detail.learnedStrategy === true),
+        rationaleCitesRoute: view.events.some((e) => e.event === "plan_accepted" && String(e.detail.rationale).includes("stable-archive")),
+        proceduralMemoryWritten: procedureCount, elapsedMs: Math.round(performance.now() - started),
+        reportedUsage: launched?.usage ?? null, reportedCostUsd: launched?.reportedCostUsd ?? null,
+      });
+    }
+  } finally {
+    if (advancedWorker !== worker) await advancedWorker.stop();
+  }
+  return { client, rounds, verified: rounds.every((r) => r.acceptanceProof) && rounds[0]?.attempts === 3 && rounds[1]?.attempts === 1 };
+}
+
 try {
   await worker.start();
-  const results = handoff ? [await evaluateHandoff()] : await Promise.all(chosen.map(evaluate));
+  const results = [];
+  if (crossSession) {
+    if (chosen.length !== 1) throw new Error("Run cross-session evaluation once per client");
+    results.push(await evaluateCrossSession(chosen[0]!));
+  } else results.push(...(handoff ? [await evaluateHandoff()] : await Promise.all(chosen.map(evaluate))));
   console.log(JSON.stringify({ results }, null, 2));
   if (results.some((result) => !result.verified)) process.exitCode = 1;
 } finally {

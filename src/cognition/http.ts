@@ -7,7 +7,7 @@ import { getAwareness, rebuildAwareness } from "./awareness.ts";
 import { archiveMemory, eraseMemory, listErasures, restoreMemory, ERASURE_LIMITS } from "./forgetting.ts";
 import { ingestionStatus, submitIngestion } from "./ingestion.ts";
 import { agentsMarkdown, contradictionsList, expandEvidence, explore, exportMemory, importMemory, provenance, reproduceSnapshot, resolveContradiction } from "./knowledge.ts";
-import { decideProcedure, listProcedures, memoryFeedback, proposeProcedure, valueReport } from "./procedures.ts";
+import { decideProcedure, exportProcedure, listProcedures, memoryFeedback, proposeProcedure, valueReport } from "./procedures.ts";
 import { runNow } from "./worker.ts";
 
 const ID = "([0-9a-fA-F-]{36})";
@@ -57,6 +57,8 @@ export function cognitionRoutes(db: Db): CognitionRoute[] {
       ok({ markdown: await agentsMarkdown(db, principal, params[0]!, query.get("project")) }) },
     { method: "GET", pattern: agentPath("memory/value"), handler: async ({ principal, params }) => ok(await valueReport(db, principal, params[0]!)) },
     { method: "GET", pattern: agentPath("procedures"), handler: async ({ principal, params }) => ok(await listProcedures(db, principal, params[0]!)) },
+    { method: "GET", pattern: agentPath(`procedures/${ID}/export`), handler: async ({ principal, params }) =>
+      ok(await exportProcedure(db, principal, params[0]!, params[1]!)) },
     { method: "POST", pattern: agentPath("procedures"), handler: async ({ principal, params, body }) =>
       ok(await proposeProcedure(db, principal, params[0]!, await body()), 201) },
     { method: "POST", pattern: new RegExp(`^/api/procedures/${ID}/decision$`), handler: async ({ principal, params, body }) =>

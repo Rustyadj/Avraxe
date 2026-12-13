@@ -26,7 +26,8 @@ export async function expandEvidence(db: Db, principal: Principal, agentId: stri
   const { rows } = await db.query(
     `SELECT d.relation, ${COGNITIVE_COLUMNS.split(", ").map((c) => "s." + c).join(", ")}, s.erased_at
        FROM memory_dependencies d JOIN memory_versions s ON s.id = d.source_id
-      WHERE d.derived_id = $1 AND s.tenant_id = $2 ORDER BY s.recorded_from LIMIT 200`, [m.id, principal.tenantId]);
+      WHERE d.derived_id = $1 AND s.tenant_id = $2 AND (s.agent_id=$3 OR s.scope='organization')
+      ORDER BY s.recorded_from LIMIT 200`, [m.id, principal.tenantId, agentId]);
   return { memory: m, evidence: rows };
 }
 
@@ -39,22 +40,25 @@ export async function provenance(db: Db, principal: Principal, agentId: string, 
   const { rows: chain } = await db.query(
     `WITH RECURSIVE up(id, depth, relation, via) AS (
        SELECT $1::uuid, 0, NULL::text, NULL::uuid
-       UNION SELECT d.source_id, up.depth + 1, d.relation, up.id FROM up JOIN memory_dependencies d ON d.derived_id = up.id WHERE up.depth < 6)
+       UNION SELECT d.source_id, up.depth + 1, d.relation, up.id FROM up
+         JOIN memory_dependencies d ON d.derived_id=up.id AND d.tenant_id=$2
+         JOIN memory_versions parent ON parent.id=d.source_id AND parent.tenant_id=$2
+         WHERE up.depth<6 AND (parent.agent_id=$3 OR parent.scope='organization'))
      SELECT up.depth, up.relation, up.via, v.id, v.logical_id, left(v.content, 300) AS content, v.kind, v.epistemic, v.origin_trust, v.derivation,
             v.source, v.recorded_from, v.verified_task_id, v.predecessor_id, v.erased_at
        FROM up JOIN memory_versions v ON v.id = up.id AND v.tenant_id = $2 ORDER BY up.depth, v.recorded_from LIMIT 300`,
-    [m.id, principal.tenantId]);
+    [m.id, principal.tenantId, agentId]);
   const ids = chain.map((c) => c.id);
   const ingestion = (await db.query(
     `SELECT id, source_kind, source_ref, origin_trust, status, created_at, processed_at FROM memory_ingestion
-      WHERE tenant_id = $1 AND memory_ids && $2::uuid[]`, [principal.tenantId, ids])).rows;
+      WHERE tenant_id = $1 AND memory_ids && $2::uuid[] AND ($3::uuid IS NULL OR agent_id=$3)`, [principal.tenantId, ids, principal.agentId ?? null])).rows;
   const tasks = [...new Set(chain.map((c) => c.verified_task_id).filter(Boolean)
     .concat(ingestion.map((i) => /^task:([0-9a-f-]{36})$/.exec(i.source_ref)?.[1]).filter(Boolean)))];
   const executions = tasks.length ? (await db.query(
     `SELECT t.id, t.kind, t.status, t.operation_stage, t.input#>>'{operation,capability}' AS capability, t.created_at, t.finished_at,
             e.approach, e.verifier, e.observed_at
        FROM tasks t LEFT JOIN operation_evidence e ON e.task_id = t.id AND e.id = t.verified_evidence_id
-      WHERE t.tenant_id = $1 AND t.id = ANY($2::uuid[])`, [principal.tenantId, tasks])).rows : [];
+      WHERE t.tenant_id = $1 AND t.id = ANY($2::uuid[]) AND ($3::uuid IS NULL OR t.agent_id=$3)`, [principal.tenantId, tasks, principal.agentId ?? null])).rows : [];
   const history = (await db.query(
     `SELECT id, recorded_from, recorded_to, valid_from, valid_to, predecessor_id, reason, erased_at FROM memory_versions
       WHERE tenant_id = $1 AND logical_id = $2 ORDER BY recorded_from`, [principal.tenantId, m.logical_id])).rows;
@@ -126,7 +130,7 @@ export async function importMemory(db: Db, principal: Principal, agentId: string
       const r = await enqueueIngestion(tx, principal.tenantId, {
         agentId, sourceKind: "agent_observation", sourceRef: `import:${String(item.id ?? sha256(content)).slice(0, 80)}`, originTrust: "external",
         payload: { content, kind: item.kind === "semantic" ? "semantic" : "episodic", importance: typeof item.importance === "number" ? item.importance : 0.3 },
-        dedupeKey: `import:${principal.principalId}:${sha256(content)}`, submittedBy: principal.principalId,
+        dedupeKey: `import:${agentId}:${principal.principalId}:${sha256(content)}`, submittedBy: principal.principalId,
       });
       if (r.created) queued++; else skipped++;
     }

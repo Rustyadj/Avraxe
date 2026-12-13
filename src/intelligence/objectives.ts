@@ -443,7 +443,8 @@ export async function planWithModel(db: Db, registry: CapabilityRegistry, runtim
   try {
     const agent = await getAgent(db, actor, claimed.planner_id);
     if (!agent.enabled) throw forbidden();
-    const { runtime, model } = runtimes.resolve(claimed.planner_mode === "hermes" ? "hermes" : agent.runtime, agent.model);
+    const identity = { tenantId: claimed.tenant_id, agentId: agent.id };
+    const { runtime, model } = runtimes.resolve(claimed.planner_mode === "hermes" ? "hermes" : agent.runtime, agent.model, identity);
     if (runtime.atMostOnce) throw new OperationFailure({
       cause: "model_limitation", code: "PLANNER_RUNTIME_UNSUPPORTED", message: "The selected runtime does not support pure planning",
     });
@@ -468,7 +469,8 @@ export async function planWithModel(db: Db, registry: CapabilityRegistry, runtim
     const deadline = AbortSignal.timeout(claimed.planner_mode === "hermes" ? 75_000 : 30_000);
     const bounded = signal ? AbortSignal.any([signal, deadline]) : deadline;
     bounded.throwIfAborted();
-    const response = await runtime.execute({ model, identity: { tenantId: claimed.tenant_id, agentId: agent.id }, messages: [
+    if (!(await sponsorActive(db, claimed))) throw forbidden();
+    const response = await runtime.execute({ model, identity, messages: [
       { role: "system", content: `You are ${agent.name}, Role: ${agent.role}. Style: ${agent.personality}.
 ${RESOURCEFULNESS_DIRECTIVE}
 Propose a dependency-ordered plan as JSON with keys rationale and steps.
@@ -483,13 +485,15 @@ Give at most ${MAX_STEPS} steps. Return the JSON object without markdown or tool
     await log(db, claimed, "managed_runtime_returned", { requestedModel: model, actualModel: response.actualModel });
     if (response.text.length > 32000) throw badRequest("Planner response exceeded the plan budget");
     let raw: unknown;
-    try { raw = JSON.parse(response.text); } catch {
+    // Some completion runtimes wrap a single JSON object in a Markdown fence.
+    const payload = /^```(?:json)?\s*([\s\S]*?)\s*```$/i.exec(response.text.trim())?.[1] ?? response.text;
+    try { raw = JSON.parse(payload); } catch {
       throw new OperationFailure({ cause: "technical", classification: "incorrect_capability_assumption",
         code: "PLAN_FORMAT_INVALID", message: "The planner did not return the required JSON plan" });
     }
     await submitObjectivePlan(db, registry, actor, claimed.id, { ...object(raw), leaseToken: claimed.lease_token });
     await log(db, claimed, "managed_plan_returned", { runtime: runtime.id, requestedModel: model, actualModel: response.actualModel,
-      elapsedMs: Math.round(performance.now() - started), injectedMemories: context.injected });
+      usage: response.usage ?? null, elapsedMs: Math.round(performance.now() - started), injectedMemories: context.injected });
   } catch (error) {
     const failure = classifyFailure(error);
     await withTransaction(db, async (tx) => {

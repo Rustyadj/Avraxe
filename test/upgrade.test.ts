@@ -166,16 +166,16 @@ test("Phase 8 preserves populated Phase 6 operations, their evidence, and enable
   }
 });
 
-test("Phase 9 cognitive migration preserves a populated database through 014 and backfills provenance", async () => {
+test("Phase 10 upgrades populated release 015 and backfills provenance", async () => {
   const { db, drop } = await testDatabase({ applyMigrations: false });
   try {
     const migrations = await loadMigrations();
-    const last = migrations.findIndex(({ version }) => version === "014_devices");
+    const last = migrations.findIndex(({ version }) => version === "015_active_recovery");
     await withTransaction(db, async (tx) => {
       await tx.query(`CREATE TABLE schema_migrations (
         version text PRIMARY KEY, checksum text NOT NULL, applied_at timestamptz NOT NULL DEFAULT clock_timestamp()
       )`);
-      for (const migration of migrations.slice(0, last + 1)) {
+      for (const migration of migrations.slice(0, last + 1).filter(({ version }) => version !== "013_hermes_planning")) {
         await tx.query(migration.sql);
         await tx.query("INSERT INTO schema_migrations(version, checksum) VALUES ($1, $2)", [migration.version, migration.checksum]);
       }
@@ -187,7 +187,7 @@ test("Phase 9 cognitive migration preserves a populated database through 014 and
       valid_from, recorded_from, recorded_by) VALUES (gen_random_uuid(), gen_random_uuid(), $1, $2, 'Pre-upgrade fact', 'legacy', 'Observation',
       clock_timestamp(), clock_timestamp(), $3) RETURNING id`, [principal.tenantId, agent.id, principal.principalId])).rows[0]!;
     await db.query("UPDATE memory_versions SET logical_id = id WHERE id = $1", [memory.id]);
-    const pending = migrations.slice(last + 1).map(({ version }) => version);
+    const pending = migrations.filter(({ version }, index) => version === "013_hermes_planning" || index > last).map(({ version }) => version);
     assert.ok(pending.includes("016_cognitive_memory"));
     assert.deepEqual(await migrate(db), pending);
     assert.equal(await schemaIsCurrent(db), true);

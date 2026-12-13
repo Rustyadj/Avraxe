@@ -390,3 +390,9 @@ the authoritative version read passed, and the recovery produced a
 persisted procedure. Hermes CLI flags and zero available tool schemas
 were checked in the agents image. Hermes provider calls require an
 authorized credential grant and were not verified in this run.
+
+## Phase 10 live intelligence
+
+The Phase 10 branch integrates the committed Phase 9 cognitive engine and draft #16 Hermes planner. It preserves the Phase 9 worktree's uncommitted edits. See [Phase 10 results](PHASE10_RESULTS.md), the [implementation register](AVRAXE-MASTER-IMPLEMENTATION.md), and the [security audit](audits/AVRAXE-PHASE10-AUDIT.md).
+
+Phase 10's disposable PostgreSQL verification passed 102 tests. Authenticated Codex and Claude Code each verified both restart objectives and reduced attempts from three to one. An authenticated Hermes objective completed through the broker with independent acceptance. TypeScript and the production dependency audit passed. Production Hermes still requires a dedicated credential and per-agent grant.

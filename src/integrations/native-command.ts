@@ -7,7 +7,7 @@ import { object, uuid } from "../validate.ts";
 import { invokeNative } from "./native-client.ts";
 
 const tools = ["avraxe_objective_status", "avraxe_objective_progress", "avraxe_submit_objective_plan",
-  "avraxe_memory_recall", "avraxe_capabilities", "avraxe_report_objective_failure"];
+  "avraxe_memory_recall", "avraxe_capabilities", "avraxe_report_objective_failure", "avraxe_awareness", "avraxe_memory_provenance"];
 const writes = ["avraxe_objective_progress", "avraxe_submit_objective_plan", "avraxe_report_objective_failure"];
 
 export async function launchPendingObjective(provider: string, env: NodeJS.ProcessEnv = process.env) {

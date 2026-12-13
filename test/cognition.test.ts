@@ -19,7 +19,7 @@ import { archiveMemory, eraseMemory, restoreMemory } from "../src/cognition/forg
 import { scanInjection, scanSensitive } from "../src/cognition/guards.ts";
 import { processIngestion, submitIngestion } from "../src/cognition/ingestion.ts";
 import { agentsMarkdown, expandEvidence, exportMemory, importMemory, provenance, reproduceSnapshot } from "../src/cognition/knowledge.ts";
-import { decideProcedure, proposeProcedure, valueReport } from "../src/cognition/procedures.ts";
+import { decideProcedure, exportProcedure, proposeProcedure, valueReport } from "../src/cognition/procedures.ts";
 import { cognitiveTick, runNow } from "../src/cognition/worker.ts";
 import { fakeRuntime } from "./fake-runtime.ts";
 import { tenant, testDatabase } from "./helpers.ts";
@@ -368,6 +368,10 @@ test("procedures require original verified execution traces, owner approval, and
   await assert.rejects(decideProcedure(db, runtime, proposal.id, { decision: "approve" }), (e: unknown) => e instanceof AppError && e.status === 403);
   const approved = await decideProcedure(db, owner.principal, proposal.id, { decision: "approve" });
   assert.equal(approved.status, "approved");
+  const portable = await exportProcedure(db, runtime, agent.id, approved.id);
+  assert.match(portable.revision, /^sha256:[a-f0-9]{64}$/);
+  assert.equal(JSON.parse(portable.content).evidence.length, 1);
+  assert.deepEqual(await exportProcedure(db, runtime, agent.id, approved.id), portable);
   const memory = (await memories(agent.id, `m.id = '${approved.memory_id}'`))[0];
   assert.equal(memory.kind, "procedural");
   assert.equal(memory.epistemic, "verified_fact");
@@ -398,4 +402,17 @@ test("portable export/import treats imported memory as external claims; the cogn
   const imported = (await memories(b.agent.id, "m.source LIKE 'agent_observation:import:%'"))[0];
   assert.equal(imported.origin_trust, "external");
   assert.equal(imported.epistemic, "observation");
+});
+
+test("organization-visible knowledge cannot expand into a different agent's private evidence", async () => {
+  const { owner, agent } = await setup("Scoped evidence");
+  const reader = await createAgent(db, owner.principal, { name: "Reader", role: "Operator" });
+  const actor = await boundPrincipal(owner, reader.id, "viewer");
+  const privateSource = await observe(db, owner.principal, agent.id, { content: "Private executor evidence", source: "test" });
+  const summary = await observe(db, owner.principal, agent.id, { content: "Shareable finding", source: "test", scope: "organization" });
+  await db.query("INSERT INTO memory_dependencies (tenant_id,derived_id,source_id,relation) VALUES ($1,$2,$3,$4)",
+    [owner.principal.tenantId, summary.id, privateSource.id, "supports"]);
+  assert.equal((await expandEvidence(db, actor, reader.id, summary.id)).evidence.length, 0);
+  assert.deepEqual((await provenance(db, actor, reader.id, summary.id)).derivation.map(({ id }) => id), [summary.id]);
+  assert.equal((await expandEvidence(db, owner.principal, agent.id, summary.id)).evidence[0]?.id, privateSource.id);
 });

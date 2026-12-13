@@ -19,7 +19,14 @@ test("Hermes uses broker scope, keeps prompt text out of audit arguments and clo
     calls.push({ method: req.method!, url: req.url!, body });
     res.setHeader("content-type", "application/json");
     if (req.url === "/v1/sessions") res.end(JSON.stringify({ ...body, sessionId }));
-    else if (req.url?.endsWith("/exec")) res.end(JSON.stringify(answers.shift()));
+    else if (req.url?.endsWith("/exec/stream")) {
+      res.setHeader("content-type", "application/x-ndjson");
+      const { stdout, stderr, ...answer } = answers.shift()!;
+      for (const [stream, data] of [["stdout", stdout], ["stderr", stderr]]) {
+        res.write(JSON.stringify({ type: "output", stream, data }) + "\n");
+      }
+      res.end(JSON.stringify({ type: "exit", ...answer }) + "\n");
+    }
     else res.end('{"closed":true}');
   }).listen(0, "127.0.0.1");
   await once(server, "listening");

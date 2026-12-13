@@ -284,6 +284,7 @@ export class Worker {
       const result = await runtime.execute(
         {
           model,
+          identity: { tenantId: task.tenant_id, agentId: task.agent_id },
           messages: [
             { role: "system", content: system },
             { role: "user", content: context.text ? `${context.text}\n\n---\n\nRequest:\n${task.input.message}` : task.input.message },

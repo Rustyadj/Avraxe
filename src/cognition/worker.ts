@@ -45,31 +45,37 @@ async function ensureSchedules(db: Db, o: CognitionOptions) {
 }
 
 /** Claim one due schedule, run it under a lease, record the run. */
-export async function runDue(db: Db, workerId: string, o: CognitionOptions = {}, max = 4): Promise<number> {
+export async function runDue(db: Db, workerId: string, o: CognitionOptions = {}, max = 4, target?: { tenantId: string; agentId: string; kind: "dream" | "decay" }): Promise<number> {
   let ran = 0;
   for (; ran < max; ran++) {
     const claimed = await withTransaction(db, async (tx) => {
+      await tx.query(`UPDATE cognitive_runs SET status='failed', finished_at=clock_timestamp(), error='lease expired', lease_until=NULL
+        WHERE status='running' AND lease_until<=clock_timestamp()`);
       const due = (await tx.query<{ tenant_id: string; agent_id: string; kind: "dream" | "decay"; watermark: Date | null; interval_seconds: number }>(
         `SELECT tenant_id, agent_id, kind, watermark, interval_seconds FROM cognitive_schedules
-          WHERE enabled AND next_run_at <= clock_timestamp() ORDER BY next_run_at LIMIT 1 FOR UPDATE SKIP LOCKED`)).rows[0];
+          WHERE enabled AND next_run_at <= clock_timestamp()
+            AND ($1::uuid IS NULL OR tenant_id=$1 AND agent_id=$2 AND kind=$3)
+            AND NOT EXISTS (SELECT 1 FROM cognitive_runs r WHERE r.tenant_id=cognitive_schedules.tenant_id
+              AND r.agent_id=cognitive_schedules.agent_id AND r.kind=cognitive_schedules.kind AND r.status='running')
+          ORDER BY next_run_at LIMIT 1 FOR UPDATE SKIP LOCKED`,
+        [target?.tenantId ?? null, target?.agentId ?? null, target?.kind ?? null])).rows[0];
       if (!due) return null;
       const run = (await tx.query<{ id: string; now: Date }>(
         `INSERT INTO cognitive_runs (tenant_id, agent_id, kind, status, worker, lease_until)
          VALUES ($1, $2, $3, 'running', $4, clock_timestamp() + interval '10 minutes')
          ON CONFLICT DO NOTHING RETURNING id, started_at AS now`, [due.tenant_id, due.agent_id, due.kind, workerId])).rows[0];
+      if (!run) return null;
       await tx.query(
         `UPDATE cognitive_schedules SET next_run_at = clock_timestamp() + (interval_seconds || ' seconds')::interval
           WHERE tenant_id = $1 AND agent_id = $2 AND kind = $3`, [due.tenant_id, due.agent_id, due.kind]);
-      return run ? { ...due, runId: run.id, now: run.now } : null;
+      return { ...due, runId: run.id, now: run.now };
     });
-    if (!claimed) {
-      // Expired leases from a crashed worker are failed so the schedule can run again.
-      await db.query(`UPDATE cognitive_runs SET status = 'failed', finished_at = clock_timestamp(), error = 'lease expired', lease_until = NULL
-                        WHERE status = 'running' AND lease_until < clock_timestamp()`);
-      break;
-    }
+    if (!claimed) break;
     try {
       const stats = await withTransaction(db, async (tx) => {
+        const fenced = await tx.query(`SELECT id FROM cognitive_runs WHERE id=$1 AND worker=$2
+          AND status='running' AND lease_until>clock_timestamp() FOR UPDATE`, [claimed.runId, workerId]);
+        if (fenced.rowCount !== 1) return null;
         const result = claimed.kind === "dream"
           ? await dreamAgent(tx, claimed.tenant_id, claimed.agent_id, claimed.watermark, claimed.now)
           : await decayAgent(tx, claimed.tenant_id, claimed.agent_id);
@@ -82,7 +88,7 @@ export async function runDue(db: Db, workerId: string, o: CognitionOptions = {},
         await emit(tx, claimed.tenant_id, claimed.kind === "dream" ? "cognition.dreamed" : "cognition.decayed", claimed.runId, { agentId: claimed.agent_id, ...result });
         return result;
       });
-      o.log?.(`cognitive ${claimed.kind} completed`, { agentId: claimed.agent_id, ...stats });
+      if (stats) o.log?.(`cognitive ${claimed.kind} completed`, { agentId: claimed.agent_id, ...stats });
     } catch (error) {
       await db.query("UPDATE cognitive_runs SET status = 'failed', finished_at = clock_timestamp(), lease_until = NULL, error = $2 WHERE id = $1",
         [claimed.runId, String(error instanceof Error ? error.message : error).slice(0, 1000)]);
@@ -99,9 +105,9 @@ export async function runNow(db: Db, tenantId: string, agentId: string, kind: "d
      ON CONFLICT (tenant_id, agent_id, kind) DO UPDATE SET next_run_at = clock_timestamp()`,
     [tenantId, agentId, kind, kind === "dream" ? 3600 : 21600]);
   // Bring the event log and ingestion current first so the run sees recent experience.
-  while ((await pumpEvents(db)) === 200);
-  while ((await processIngestion(db)) > 0);
-  await runDue(db, workerId);
+  for (let batch = 0; batch < 10 && (await pumpEvents(db)) === 200; batch++) {}
+  for (let batch = 0; batch < 6 && (await processIngestion(db)) > 0; batch++) {}
+  await runDue(db, workerId, {}, 1, { tenantId, agentId, kind });
   await pumpEvents(db);
   const { rows } = await db.query(
     "SELECT id, kind, status, stats, error, started_at, finished_at FROM cognitive_runs WHERE tenant_id = $1 AND agent_id = $2 AND kind = $3 ORDER BY started_at DESC LIMIT 1",
