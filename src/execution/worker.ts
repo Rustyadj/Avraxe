@@ -8,6 +8,7 @@ import type { Principal } from "../identity/principals.ts";
 import { getCheckpoint } from "../intelligence/threads.ts";
 import { assembleContext, DEFAULT_CONTEXT_TOKEN_BUDGET } from "../lib/neural-engine/context-assembly.ts";
 import type { Embedder } from "../memory/embeddings.ts";
+import { ModelSwitchingEmbedder, reembedBatch } from "../memory/embedding-versions.ts";
 import { backfillEmbeddings, recall, type RetrievalProfile } from "../memory/retrieval.ts";
 import { createCapabilityRegistry } from "../operations/capabilities.ts";
 import { advanceObjective, planWithModel } from "../intelligence/objectives.ts";
@@ -103,9 +104,28 @@ export class Worker {
     this.#timers.push(setInterval(consolidate, this.#o.recoverEveryMs));
     if (this.#o.embedder) {
       const embedder = this.#o.embedder;
-      this.#timers.push(
-        setInterval(() => void backfillEmbeddings(this.#o.db, embedder).catch((e) => this.#o.log("embedding backfill failed", { error: String(e) })), 10_000),
-      );
+      let embedding = false;
+      this.#timers.push(setInterval(() => {
+        if (embedding) return;
+        embedding = true;
+        void (async () => {
+          if (embedder instanceof ModelSwitchingEmbedder) {
+            const before = embedder.model;
+            const active = await embedder.refresh(this.#o.db);
+            if (active !== before) this.#o.log("embedding model switched", { model: active });
+            if (embedder.unconfiguredActiveModel) {
+              this.#o.log("active embedding model is not configured here", { model: embedder.unconfiguredActiveModel });
+            }
+          }
+          await backfillEmbeddings(this.#o.db, embedder);
+          // Keep every inactive configured model complete: the migration target before activation,
+          // and the previous model afterwards so rollback never needs re-embedding.
+          if (embedder instanceof ModelSwitchingEmbedder) {
+            for (const other of embedder.inactive) for (let i = 0; i < 16 && await reembedBatch(this.#o.db, other, 64) > 0; i++);
+          }
+        })().catch((e) => this.#o.log("embedding backfill failed", { error: String(e) }))
+          .finally(() => { embedding = false; });
+      }, 10_000));
     }
     if (this.#o.cognition) {
       const options = typeof this.#o.cognition === "object" ? this.#o.cognition : {};

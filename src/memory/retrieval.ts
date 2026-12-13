@@ -9,6 +9,7 @@ import { eventClauses, relativeWindow } from "../lib/knowledge/event-time.ts";
 import type { Reranker } from "./rerank.ts";
 import { text } from "../validate.ts";
 import { embedQuery, toVectorLiteral, type Embedder } from "./embeddings.ts";
+import { embedderSnapshot } from "./embedding-versions.ts";
 import { MEMORY_COLUMNS, type MemoryVersion, type TimePoint } from "./memory.ts";
 import { ACTIVE_MEMORY } from "../cognition/store.ts";
 import type { Queryable } from "../db/pool.ts";
@@ -91,6 +92,8 @@ export async function recall(
   at: TimePoint,
   options: RecallOptions = {},
 ): Promise<RecallResult> {
+  // One model for the whole request: the query vector is only compared with that model's vectors.
+  if (options.embedder) options = { ...options, embedder: embedderSnapshot(options.embedder) };
   const q = text(query, "Query");
   const limit = options.limit ?? 10;
   const inferred = classifyTemporalIntent(q);
@@ -439,6 +442,7 @@ const visibleWhere = `tenant_id = $1 AND fact_namespace IN ($1, $2) AND ${ACTIVE
  * fail an observation. Returns how many rows were embedded.
  */
 export async function backfillEmbeddings(db: Db, embedder: Embedder, batch = 32): Promise<number> {
+  embedder = embedderSnapshot(embedder)!;
   const { rows } = await db.query<{ id: string; content: string; embedding_model: string | null }>(
     `SELECT id, content, embedding_model FROM memory_versions WHERE erased_at IS NULL
        AND (embedding IS NULL OR embedding_model IS DISTINCT FROM $2) ORDER BY recorded_from LIMIT $1`,

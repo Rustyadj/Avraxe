@@ -19,12 +19,15 @@ function int(env: NodeJS.ProcessEnv, name: string, fallback: number, min: number
 
 const LOOPBACK = new Set(["127.0.0.1", "::1", "localhost"]);
 
+export type EmbeddingConfig = { url: string; apiKey: string; model: string; queryPrefix: string; passagePrefix: string; revision: string };
+
 export interface Config {
   databaseUrl: string;
   host: string;
   port: number;
   model: { url: string; apiKey: string; defaultModel: string | null } | null;
-  embedding: { url: string; apiKey: string; model: string; queryPrefix: string; passagePrefix: string; revision: string } | null;
+  embedding: EmbeddingConfig | null;
+  nextEmbedding: EmbeddingConfig | null;
   retrievalProfile: "balanced" | "semantic-first";
   vectorMaxDistance: number;
   chatWaitMs: number;
@@ -42,13 +45,24 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
   }
   const modelUrl = secret(env, "AVRAXE_MODEL_URL");
   const modelKey = secret(env, "AVRAXE_MODEL_KEY");
-  const embeddingUrl = secret(env, "AVRAXE_EMBEDDING_URL");
-  const embeddingKey = secret(env, "AVRAXE_EMBEDDING_KEY");
-  const embeddingModel = env.AVRAXE_EMBEDDING_MODEL?.trim() || null;
   if ((modelUrl === null) !== (modelKey === null)) throw new Error("Set both AVRAXE_MODEL_URL and AVRAXE_MODEL_KEY, or neither");
-  if ([embeddingUrl, embeddingKey, embeddingModel].some((v) => v === null) && [embeddingUrl, embeddingKey, embeddingModel].some((v) => v !== null)) {
-    throw new Error("Set all of AVRAXE_EMBEDDING_URL, AVRAXE_EMBEDDING_KEY and AVRAXE_EMBEDDING_MODEL, or none");
-  }
+  // AVRAXE_EMBEDDING_* is the primary model. AVRAXE_EMBEDDING_NEXT_* configures a second model for a
+  // versioned migration: it is backfilled alongside, activated explicitly, and can be rolled back.
+  const embeddingConfig = (prefix: string) => {
+    const url = secret(env, `${prefix}_URL`);
+    const apiKey = secret(env, `${prefix}_KEY`);
+    const model = env[`${prefix}_MODEL`]?.trim() || null;
+    if ([url, apiKey, model].some((v) => v === null) && [url, apiKey, model].some((v) => v !== null)) {
+      throw new Error(`Set all of ${prefix}_URL, ${prefix}_KEY and ${prefix}_MODEL, or none`);
+    }
+    return url && apiKey && model ? {
+      url, apiKey, model, revision: env[`${prefix}_REVISION`]?.trim() ?? "",
+      queryPrefix: env[`${prefix}_QUERY_PREFIX`] ?? "", passagePrefix: env[`${prefix}_PASSAGE_PREFIX`] ?? "",
+    } : null;
+  };
+  const embedding = embeddingConfig("AVRAXE_EMBEDDING");
+  const nextEmbedding = embeddingConfig("AVRAXE_EMBEDDING_NEXT");
+  if (nextEmbedding && !embedding) throw new Error("AVRAXE_EMBEDDING_NEXT_* requires a primary AVRAXE_EMBEDDING_* model");
   const retrievalProfile = env.AVRAXE_RETRIEVAL_PROFILE || "balanced";
   if (retrievalProfile !== "balanced" && retrievalProfile !== "semantic-first") {
     throw new Error("AVRAXE_RETRIEVAL_PROFILE must be balanced or semantic-first");
@@ -60,11 +74,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     host,
     port: int(env, "AVRAXE_PORT", 3000, 1, 65535),
     model: modelUrl && modelKey ? { url: modelUrl, apiKey: modelKey, defaultModel: env.AVRAXE_MODEL?.trim() || null } : null,
-    embedding: embeddingUrl && embeddingKey && embeddingModel ? {
-      url: embeddingUrl, apiKey: embeddingKey, model: embeddingModel,
-      revision: env.AVRAXE_EMBEDDING_REVISION?.trim() ?? "",
-      queryPrefix: env.AVRAXE_EMBEDDING_QUERY_PREFIX ?? "", passagePrefix: env.AVRAXE_EMBEDDING_PASSAGE_PREFIX ?? "",
-    } : null,
+    embedding,
+    nextEmbedding,
     vectorMaxDistance: distance,
     retrievalProfile,
     contextTokenBudget: int(env, "AVRAXE_CONTEXT_TOKEN_BUDGET", DEFAULT_CONTEXT_TOKEN_BUDGET, 0, 32_000),
