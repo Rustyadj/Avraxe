@@ -101,6 +101,9 @@ const useful = (parts: string[]) => {
  * at most one. Each event becomes its own retrieval sub-query.
  */
 export function eventClauses(query: string): string[] {
+  // Only questions about order or elapsed time relate events. "The relationship between A and B"
+  // is a single claim, not two events.
+  if (!/\b(?:first|order|earlier|later|before|after|since|when|passed|elapsed|ago|how (?:many|much|long))\b/i.test(query)) return [];
   const quoted = [...query.matchAll(/['‘"“]([^'’"”]{6,200})['’"”]/g)].map((m) => m[1]!);
   if (quoted.length >= 2) return useful(quoted);
   let m = query.match(/\b(?:first|earlier|before|later|last|more recently|most recently)\b[^,]*,\s*(.+?)\s+or\s+(.+?)\??$/i);

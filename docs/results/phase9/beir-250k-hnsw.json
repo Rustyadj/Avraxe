@@ -1,0 +1,58 @@
+{
+  "revision": "c7159ab",
+  "workload": "BEIR SciFact test judgments; distractors in corpus order from TREC-COVID, SciDocs and FiQA",
+  "embeddingModel": "minishlab/potion-base-8M",
+  "queries": 300,
+  "concurrency": 4,
+  "node": "v22.23.5",
+  "versions": {
+    "postgres": "PostgreSQL 16.10 (Debian 16.10-1.pgdg12+1) on x86_64-pc-linux-gnu, compiled by gcc (Debian 12.2.0-14+deb12u1) 12.2.0, 64-bit",
+    "vector": "0.8.0"
+  },
+  "host": {
+    "cpu": "AMD EPYC 9354P 32-Core Processor",
+    "logicalCpus": 4,
+    "memoryBytes": 16769011712
+  },
+  "results": [
+    {
+      "profile": "balanced",
+      "index": "hnsw",
+      "efSearch": 200,
+      "indexBuildMs": 46179,
+      "memories": 250000,
+      "semanticQueries": 297,
+      "recallAt5": 0.5180555555555556,
+      "recallAt10": 0.5475,
+      "mrr": 0.44270370370370377,
+      "p50ms": 71.26539799998864,
+      "p95ms": 527.7543940000178
+    },
+    {
+      "profile": "semantic-first",
+      "index": "hnsw",
+      "efSearch": 200,
+      "indexBuildMs": 46179,
+      "memories": 250000,
+      "semanticQueries": 297,
+      "recallAt5": 0.5141666666666667,
+      "recallAt10": 0.5633333333333334,
+      "mrr": 0.42967460317460315,
+      "p50ms": 79.59562700000242,
+      "p95ms": 599.2150709999842
+    },
+    {
+      "profile": "dense",
+      "index": "hnsw",
+      "efSearch": 200,
+      "indexBuildMs": 46179,
+      "memories": 250000,
+      "semanticQueries": 297,
+      "recallAt5": 0.3869444444444444,
+      "recallAt10": 0.4644444444444444,
+      "mrr": 0.33717724867724874,
+      "p50ms": 25.515713000000687,
+      "p95ms": 39.6012660000124
+    }
+  ]
+}

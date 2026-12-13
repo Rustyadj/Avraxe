@@ -30,4 +30,5 @@ test("questions relating several events split into one retrieval clause per even
     ["I finished reading the novel", "I started reading the guide"]);
   assert.deepEqual(eventClauses("Where is the office?"), []);
   assert.deepEqual(eventClauses("Should we use Postgres or MySQL?"), [], "a plain alternative is not an event comparison");
+  assert.deepEqual(eventClauses("There is an inverse relationship between hip fractures and statin use."), [], "a relationship is not two events");
 });
