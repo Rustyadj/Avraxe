@@ -4,12 +4,12 @@ import type { Db, Queryable } from "../db/pool.ts";
 import { withTransaction } from "../db/pool.ts";
 import { AppError, badRequest, conflict, notFound } from "../errors.ts";
 import { emit } from "../events/outbox.ts";
-import { getTask, requireOperationDispatch, TASK_NOTIFY_CHANNEL, withTaskLease, type OperationStage, type Task } from "../execution/tasks.ts";
+import { getTask, requireObjectiveDispatch, requireOperationDispatch, TASK_NOTIFY_CHANNEL, taskAuthorityActive, withTaskLease, type OperationStage, type Task } from "../execution/tasks.ts";
 import { requirePermission, requireTenantWide, type Principal } from "../identity/principals.ts";
 import { observe } from "../memory/memory.ts";
 import { getCheckpoint, threadKey } from "../intelligence/threads.ts";
 import { instant, object, text, uuid } from "../validate.ts";
-import { classifyFailure, OperationFailure, type CapabilityRegistry, type Failure, type OperationContext } from "./registry.ts";
+import { classifyFailure, describeFailure, OperationFailure, type CapabilityRegistry, type Failure, type OperationContext } from "./registry.ts";
 
 type Policy = { research_minimum: number; attempt_minimum: number; approach_limit: number };
 type Steps = { id: string; stage: OperationStage; event: string; approach: string | null; detail: Record<string, unknown>; recorded_at: Date };
@@ -37,7 +37,7 @@ export function prepareOperation(registry: CapabilityRegistry, body: Record<stri
   const message = text(body.objective, "objective");
   const capabilityId = text(body.capability, "capability", 100);
   const capability = registry.get(capabilityId);
-  if (!capability) throw notFound("Capability");
+  if (!capability) throw new AppError(404, "CAPABILITY_MISSING", "Capability not found");
   const parameters = capability.validate(object(body.parameters ?? {}));
   const thread = body.threadKey === undefined ? null : threadKey(body.threadKey);
   const rawDependencies = body.dependsOn ?? [];
@@ -213,10 +213,6 @@ async function learn(q: Queryable, task: Task, capability: string, parameters: R
   )).rows;
 }
 
-function isBoundary(failure: Failure): boolean {
-  return failure.cause === "security" || failure.cause === "authorization";
-}
-
 /** Drives one lease of an operator task. Research, dispatch and proof are durable under that same fenced lease. */
 export async function runOperation(db: Db, task: Task, workerId: string, registry: CapabilityRegistry, signal: AbortSignal) {
   const operation = task.input.operation;
@@ -225,13 +221,15 @@ export async function runOperation(db: Db, task: Task, workerId: string, registr
     signal.throwIfAborted();
     await withTaskLease(db, task, workerId, async (tx, current) => {
       checkTransition(current, next);
+      if (next === "EXECUTING") await requireObjectiveDispatch(tx, task);
       await tx.query("UPDATE tasks SET operation_stage = $2 WHERE id = $1", [task.id, next]);
       await append(tx, task.id, next, event, detail, approach);
     });
   };
   const stop = async (failure: Failure, detail: Record<string, unknown> = {}) => {
     signal.throwIfAborted();
-    const next = failure.cause === "authorization" ? "AWAITING_AUTHORIZATION" : "BLOCKED";
+    const diagnosed = describeFailure(failure);
+    const next = diagnosed.classification === "authorization_restriction" && diagnosed.code !== "PROVIDER_DENIED" ? "AWAITING_AUTHORIZATION" : "BLOCKED";
     await withTaskLease(db, task, workerId, async (tx, current) => {
       checkTransition(current, next);
       await tx.query(
@@ -239,19 +237,12 @@ export async function runOperation(db: Db, task: Task, workerId: string, registr
            lease_owner = NULL, lease_token = NULL, lease_expires_at = NULL WHERE id = $1`,
         [task.id, next === "AWAITING_AUTHORIZATION" ? "needs_review" : "failed", next, failure.message],
       );
-      await append(tx, task.id, next, "blocked", { ...detail, ...failure });
+      await append(tx, task.id, next, "blocked", { ...detail, ...diagnosed });
       await emit(tx, task.tenant_id, next === "AWAITING_AUTHORIZATION" ? "task.needs_review" : "task.failed", task.id, { cause: failure.cause, code: failure.code });
     });
   };
 
-  const hasAuthority = async (q: Queryable = db) => (await q.query(
-    `SELECT 1 FROM principals p JOIN agents a ON a.tenant_id = p.tenant_id AND a.id = $3
-      WHERE p.id = $1 AND p.tenant_id = $2 AND p.enabled AND p.role IN ('owner','operator') AND a.enabled
-        AND (p.agent_id IS NULL OR p.agent_id = a.id)
-        AND EXISTS (SELECT 1 FROM api_tokens t WHERE t.principal_id = p.id AND t.revoked_at IS NULL
-          AND (t.expires_at IS NULL OR t.expires_at > clock_timestamp()))`,
-    [task.requested_by, task.tenant_id, task.agent_id],
-  )).rowCount === 1;
+  const hasAuthority = (q: Queryable = db) => taskAuthorityActive(q, task);
   const authorityExpired: Failure = { cause: "authorization", code: "AUTHORITY_EXPIRED", message: "The operation no longer has an authorized principal and agent" };
   const context: OperationContext = {
     db, principal, agentId: task.agent_id, operationId: task.id, signal,
@@ -263,31 +254,51 @@ export async function runOperation(db: Db, task: Task, workerId: string, registr
   };
   if (!(await hasAuthority())) return stop(authorityExpired);
   const capability = operation && registry.get(operation.capability);
-  if (!operation || !capability) return stop({ cause: "tool_unavailable", code: "CAPABILITY_MISSING", message: "The requested capability is unavailable on this worker" });
+  if (!operation || !capability) {
+    const failure = describeFailure({ cause: "tool_unavailable", code: "CAPABILITY_MISSING",
+      message: "The requested capability is unavailable on this worker" });
+    if (!operation || task.attempts >= task.max_attempts) return stop(failure);
+    return withTaskLease(db, task, workerId, async (tx, current) => {
+      signal.throwIfAborted();
+      await tx.query(`UPDATE tasks SET status='queued', run_after=clock_timestamp()+make_interval(secs=>$2),
+        lease_owner=NULL, lease_token=NULL, lease_expires_at=NULL WHERE id=$1`, [task.id, 2 ** task.attempts]);
+      await append(tx, task.id, current.operation_stage!, "capability_retry_scheduled", failure);
+      await emit(tx, task.tenant_id, "task.queued", task.id, { reason: failure.code });
+    });
+  }
   const parameters = operation.parameters;
+  if (capability.eligible && !capability.eligible(parameters, principal)) {
+    return stop({ cause: "authorization", code: "CAPABILITY_GRANT_UNAVAILABLE", message: "The requested capability grant is unavailable" });
+  }
   if (task.operation_stage === "RECEIVED") await stage("UNDERSTOOD", "understood", { capability: capability.id });
   const policy = (await db.query<Policy>("SELECT * FROM operator_policy WHERE version = $1", [task.operation_policy])).rows[0]!;
   const checkpoint = task.input.threadKey ? await getCheckpoint(db, principal, task.agent_id, task.input.threadKey) : null;
   const learned = await learn(db, task, capability.id, parameters);
-  await stage("RESEARCHING", "discovery_started", { policy: task.operation_policy, learned, checkpointRevision: checkpoint?.revision ?? null });
+  await stage("RESEARCHING", "discovery_started", {
+    capability: capability.id, catalog: capability.approaches.map(({ id }) => id),
+    policy: task.operation_policy, learned, checkpointRevision: checkpoint?.revision ?? null,
+  });
   const previous = (await db.query<{ approach: string }>(
     "SELECT approach FROM operation_history WHERE task_id = $1 AND event = 'attempt_started' ORDER BY id", [task.id],
   )).rows.map(({ approach }) => approach);
   const attempted = new Set(previous);
   const research = [];
+  let discoveryFailure: Failure | null = null;
   const interruptedResearch = new Set<string>();
   for (const approach of capability.approaches.slice(0, policy.approach_limit)) {
     signal.throwIfAborted();
+    if (!(await hasAuthority())) return stop(authorityExpired);
     try {
       const check = await approach.research(parameters, context);
       research.push({ approach, available: check.available });
       await stage("RESEARCHING", "approach_researched", { description: approach.description, ...check }, approach.id);
     } catch (error) {
       const failure = classifyFailure(error);
+      discoveryFailure = failure;
       if (failure.retryable && !attempted.has(approach.id)) interruptedResearch.add(approach.id);
       research.push({ approach, available: false });
       await stage("RESEARCHING", "approach_researched", { available: false, ...failure }, approach.id);
-      if (isBoundary(failure)) return stop(failure);
+      if (!describeFailure(failure).recoverable) return stop(failure);
     }
   }
   const scores = new Map(learned.map(({ approach, verified, failed }) => [approach, (verified + 1) / (verified + failed + 2)]));
@@ -304,7 +315,10 @@ export async function runOperation(db: Db, task: Task, workerId: string, registr
       await stage("RETRYING", "retrying", { nextApproach: approach.id });
     }
     retried = true;
-    await stage("EXECUTING", "attempt_started", {}, approach.id);
+    await stage("EXECUTING", "attempt_started", {
+      learnedStrategy: learned.some((entry) => entry.approach === approach.id && entry.verified > 0 && entry.failureCodes.length === 0)
+        && learned.some((entry) => entry.failureCodes.length > 0),
+    }, approach.id);
     attempted.add(approach.id);
     let facts: Record<string, unknown>;
     try {
@@ -321,7 +335,7 @@ export async function runOperation(db: Db, task: Task, workerId: string, registr
       signal.throwIfAborted();
       failure = classifyFailure(error);
       await stage("RECOVERING", "attempt_failed", { ...failure }, approach.id);
-      if (isBoundary(failure)) return stop(failure);
+      if (!describeFailure(failure).recoverable) return stop(failure);
       continue;
     }
     return withTaskLease(db, task, workerId, async (tx, current) => {
@@ -357,8 +371,10 @@ export async function runOperation(db: Db, task: Task, workerId: string, registr
       await emit(tx, task.tenant_id, "task.queued", task.id, { reason: "RESEARCH_RETRY" });
     });
   }
+  if (failure.code === "NO_AVAILABLE_APPROACH" && discoveryFailure) failure = discoveryFailure;
   const lastFailure = failure;
-  if (research.length < policy.research_minimum || attempted.size < policy.attempt_minimum) {
+  if ((research.length < policy.research_minimum || attempted.size < policy.attempt_minimum) && !attempted.size &&
+      failure.code === "NO_AVAILABLE_APPROACH") {
     failure = { cause: "tool_unavailable", code: "AUTHORIZED_ALTERNATIVES_EXHAUSTED",
       message: "The capability catalog did not provide enough distinct authorized approaches to continue" };
   }

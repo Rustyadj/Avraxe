@@ -2,6 +2,7 @@ import type { Db, Queryable } from "../db/pool.ts";
 import { AppError } from "../errors.ts";
 import { RuntimeDeclined, RuntimeError } from "../runtimes/runtime.ts";
 import { SandboxError } from "../sandbox/client.ts";
+import { recoveryAdvice, type FailureClass } from "../recovery/policy.ts";
 import type { Principal } from "../identity/principals.ts";
 
 export type FailureCause = "missing_knowledge" | "technical" | "tool_unavailable" | "insufficient_context"
@@ -12,6 +13,7 @@ export interface Failure {
   code: string;
   message: string;
   retryable?: boolean;
+  classification?: FailureClass;
 }
 export class OperationFailure extends Error {
   readonly failure: Failure;
@@ -21,7 +23,27 @@ export class OperationFailure extends Error {
   }
 }
 
-export function classifyFailure(error: unknown): Failure {
+export function classifyFailure(error: unknown) {
+  return describeFailure(rawFailure(error));
+}
+
+export function describeFailure(failure: Failure) {
+  const classification = failure.code === "PROVIDER_REFUSAL" ? "binding_provider_restriction"
+    : failure.cause === "security" ? "security_restriction"
+    : failure.cause === "authorization" ? (failure.classification === "missing_credentials"
+      ? "missing_credentials" : "authorization_restriction")
+    : failure.classification ?? (
+      failure.retryable ? "temporary_service_failure"
+      : failure.cause === "insufficient_context" || failure.cause === "missing_knowledge" ? "insufficient_context"
+      : failure.cause === "tool_unavailable" ? "missing_tools"
+      : failure.cause === "model_limitation" || failure.cause === "unsupported_operation" ? "incorrect_capability_assumption"
+      : failure.cause === "verification_failed" ? "verification_failure" : "technical_limitation"
+  );
+  const advice = recoveryAdvice(classification);
+  return { ...failure, ...advice, retryable: advice.recoverable && failure.retryable === true };
+}
+
+function rawFailure(error: unknown): Failure {
   if (error instanceof OperationFailure) return error.failure;
   if (error instanceof SandboxError) return { cause: error.failureCause,
     code: /^[A-Z0-9_]{3,40}$/.test(error.code) ? error.code : "BROKER_FAILURE",
@@ -29,7 +51,9 @@ export function classifyFailure(error: unknown): Failure {
     retryable: [0, 408, 429, 502, 503, 504].includes(error.status) };
   if (error instanceof RuntimeDeclined) return { cause: "security", code: "PROVIDER_REFUSAL", message: error.message };
   if (error instanceof RuntimeError) {
-    if (error.status === 401 || error.status === 403) {
+    if (error.status === 401) return { cause: "authorization", classification: "missing_credentials",
+      code: "PROVIDER_CREDENTIALS_REQUIRED", message: "The provider rejected the configured credentials" };
+    if (error.status === 403) {
       return { cause: "authorization", code: "PROVIDER_DENIED", message: "The provider rejected access" };
     }
     if (error.status === 404) return { cause: "model_limitation", code: "PROVIDER_MODEL_OR_ENDPOINT_MISSING", message: "The requested provider resource is unavailable" };
@@ -38,6 +62,10 @@ export function classifyFailure(error: unknown): Failure {
       message: "The provider could not complete the request", retryable: error.retryable };
   }
   if (error instanceof AppError) {
+    if (error.code === "MODEL_UNAVAILABLE") return { cause: "model_limitation", code: error.code, message: error.message };
+    if (error.code === "CAPABILITY_MISSING" || error.code === "UNKNOWN_TOOL") {
+      return { cause: "tool_unavailable", code: error.code, message: error.message };
+    }
     switch (error.status) {
       case 401:
       case 403: return { cause: "authorization", code: error.code, message: "The operation lacks authority" };
@@ -49,10 +77,10 @@ export function classifyFailure(error: unknown): Failure {
       case 408:
       case 429:
       case 502:
+      case 503:
       case 504: return { cause: "tool_unavailable", code: error.code, message: "The endpoint is temporarily unavailable", retryable: true };
       case 404: return { cause: "missing_knowledge", code: error.code, message: error.message };
     }
-    if (error.code === "MODEL_UNAVAILABLE") return { cause: "model_limitation", code: error.code, message: "The selected model is unavailable" };
   }
   const code = typeof error === "object" && error !== null && "code" in error && typeof error.code === "string"
     && /^[A-Z0-9_]{3,40}$/.test(error.code) ? error.code : "UNEXPECTED";

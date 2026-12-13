@@ -40,7 +40,7 @@ test("native stdio MCP clients can reconnect to a verified operation with the sa
     try {
       assert.deepEqual((await a.listTools()).tools.map(({ name }) => name),
         ["avraxe_capabilities", "avraxe_take_the_wheel", "avraxe_memory_recall", "avraxe_unfinished_operations",
-          "avraxe_objective_inbox", "avraxe_objective_status", "avraxe_claim_objective", "avraxe_objective_progress",
+          "avraxe_objective_inbox", "avraxe_objective_status", "avraxe_claim_objective", "avraxe_report_objective_failure", "avraxe_objective_progress",
           "avraxe_submit_objective_plan", "avraxe_operation_status"]);
       const recall = await a.callTool({ name: "avraxe_memory_recall", arguments: { query: "launch record" } });
       assert.equal(recall.isError, undefined, JSON.stringify(recall));
