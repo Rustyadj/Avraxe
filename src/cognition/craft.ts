@@ -4,7 +4,7 @@ import { badRequest, conflict, notFound } from "../errors.ts";
 import { requirePermission, requireTenantWide, type Principal } from "../identity/principals.ts";
 import { object, text } from "../validate.ts";
 import { importMemory } from "./knowledge.ts";
-import { exportProcedure } from "./procedures.ts";
+import { exportProcedure, verifyTraces } from "./procedures.ts";
 import { scanInjection, scanSensitive } from "./guards.ts";
 import { sha256 } from "./text.ts";
 
@@ -12,7 +12,8 @@ const version = "0.19.0";
 const base32 = "0123456789abcdefghjkmnpqrstvwxyz";
 type Metadata = {
   csp_spec: string; id: string; name: string; description: string; kinds: string[];
-  provenance: { action: string; at: string; by: string; environment: { "csp.client.name": string; "csp.client.version": string } }[];
+  provenance: { action: string; at: string; by: string; parent?: string;
+    environment: { "csp.client.name": string; "csp.client.version": string } }[];
 };
 function typeId(uuid: string) {
   let n = BigInt("0x" + uuid.replaceAll("-", ""));
@@ -51,24 +52,41 @@ export async function exportCraft(db: Db, principal: Principal, agentId: string,
   requireTenantWide(principal);
   const projected = await exportProcedure(db, principal, agentId, id);
   const details = JSON.parse(projected.content);
-  const chain = (await db.query<{ id: string; created_at: Date; proposed_by: string }>(
-    `SELECT earlier.id,earlier.created_at,earlier.proposed_by FROM procedures selected
+  const chain = (await db.query<{
+    id: string; created_at: Date; proposed_by: string; objective: string; strategy: string; verification_method: string;
+    preconditions: string[]; applicability: object; evidence_task_ids: string[]; available: boolean;
+  }>(
+    `SELECT earlier.id,earlier.created_at,earlier.proposed_by,earlier.objective,earlier.strategy,earlier.verification_method,
+       earlier.preconditions,earlier.applicability,earlier.evidence_task_ids,
+       m.erased_at IS NULL AND s.archived_at IS NULL AND s.quarantined_at IS NULL AS available FROM procedures selected
      JOIN procedures earlier ON earlier.tenant_id=selected.tenant_id AND earlier.agent_id=selected.agent_id
-       AND earlier.procedure_key=selected.procedure_key AND earlier.version<=selected.version
-     WHERE selected.id=$1 AND selected.tenant_id=$2 ORDER BY earlier.version`, [id, principal.tenantId])).rows;
-  if (!chain[0]) throw notFound("Procedure revision");
+       AND earlier.procedure_key=selected.procedure_key AND earlier.scope=selected.scope AND earlier.version<=selected.version
+     JOIN memory_versions m ON m.tenant_id=earlier.tenant_id AND m.id=earlier.memory_id
+     LEFT JOIN memory_state s ON s.tenant_id=m.tenant_id AND s.logical_id=m.logical_id
+     WHERE selected.id=$1 AND selected.tenant_id=$2 AND (earlier.agent_id=$3 OR earlier.scope='organization')
+       AND earlier.approved_by IS NOT NULL
+     ORDER BY earlier.version LIMIT 31`, [id, principal.tenantId, agentId])).rows;
+  if (chain.length > 30) throw conflict("The export exceeds the supported provenance depth");
+  if (!chain[0] || chain.at(-1)?.id !== id) throw notFound("Procedure revision");
+  if (chain.some((entry) => !entry.available)) throw conflict("A prior approved procedure is unavailable for export");
   const name = "procedure-" + String(details.procedure_key).replace(/[^a-z0-9]+/g, "-").replace(/-+$/, "");
-  const body = [`# ${name}`, "", details.objective, "", "## Applicability", JSON.stringify(details.applicability),
-    ...details.preconditions.map((value: string) => "- " + value),
-    "", "## Strategy", details.strategy, "", "## Verification", details.verification_method,
-    ...details.evidence.map((e: { evidenceId: string; verifier: string }) => `- Avraxe evidence ${e.evidenceId}, verified by ${e.verifier}.`), ""].join("\n");
-  if (scanSensitive(body).findings.length || scanInjection(body).length) throw conflict("Review this procedure before sharing");
-  return bundle({
-    csp_spec: version, id: typeId(chain[0].id), name, kinds: ["procedure"],
-    description: String(details.objective).replace(/[\p{C}\u2028\u2029]+/gu, " ").slice(0, 1024),
-    provenance: chain.map((entry, index) => ({ action: index ? "revised" : "created", at: entry.created_at.toISOString(),
-      by: "avraxe.local/" + entry.proposed_by, environment: { "csp.client.name": "Avraxe", "csp.client.version": "0.1.0" } })),
-  }, body);
+  const identity = typeId(chain[0].id), provenance: Metadata["provenance"] = [];
+  let result: ReturnType<typeof bundle> | null = null;
+  for (const entry of chain) {
+    provenance.push({ action: result ? "revised" : "created", ...(result ? { parent: result.digest } : {}),
+      at: entry.created_at.toISOString(), by: "avraxe.local/" + entry.proposed_by,
+      environment: { "csp.client.name": "Avraxe", "csp.client.version": "0.1.0" } });
+    const evidence = (await verifyTraces(db, principal.tenantId, entry.evidence_task_ids))
+      .sort((a, b) => a.evidenceId.localeCompare(b.evidenceId));
+    const body = [`# ${name}`, "", entry.objective, "", "## Applicability", JSON.stringify(entry.applicability),
+      ...entry.preconditions.map((value) => "- " + value),
+      "", "## Strategy", entry.strategy, "", "## Verification", entry.verification_method,
+      ...evidence.map((e) => `- Avraxe evidence ${e.evidenceId}, verified by ${e.verifier}.`), ""].join("\n");
+    if (scanSensitive(body).findings.length || scanInjection(body).length) throw conflict("Review this procedure before sharing");
+    result = bundle({ csp_spec: version, id: identity, name, kinds: ["procedure"],
+      description: entry.objective.replace(/[\p{C}\u2028\u2029]+/gu, " ").slice(0, 1024), provenance: [...provenance] }, body);
+  }
+  return result!;
 }
 
 function supportedMetadata(input: unknown): Metadata {
@@ -84,15 +102,16 @@ function supportedMetadata(input: unknown): Metadata {
   }
   const provenance = record.provenance.map((item, index) => {
     const p = object(item), environment = object(p.environment);
-    if (Object.keys(p).sort().join(",") !== "action,at,by,environment" ||
+    if (Object.keys(p).sort().join(",") !== (index ? "action,at,by,environment,parent" : "action,at,by,environment") ||
         Object.keys(environment).sort().join(",") !== "csp.client.name,csp.client.version") throw badRequest("Unsupported provenance field");
     const at = text(p.at, "Provenance time", 30), by = text(p.by, "Provenance actor", 180);
     const action = index ? "revised" : "created";
-    if (p.action !== action || !/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/.test(at) ||
+    const parent = index ? text(p.parent, "Parent digest", 71) : undefined;
+    if ((parent && !/^sha256:[a-f0-9]{64}$/.test(parent)) || p.action !== action || !/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/.test(at) ||
         !Number.isFinite(Date.parse(at)) || new Date(at).toISOString() !== at || !/^[a-z0-9.-]+\/[A-Za-z0-9_.-]+$/.test(by)) {
       throw badRequest("Invalid Craft provenance");
     }
-    return { action, at, by, environment: { "csp.client.name": text(environment["csp.client.name"], "Client", 120),
+    return { action, at, by, ...(parent ? { parent } : {}), environment: { "csp.client.name": text(environment["csp.client.name"], "Client", 120),
       "csp.client.version": text(environment["csp.client.version"], "Client version", 40) } };
   });
   return { id, name, description, csp_spec: version, kinds: ["procedure"], provenance };

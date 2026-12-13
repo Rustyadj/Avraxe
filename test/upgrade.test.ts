@@ -226,10 +226,11 @@ test("019 upgrades a populated production-history database (001-018): additive, 
     const memory = await legacyMemory(db, principal, agent.id, "Fact recorded by release 018", "legacy");
     const dated = await legacyMemory(db, principal, agent.id, "I renewed the lease on 2024-03-15.", "legacy");
     const pending = migrations.slice(last + 1).map(({ version }) => version);
-    assert.deepEqual(pending, ["019_usage_and_event_times"]);
+    assert.deepEqual(pending.slice(0, 2), ["019_usage_and_event_times", "020_agent_device_grants"]);
     assert.deepEqual(await migrate(db), pending);
     assert.deepEqual(await migrate(db), [], "a second run applies nothing");
     assert.equal(await schemaIsCurrent(db), true);
+    assert.equal((await db.query("SELECT count(*)::int AS grants FROM agent_device_grants")).rows[0].grants, 0);
     const row = (await db.query("SELECT status, output, input_tokens, output_tokens, cost_usd FROM tasks WHERE id = $1", [task.id])).rows[0];
     assert.deepEqual(row, { status: "succeeded", output: { answer: "hello" }, input_tokens: null, output_tokens: null, cost_usd: null },
       "existing tasks are preserved and usage is not invented");

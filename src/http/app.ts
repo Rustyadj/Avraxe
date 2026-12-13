@@ -24,7 +24,7 @@ import type { RuntimeRegistry } from "../runtimes/runtime.ts";
 import { instant, object, text, uuid } from "../validate.ts";
 import { deviceRoutes, handleDeviceLink } from "../devices/http.ts";
 import { getWorkstation, provisionWorkstation, streamTerminal, type WorkstationProvider } from "../workstations/workstations.ts";
-import { knowledgeProjection, recordKnowledgeRevision, knowledgeRevisions } from "../cognition/git-knowledge.ts";
+import { importKnowledgeRevision, knowledgeImports, knowledgeProjection, recordKnowledgeRevision, knowledgeRevisions } from "../cognition/git-knowledge.ts";
 import { cognitionRoutes } from "../cognition/http.ts";
 
 export interface AppDeps {
@@ -144,6 +144,10 @@ export function createApp(deps: AppDeps): Server {
       ok(await recordKnowledgeRevision(db, principal, params[0]!, await body()), 201) },
     { method: "GET", pattern: new RegExp(`^/api/agents/${ID}/knowledge/revisions$`), handler: async ({ principal, params }) =>
       ok(await knowledgeRevisions(db, principal, params[0]!)) },
+    { method: "POST", pattern: new RegExp(`^/api/agents/${ID}/knowledge/imports$`), handler: async ({ principal, params, body }) =>
+      ok(await importKnowledgeRevision(db, principal, params[0]!, await body()), 202) },
+    { method: "GET", pattern: new RegExp(`^/api/agents/${ID}/knowledge/imports$`), handler: async ({ principal, params }) =>
+      ok(await knowledgeImports(db, principal, params[0]!)) },
     { method: "GET", pattern: new RegExp(`^/api/agents/${ID}/principals$`), handler: async ({ principal, params }) => {
       requirePermission(principal, "admin");
       requireTenantWide(principal);

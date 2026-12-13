@@ -161,7 +161,7 @@ export async function cancelTask(db: Db, principal: Principal, taskId: string): 
 const OBJECTIVE_PERMITS_DISPATCH = `NOT EXISTS (
   SELECT 1 FROM objective_steps own
   JOIN agent_objectives o ON o.tenant_id=own.tenant_id AND o.id=own.objective_id AND o.revision=own.revision
-  WHERE own.tenant_id=t.tenant_id AND own.task_id=t.id AND (o.stage='BLOCKED' OR o.deadline<=clock_timestamp()
+  WHERE own.tenant_id=t.tenant_id AND own.task_id=t.id AND (o.stage IN ('BLOCKED','AWAITING_AUTHORIZATION') OR o.deadline<=clock_timestamp()
     OR EXISTS (
       SELECT 1 FROM objective_steps sibling JOIN tasks stopped
         ON stopped.tenant_id=sibling.tenant_id AND stopped.id=sibling.task_id AND stopped.status='failed'
@@ -173,7 +173,7 @@ const OBJECTIVE_PERMITS_DISPATCH = `NOT EXISTS (
     ))
 ) AND NOT EXISTS (
   SELECT 1 FROM agent_objectives o WHERE o.tenant_id=t.tenant_id AND o.acceptance_task_id=t.id
-    AND (o.stage='BLOCKED' OR o.deadline<=clock_timestamp())
+    AND (o.stage IN ('BLOCKED','AWAITING_AUTHORIZATION') OR o.deadline<=clock_timestamp())
 )`;
 
 export async function requireObjectiveDispatch(q: Queryable, task: Task) {

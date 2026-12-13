@@ -96,7 +96,7 @@ export function hermesRuntimeFromEnv(env: NodeJS.ProcessEnv): Runtime | null {
         const result = await broker.execStream(tenantId, session.sessionId, {
           argv: ["bash", "-c", launch, "avraxe-hermes", String(chunks.length), grant.provider, model],
           env: { HOME: "/tmp", HERMES_HOME: "/tmp/hermes", ...Object.fromEntries(chunks.map((chunk, i) => ["AVRAXE_PROMPT_" + i, chunk])) },
-          secrets: [grant.secret],
+          agentSecret: grant.secret,
           timeoutMs: 50_000,
           maxOutputBytes: 48_000,
         }, (event) => {

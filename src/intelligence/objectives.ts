@@ -187,7 +187,9 @@ export async function claimObjective(db: Db, principal: Principal, id: string, c
     )).rows[0];
     if (!row) throw conflict("Objective cannot be claimed with the current state or budget");
     await log(tx, row, "planning_claimed", { client, claim: row.claims, priorStage: prior.stage, principalId: principal.principalId });
-    return { objective: publicObjective(row, true), leaseToken: row.lease_token, previousSteps: await results(tx, row) };
+    const stepHistory = await results(tx, row, true);
+    return { objective: publicObjective(row, true), leaseToken: row.lease_token,
+      previousSteps: stepHistory.filter(({ revision }) => revision === row.revision), stepHistory };
   });
 }
 
@@ -257,13 +259,15 @@ export async function submitObjectivePlan(db: Db, registry: CapabilityRegistry, 
       const previous = (await tx.query<{ id: string; agent_id: string }>(
         `SELECT t.id,t.agent_id FROM objective_steps s JOIN tasks t ON t.tenant_id=s.tenant_id AND t.id=s.task_id
          JOIN agents a ON a.tenant_id=t.tenant_id AND a.id=t.agent_id AND a.enabled
-         WHERE s.tenant_id=$1 AND s.objective_id=$2 AND s.step_key=$3 AND t.verified_evidence_id IS NOT NULL
+         WHERE s.tenant_id=$1 AND s.objective_id=$2 AND t.verified_evidence_id IS NOT NULL AND t.status='succeeded'
            AND t.input->'operation'=$4::jsonb AND coalesce(t.input->'dependsOn','[]'::jsonb)=$5::jsonb
-         ORDER BY s.revision DESC LIMIT 1`,
-        [row.tenant_id, id, key, JSON.stringify(request.input.operation), JSON.stringify(request.dependsOn)],
+           AND t.agent_id=ANY($6::uuid[]) AND NOT(t.id=ANY($7::uuid[]))
+         ORDER BY (s.step_key=$3) DESC,s.revision DESC,s.step_key LIMIT 1`,
+        [row.tenant_id, id, key, JSON.stringify(request.input.operation), JSON.stringify(request.dependsOn),
+          row.executor_ids, [...recorded.values()]],
       )).rows[0];
       let taskId;
-      if (previous && row.executor_ids.includes(previous.agent_id) &&
+      if (previous &&
         (request.capability.eligible?.(request.parameters, { ...sponsor, agentId: previous.agent_id }) ?? !request.capability.visible)) {
         taskId = previous.id;
         reused.push(key);

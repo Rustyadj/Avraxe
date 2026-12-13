@@ -401,6 +401,14 @@ test("procedures require original verified execution traces, owner approval, and
   const md = await agentsMarkdown(db, owner.principal, agent.id, null);
   assert.match(md, /## Verified procedures/);
   assert.match(md, /deploy-check/);
+  const revision = await proposeProcedure(db, runtime, agent.id, { ...base,
+    strategy: "Probe health twice, then independently read it back", evidenceTaskIds: [task.id] });
+  await decideProcedure(db, owner.principal, revision.id, { decision: "approve" });
+  const revised = await exportCraft(db, owner.principal, agent.id, revision.id);
+  assert.equal(revised.metadata.id, craft.metadata.id);
+  assert.deepEqual(revised.metadata.provenance.slice(0, -1), craft.metadata.provenance);
+  assert.equal(revised.metadata.provenance.at(-1)?.parent, craft.digest);
+  assert.equal((await importCraft(db, owner.principal, agent.id, revised)).digest, revised.digest);
 });
 
 test("portable export/import treats imported memory as external claims; the cognitive tick runs end to end", async () => {

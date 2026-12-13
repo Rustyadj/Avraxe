@@ -27,6 +27,10 @@ cd "$(dirname "$0")/.."
 DOMAIN="${AVRAXE_DOMAIN:-}"
 if [[ -n "$DOMAIN" ]]; then
   [[ "$DOMAIN" =~ ^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$ ]] || die "invalid domain: $DOMAIN"
+  if [[ -n "${AVRAXE_EXPECTED_DNS_IPS:-}" ]]; then
+    read -r -a dns_addresses <<< "$AVRAXE_EXPECTED_DNS_IPS"
+    bash scripts/check-public-https.sh --dns-only "$DOMAIN" "${dns_addresses[@]}"
+  fi
 fi
 [[ "$(id -u)" == 0 ]] || die "run as root: secrets are chowned to the container uid"
 

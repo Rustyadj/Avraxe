@@ -36,7 +36,8 @@ export type Topic =
   | "workstation.command_finished"
   | "workstation.command_cancelled"
   | "workstation.command_failed"
-  | "knowledge.revision_recorded";
+  | "knowledge.revision_recorded"
+  | "knowledge.revision_imported";
 
 /** Append an event. Call with the transaction that made the change it describes. */
 export async function emit(q: Queryable, tenantId: string, topic: Topic, aggregateId: string, payload: Record<string, unknown> = {}) {

@@ -139,6 +139,41 @@ export async function setDeviceGrants(db: Db, principal: Principal, id: string, 
   });
 }
 
+const delegatedActions = ["system.info", "screen.capture"];
+
+export async function deviceAgentGrant(db: Db, principal: Principal, deviceId: string, agentId: string, input?: Record<string, unknown>) {
+  requireOwner(principal);
+  const actions = input?.actions;
+  if (input && (!Array.isArray(actions) || actions.length > delegatedActions.length ||
+      actions.some((action) => !delegatedActions.includes(action)))) throw badRequest("Select supported device observation actions");
+  return withTransaction(db, async (tx) => {
+    const device = await loadDevice(tx, principal, deviceId, Boolean(input));
+    const scope = [principal.tenantId, deviceId, agentId];
+    const agent = (await tx.query<{ enabled: boolean }>("SELECT enabled FROM agents WHERE tenant_id=$1 AND id=$2", [principal.tenantId, agentId])).rows[0];
+    if (!agent) throw notFound("Agent");
+    if (!input) {
+      const grant = (await tx.query<{ actions: string[] }>(
+        "SELECT actions FROM agent_device_grants WHERE tenant_id=$1 AND device_id=$2 AND agent_id=$3", scope)).rows[0];
+      return { agentId, deviceId, actions: grant?.actions ?? [] };
+    }
+    const allowed = delegatedActions.filter((action) => (actions as string[]).includes(action));
+    if (allowed.length) {
+      if (device.status === "revoked" || !agent.enabled) throw conflict("The device or agent is unavailable");
+      if (allowed.some((action) => !device.grants.includes(ACTIONS[action]!))) throw conflict("The device must allow each delegated action");
+      await tx.query(`INSERT INTO agent_device_grants (tenant_id,device_id,agent_id,actions) VALUES ($1,$2,$3,$4)
+        ON CONFLICT (tenant_id,device_id,agent_id) DO UPDATE SET actions=excluded.actions`, [...scope, allowed]);
+    } else {
+      await tx.query("DELETE FROM agent_device_grants WHERE tenant_id=$1 AND device_id=$2 AND agent_id=$3", scope);
+    }
+    const cancelled = await tx.query(`UPDATE device_commands c SET status='cancelled', error='agent grant withdrawn', finished_at=clock_timestamp()
+      FROM principals p WHERE c.tenant_id=$1 AND c.device_id=$2 AND p.tenant_id=c.tenant_id AND p.id=c.principal_id
+      AND p.agent_id=$3 AND c.status='queued' AND NOT(c.action=ANY($4))`, [...scope, allowed]);
+    await audit(tx, { tenantId: principal.tenantId, deviceId, principalId: principal.principalId, event: "agent.grants_changed",
+      detail: { agentId, actions: allowed, cancelled: cancelled.rowCount } });
+    return { agentId, deviceId, actions: allowed };
+  });
+}
+
 /** Action prefixes (before the dot) allowed by a grant list; each prefix belongs to exactly one grant. */
 function grantsToPrefixes(grants: string[]): string[] {
   const prefixes = new Set<string>();
@@ -173,10 +208,9 @@ export async function setDeviceStatus(db: Db, principal: Principal, id: string, 
 }
 
 export async function enqueueCommand(db: Db, principal: Principal, deviceId: string, input: Record<string, unknown>) {
-  requireTenantWide(principal);
   requirePermission(principal, "write");
   const action = text(input.action, "action", 64);
-  const grant = ACTIONS[action];
+  const grant = Object.hasOwn(ACTIONS, action) ? ACTIONS[action] : undefined;
   if (!grant) throw badRequest(`Unknown action ${action}; known: ${Object.keys(ACTIONS).join(", ")}`);
   const args = input.args === undefined ? {} : input.args;
   if (typeof args !== "object" || args === null || Array.isArray(args)) throw badRequest("args must be an object");
@@ -184,9 +218,16 @@ export async function enqueueCommand(db: Db, principal: Principal, deviceId: str
   const timeoutMs = input.timeoutMs === undefined ? 60_000 : Number(input.timeoutMs);
   if (!Number.isInteger(timeoutMs) || timeoutMs < 1000 || timeoutMs > 600_000) throw badRequest("timeoutMs must be 1000–600000");
   return withTransaction(db, async (tx) => {
-    const d = await loadDevice(tx, principal, deviceId);
+    const d = await loadDevice(tx, principal, deviceId, true);
     if (d.status !== "active") throw new AppError(409, "DEVICE_NOT_ACTIVE", `Device is ${d.status}`);
     if (!d.grants.includes(grant)) throw new AppError(403, "GRANT_REQUIRED", `Device has no "${grant}" grant`, { grant });
+    if (principal.agentId) {
+      const permitted = await tx.query(`SELECT 1 FROM agent_device_grants g JOIN agents a
+        ON a.tenant_id=g.tenant_id AND a.id=g.agent_id AND a.enabled
+        WHERE g.tenant_id=$1 AND g.device_id=$2 AND g.agent_id=$3 AND $4=ANY(g.actions)`,
+      [principal.tenantId, deviceId, principal.agentId, action]);
+      if (!permitted.rowCount) throw new AppError(403, "GRANT_REQUIRED", "This agent has no grant for the device action");
+    }
     // Queue lifetime: the command must be picked up and finished within its timeout plus a pickup window.
     const { rows } = await tx.query<{ id: string }>(
       `INSERT INTO device_commands (tenant_id, device_id, principal_id, action, args, timeout_ms, expires_at)
@@ -216,10 +257,11 @@ export interface Command {
 const COMMAND_COLUMNS = "id, device_id, principal_id, action, args, status, result, error, timeout_ms, created_at, delivered_at, finished_at, expires_at";
 
 export async function getCommand(q: Queryable, principal: Principal, id: string): Promise<Command> {
-  requireTenantWide(principal);
   requirePermission(principal, "read");
   await expireCommands(q);
-  const { rows } = await q.query<Command>(`SELECT ${COMMAND_COLUMNS} FROM device_commands WHERE tenant_id = $1 AND id = $2`, [principal.tenantId, id]);
+  const { rows } = await q.query<Command>(`SELECT ${COMMAND_COLUMNS} FROM device_commands
+    WHERE tenant_id=$1 AND id=$2 AND ($3::uuid IS NULL OR principal_id=$4)`,
+  [principal.tenantId, id, principal.agentId ?? null, principal.principalId]);
   if (!rows[0]) throw notFound("Command");
   return rows[0];
 }
@@ -340,26 +382,35 @@ export async function pollCommands(db: Db, device: LinkedDevice, input: Record<s
   }
   const deadline = Date.now() + Math.min(Math.max(waitMs, 0), 30_000);
   for (;;) {
-    const status = (await db.query<{ status: Device["status"]; grants: string[] }>("SELECT status, grants FROM devices WHERE id = $1", [device.id])).rows[0]!;
-    if (status.status === "revoked") return { terminate: true, commands: [] };
-    if (status.status === "active") {
-      await expireCommands(db);
-      const { rows } = await db.query<Command>(
-        `UPDATE device_commands SET status = 'delivered', delivered_at = clock_timestamp()
-          WHERE id IN (SELECT id FROM device_commands WHERE device_id = $1 AND status = 'queued'
-                        ORDER BY created_at LIMIT ${DELIVER_BATCH} FOR UPDATE SKIP LOCKED)
-          RETURNING ${COMMAND_COLUMNS}`, [device.id]);
-      if (rows.length) {
-        for (const c of rows) await audit(db, { tenantId: device.tenantId, deviceId: device.id, commandId: c.id, event: "command.delivered", detail: { action: c.action } });
-        return {
-          paused: false,
-          grants: status.grants,
-          commands: rows.sort((a, b) => a.created_at.getTime() - b.created_at.getTime())
-            .map((c) => ({ id: c.id, action: c.action, args: c.args, timeoutMs: c.timeout_ms })),
-        };
+    await expireCommands(db);
+    const { status, grants, commands } = await withTransaction(db, async (tx) => {
+      const { status, grants } = (await tx.query<Pick<Device, "status" | "grants">>(
+        "SELECT status, grants FROM devices WHERE tenant_id=$1 AND id=$2 FOR UPDATE",
+        [device.tenantId, device.id])).rows[0]!;
+      const commands = [];
+      if (status === "active" && !isClosed()) {
+        const { rows } = await tx.query<Command>(
+          `UPDATE device_commands SET status='delivered', delivered_at=clock_timestamp()
+            WHERE id IN (SELECT c.id FROM device_commands c
+              JOIN principals p ON p.tenant_id=c.tenant_id AND p.id=c.principal_id
+              WHERE c.tenant_id=$1 AND c.device_id=$2 AND c.status='queued'
+              AND c.expires_at>clock_timestamp() AND (p.agent_id IS NULL OR (p.enabled
+                AND EXISTS (SELECT 1 FROM api_tokens k WHERE k.principal_id=p.id AND k.revoked_at IS NULL
+                  AND (k.expires_at IS NULL OR k.expires_at>clock_timestamp()))
+                AND EXISTS (SELECT 1 FROM agent_device_grants g JOIN agents a
+                  ON a.tenant_id=g.tenant_id AND a.id=g.agent_id AND a.enabled
+                  WHERE g.tenant_id=c.tenant_id AND g.device_id=c.device_id AND g.agent_id=p.agent_id AND c.action=ANY(g.actions))))
+              ORDER BY c.created_at,c.id LIMIT ${DELIVER_BATCH} FOR UPDATE OF c SKIP LOCKED)
+            RETURNING ${COMMAND_COLUMNS}`, [device.tenantId, device.id]);
+        for (const c of rows.sort((a, b) => a.created_at.getTime() - b.created_at.getTime() || a.id.localeCompare(b.id))) {
+          await audit(tx, { tenantId: device.tenantId, deviceId: device.id, commandId: c.id, event: "command.delivered", detail: { action: c.action } });
+          commands.push({ id: c.id, action: c.action, args: c.args, timeoutMs: c.timeout_ms });
+        }
       }
-    }
-    if (Date.now() >= deadline || isClosed()) return { paused: status.status === "paused", grants: status.grants, commands: [] };
+      return { status, grants, commands };
+    });
+    if (status === "revoked") return { terminate: true, commands: [] };
+    if (commands.length || Date.now() >= deadline || isClosed()) return { paused: status === "paused", grants, commands };
     await new Promise((r) => setTimeout(r, 400));
   }
 }

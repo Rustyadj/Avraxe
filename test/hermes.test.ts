@@ -46,7 +46,8 @@ test("Hermes uses broker scope, keeps prompt text out of audit arguments and clo
     assert.deepEqual(await runtime.execute(req, signal), { text: '{"rationale":"verified plan"}', actualModel: null });
     await assert.rejects(runtime.execute(req, signal), { message: "Hermes provider rejected the credential", status: 401 });
     assert.deepEqual(calls.map(({ method }) => method), ["POST", "POST", "DELETE", "POST", "POST", "DELETE"]);
-    assert.deepEqual(calls[1]?.body.secrets, ["OPENROUTER_API_KEY"]);
+    assert.equal(calls[1]?.body.agentSecret, "OPENROUTER_API_KEY");
+    assert.equal(calls[1]?.body.secrets, undefined);
     assert.doesNotMatch(JSON.stringify(calls[1]?.body.argv), /Private plan/);
     assert.match(JSON.stringify(calls[1]?.body.env), /Private plan with literal/);
   } finally {
