@@ -22,5 +22,8 @@ Test DB: `AVRAXE_TEST_DATABASE_URL=postgres://postgres:avraxe_test@127.0.0.1:554
 - [x] full regression suite 136/136; CI green on #35 and #36
 - [x] compose/env/systemd/Traefik wiring; Site relay project + plugin instructions
 - [x] merged (#35, #36), deployed 6bb7951, live acceptance 1–15 verified (see CHATGPT_VOICE_INTEGRATION.md)
-- [ ] owner: build the Site, add the secret, install the plugin, run tests 16–18 on iPhone
+- [x] owner built the Site and plugin; relay published at avraxe-os-voice-relay.rustyadj.chatgpt.site
+- [x] gateway 1.1 repair (branch claude/ecstatic-einstein-z0w8bc): Accept 406, relay auth/error shaping, lenient args,
+      canonical tool names with aliases, bridge-aware roster, short task IDs, relay /health; 144/144 tests
+- [ ] owner: deploy 1.1 on the VPS, check IPv6, republish the Site, open /health, refresh plugin, iPhone text + voice tests
 - [ ] owner decision: connect Hermes Lisa (Andrea's agent)?

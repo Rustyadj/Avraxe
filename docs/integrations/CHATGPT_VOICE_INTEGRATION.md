@@ -57,7 +57,7 @@ Every agent reply comes from a real runtime execution recorded as a durable task
 | Hermes agents | `hermes` | Bridge forwards to a Hermes API server on loopback, only for agents listed in the bridge's grant list |
 
 Agents reached through the bridge answer and plan; they don't run commands. Real changes go through
-`avraxe_take_the_wheel`, which creates a verified Avraxe operation for an agent holding a capability grant, or a
+`take_the_wheel`, which creates a verified Avraxe operation for an agent holding a capability grant, or a
 durable task for the lead agent. Raw shell access is not exposed through ChatGPT.
 
 ### Controlling the app
@@ -68,18 +68,23 @@ deliberately not a tool).
 
 | Tool | Effect | Hints |
 |---|---|---|
-| avraxe_list_agents, avraxe_get_agent_status, avraxe_get_agent_capabilities | discover agents, availability, grants | read-only |
-| avraxe_switch_agent | selects the agent for later messages (persisted per session) | idempotent |
-| avraxe_chat_with_agent | durable chat task; waits up to 45 s, else returns the task ID | write, idempotent per requestId |
-| avraxe_assign_task, avraxe_delegate_task (by skill), avraxe_take_the_wheel | durable work | write, idempotent |
-| avraxe_coordinate_agents, avraxe_get_coordination_status | fan-out to 2–6 agents, lead synthesizes their actual answers | write / read |
-| avraxe_get_task_status, avraxe_list_active_tasks, avraxe_list_blocked_tasks, avraxe_list_objectives | status | read-only |
-| avraxe_resume_task | re-queues failed chat work once | write, idempotent |
-| avraxe_cancel_task | cancels queued/running work | destructive |
-| avraxe_memory_recall, avraxe_memory_history | current facts; full correction history with provenance | read-only |
-| avraxe_remember, avraxe_memory_correct | write or supersede a fact (old version kept in history) | write |
-| avraxe_get_system_status, avraxe_get_activity_summary | health, schema, bridge, task counts | read-only |
-| avraxe_configure_agent, avraxe_reauthorize_operation | enable/disable agent, model, nicknames; reauthorize an operation | owner only, destructive |
+| list_agents | live roster: availability (checked against the host bridge), health, current activity | read-only |
+| get_agent_status, get_agent_capabilities | one agent's live tasks, threads, blockers; what it can do | read-only |
+| switch_agent | selects the agent for later messages (persisted per session) | idempotent |
+| message_agent | durable chat task; waits up to 45 s, else returns the task ID | write, idempotent per requestId |
+| assign_task, delegate_task (by skill), take_the_wheel | durable work; returns the task ID immediately | write, idempotent |
+| coordinate_agents, get_coordination_status | fan-out to 2–6 agents, lead synthesizes their actual answers | write / read |
+| get_task_status, list_tasks (active / completed / all), list_blocked_tasks, list_objectives | status; task IDs may be the spoken 8-character short form | read-only |
+| resume_task | re-queues failed chat work once | write, idempotent |
+| cancel_task | cancels queued/running work | destructive |
+| memory_recall, memory_history | current facts; full correction history with provenance | read-only |
+| remember, memory_correct | write or supersede a fact (old version kept in history) | write |
+| system_health, get_activity_summary | database, worker, bridge, per-agent connectivity; recent activity | read-only |
+| configure_agent, reauthorize_operation | enable/disable agent, model, nicknames; reauthorize an operation | owner only, destructive |
+
+Gateway 1.0 published these with an `avraxe_` prefix (and `avraxe_chat_with_agent`, `avraxe_list_active_tasks`,
+`avraxe_get_system_status`). Those names are no longer listed but stay callable, because ChatGPT caches a plugin's
+tool list until it is refreshed.
 
 ## Security
 
@@ -131,7 +136,48 @@ rolls the two API replicas one at a time, then installs the MCP-only Traefik rou
 Roll back: `scripts/rollback.sh` (previous image; migration 023's tables are unused by older code and can stay),
 `rm <traefik dynamic dir>/avraxe.yml` to take the route down, `systemctl disable --now avraxe-native-bridge`.
 
-## Owner setup in ChatGPT (cannot be done for you: it needs your ChatGPT login)
+## Repair: tools recognized but not invocable (2026-12-13, gateway 1.1)
+
+Symptom: ChatGPT on iPhone recognizes **@Avraxe OS** but cannot run `list_agents`.
+
+Diagnosis (public endpoints probed from outside, code reproduced against real Postgres):
+
+| Finding | Evidence | Fix |
+|---|---|---|
+| The gateway refused any POST whose `Accept` did not list both `application/json` and `text/event-stream` with **406**, and the relay forwarded the caller's `Accept` unchanged. A client or proxy sending `Accept: application/json` (or none) could initialize nothing and call nothing. | New test reproduces it: with the fix removed, `initialize` with `Accept: application/json` returns 406 | Gateway rewrites a narrow Accept (it always answers JSON); relay always sends the full Accept and `Content-Type` |
+| The relay passed the gateway's `401` and `WWW-Authenticate: Bearer realm="avraxe"` straight to ChatGPT. A missing or stale Site secret therefore looked like an expired *plugin* sign-in. | Relay code; the Site's own `/mcp` challenge (`resource_metadata` at auth.openai.com) is a different realm | Relay turns a rejected gateway credential into a spoken tool error `RELAY_CREDENTIAL_REJECTED`, never a sign-in challenge |
+| Relay failures (unconfigured, unreachable, 5xx) came back as bare HTTP errors without the JSON-RPC id, which ChatGPT shows as a generic connection failure. | Relay code | Tool calls get `isError` results ChatGPT can read aloud; other requests get JSON-RPC errors with their id; one retry on a dropped connection |
+| Arguments as models send them were refused: `null` for optional fields, extra keys, free-text `session` / `requestId`. `list_agents` takes only `session`, so `{"session":"ChatGPT Voice"}` failed with `Invalid argument`. | Gateway code; new test | Dispatcher drops nulls and undeclared keys and normalizes IDs before strict validation |
+| The domain publishes an AAAA record (`2a02:4780:4:d29c::1`) while IPv6 :443 is refused on the host (see Known limits). ChatGPT Sites run on Cloudflare, which can connect to origins over IPv6. | DNS query 2026-12-13 | Owner step 2 below; `/health` on the Site shows whether the Site can reach the gateway |
+| Voice said "Task 1a2b3c4d" but tools required the full UUID. | Gateway code | `get_task_status` / `cancel_task` accept the 8-character short ID (or 6+ leading/trailing characters) |
+| `list_agents` reported configuration, not connectivity: agents showed available while the host bridge was down. | Gateway code | Availability now checks the bridge's live `/healthz` (runtime served, Hermes target granted); `system_health` reports worker staleness |
+
+## Deploy gateway 1.1 and update the Site (owner, on the VPS and in ChatGPT)
+
+This session had no shell on the VPS, so these steps are yours. Nothing here changes the gateway secret.
+
+1. **Gateway** (VPS, `/opt/avraxe`, at the merged commit): `git pull && AVRAXE_DOMAIN=avraxe.srv1427612.hstgr.cloud AVRAXE_ROUTE_SCOPE=mcp scripts/deploy.sh`.
+   No migration; rollback is `scripts/rollback.sh`.
+2. **IPv6** (VPS): `curl -6 -sS -o /dev/null -w '%{http_code}\n' -X POST https://avraxe.srv1427612.hstgr.cloud/mcp`.
+   Anything but `401`/`415` means IPv6 is broken for the gateway. Either remove the AAAA record for
+   `avraxe.srv1427612.hstgr.cloud` in the Hostinger DNS panel, or publish Traefik's 443 on IPv6 too.
+3. **Site relay** (ChatGPT web, the Plugin Creator / Sites conversation that built `avraxe-os-voice-relay`):
+   "Update the existing site's server to exactly the attached file, keep its settings and audience, and publish."
+   Attach `integrations/chatgpt/site-relay/src/index.js`.
+4. **Check the chain**: open `https://avraxe-os-voice-relay.rustyadj.chatgpt.site/health` signed in as yourself. It
+   must say `"status":"ok"`, list the tools, and show Claude Code, Codex and Hermes Nathan with `available: true`.
+   `credential rejected` → set `AVRAXE_GATEWAY_TOKEN` again in the Site's settings (value from
+   `/opt/avraxe/secrets/chatgpt-gateway.json`, never pasted into chat); `gateway unreachable` → step 2.
+5. **Refresh the plugin**: Plugins → Personal → Created by you → Avraxe OS → check the tool list shows
+   `list_agents` etc.; paste the new `integrations/chatgpt/plugin/INSTRUCTIONS.md`.
+6. **iPhone**: text first, then voice (GPT-Live): "@Avraxe OS list my live agents." → "Ask Claude Code what it's
+   working on." → "Assign Codex a task to summarize today's activity." → "What's the status of that task?" →
+   "Ask Hermes Nathan for an update." Approve write actions on screen; Live does not take spoken approval.
+
+Optional, for automated end-to-end checks without a browser: ask ChatGPT to "generate a Sign in with ChatGPT
+bypass token for this site", store it as a secret, and call the relay with `OAI-Sites-Authorization: Bearer <token>`.
+
+## Owner setup in ChatGPT (first-time; already done for avraxe-os-voice-relay)
 
 1. In ChatGPT on the web or desktop, open **Sites** and start a new site. Paste this prompt and attach
    `integrations/chatgpt/site-relay/src/index.js` (or paste its contents):
@@ -139,15 +185,11 @@ Roll back: `scripts/rollback.sh` (previous image; migration 023's tables are unu
    > attached file: serve its default export as the request handler, and do not add pages or change the code.
    > It is an MCP server at /mcp. Then make it a plugin named "Avraxe OS" with the description "A voice-enabled
    > interface for communicating with, coordinating, and operating authorized Avraxe AI agents."
-2. In the site's **More actions → Settings**, add the secret `AVRAXE_GATEWAY_TOKEN` (the value Claude gives you
-   separately, never in chat), the variable `AVRAXE_MCP_URL` = `https://avraxe.srv1427612.hstgr.cloud/mcp`, and
-   optionally `OWNER_EMAIL` = your ChatGPT email.
+2. In the site's **More actions → Settings**, add the secret `AVRAXE_GATEWAY_TOKEN` (never in chat), the variable
+   `AVRAXE_MCP_URL` = `https://avraxe.srv1427612.hstgr.cloud/mcp`, and optionally `OWNER_EMAIL` = your ChatGPT email.
 3. Keep the audience as **only me**, then deploy the site.
 4. Open the plugin card, choose **Install**, then connect it. Paste `integrations/chatgpt/plugin/INSTRUCTIONS.md`
    as the plugin instructions if asked.
-5. On the iPhone: open ChatGPT, start voice, and say "Using Avraxe OS, list my agents." Approve the on-screen tool
-   prompt the first time. Then: "Ask Claude Code what two plus two is." → "Switch to Codex and ask for a status
-   report." → "Assign Codex a task to summarize today's activity." → "What's the status of that task?"
 
 ## Status (2026-12-13)
 
@@ -174,7 +216,7 @@ Claude Code (claude, claude-opus-5-5), Hermes Nathan (hermes, nathan2).
 | 13 | Unauthorized rejected | Verified | no token or bad token returns 401; `/`, `/api`, `/readyz` return 404 publicly |
 | 14 | No duplicate tasks | Verified | the same request returned the same task ID |
 | 15 | Restart keeps tasks | Verified | worker stopped, task queued, both API replicas and the worker restarted, then the task completed |
-| 16 | iPhone GPT-Live discovers the plugin | Awaiting owner | needs the Site and plugin in your ChatGPT account (steps above) |
+| 16 | iPhone GPT-Live discovers the plugin | Awaiting owner | Site published (relay answers with the Sites OAuth challenge); owner reports tools not invocable → repair above, steps 1–6 |
 | 17 | Spoken instruction → real execution | Awaiting owner | same |
 | 18 | ChatGPT speaks the result | Awaiting owner | same |
 

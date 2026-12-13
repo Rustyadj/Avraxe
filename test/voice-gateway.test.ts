@@ -30,11 +30,11 @@ function agentRuntime(id: string, requests: RuntimeRequest[], answer?: (r: Runti
   };
 }
 
-async function stack(options: { limits?: { perMinute: number; writesPerMinute: number } } = {}) {
+async function stack(options: { limits?: { perMinute: number; writesPerMinute: number }; bridgeHealthUrl?: string } = {}) {
   const { db, drop } = await testDatabase();
   const requests: RuntimeRequest[] = [];
   const registry = new RuntimeRegistry().register(agentRuntime("claude", requests)).register(agentRuntime("codex", requests));
-  const app = createApp({ db, registry, embedder: null, vectorMaxDistance: 0.35, chatWaitMs: 0, log: () => {} });
+  const app = createApp({ db, registry, embedder: null, vectorMaxDistance: 0.35, chatWaitMs: 0, log: () => {}, bridgeHealthUrl: options.bridgeHealthUrl ?? null });
   app.listen(0, "127.0.0.1");
   await once(app, "listening");
   const origin = `http://127.0.0.1:${(app.address() as AddressInfo).port}`;
@@ -104,10 +104,10 @@ test("gateway rejects unauthenticated, viewer and agent-bound callers; operators
     assert.deepEqual((await owner.listTools()).tools.map((t) => t.name).sort(), [...GATEWAY_TOOL_NAMES].sort());
     const operator = await createPrincipal(s.db, s.owner.principal, { name: "Operator", role: "operator" });
     const names = (await (await s.connect(operator.token)).listTools()).tools.map((t) => t.name);
-    assert.ok(!names.includes("avraxe_configure_agent") && !names.includes("avraxe_reauthorize_operation") && names.includes("avraxe_chat_with_agent"));
+    assert.ok(!names.includes("configure_agent") && !names.includes("reauthorize_operation") && names.includes("message_agent"));
     const tools = (await owner.listTools()).tools;
-    assert.equal(tools.find((t) => t.name === "avraxe_cancel_task")!.annotations!.destructiveHint, true);
-    assert.equal(tools.find((t) => t.name === "avraxe_list_agents")!.annotations!.readOnlyHint, true);
+    assert.equal(tools.find((t) => t.name === "cancel_task")!.annotations!.destructiveHint, true);
+    assert.equal(tools.find((t) => t.name === "list_agents")!.annotations!.readOnlyHint, true);
     const audited = await s.db.query("SELECT count(*)::int AS n FROM voice_audit");
     assert.equal(audited.rows[0].n, 0, "listing tools is not a tool call");
   } finally {
@@ -123,11 +123,11 @@ test("discover, chat with attribution, switch agents, refuse ambiguity, never an
     const hermes = await createAgent(s.db, s.owner.principal, { name: "Hermes", role: "Researcher", runtime: "hermes", model: "nathan2" });
     await s.worker.start();
     const c = await s.connect();
-    const listed = await s.call(c, "avraxe_list_agents");
+    const listed = await s.call(c, "list_agents");
     assert.equal(listed.agents.length, 3);
     assert.equal(listed.agents.find((a: Json) => a.id === hermes.id).available, false, "hermes runtime not configured here");
 
-    const reply = await s.call(c, "avraxe_chat_with_agent", { agent: "claude", message: "What is two plus two?", requestId: "r1" });
+    const reply = await s.call(c, "message_agent", { agent: "claude", message: "What is two plus two?", requestId: "r1" });
     assert.equal(reply.status, "completed");
     assert.equal(reply.agent.id, claude.id);
     assert.match(reply.result, /^\[claude\] reply to:.*What is two plus two/);
@@ -135,34 +135,34 @@ test("discover, chat with attribution, switch agents, refuse ambiguity, never an
     assert.match(reply.speech, /^Claude Code says:/);
     assert.equal(s.requests.at(-1)!.model, "opus");
 
-    const again = await s.call(c, "avraxe_chat_with_agent", { agent: "claude", message: "What is two plus two?", requestId: "r1-retry" });
+    const again = await s.call(c, "message_agent", { agent: "claude", message: "What is two plus two?", requestId: "r1-retry" });
     assert.equal(again.taskId, reply.taskId, "an identical request within the window is not run twice");
     assert.equal(again.duplicate, true);
     const tasks = await s.db.query("SELECT count(*)::int AS n FROM tasks WHERE agent_id = $1", [claude.id]);
     assert.equal(tasks.rows[0].n, 1);
 
-    const none = await s.call(c, "avraxe_chat_with_agent", { message: "hello" });
+    const none = await s.call(c, "message_agent", { message: "hello" });
     assert.equal(none.error.code, "AGENT_NOT_SELECTED");
-    await s.call(c, "avraxe_switch_agent", { agent: "Codex" });
-    const codexReply = await s.call(c, "avraxe_chat_with_agent", { message: "Status report please" });
+    await s.call(c, "switch_agent", { agent: "Codex" });
+    const codexReply = await s.call(c, "message_agent", { message: "Status report please" });
     assert.equal(codexReply.agent.id, codex.id);
     assert.match(codexReply.result, /^\[codex\]/);
-    await s.call(c, "avraxe_switch_agent", { agent: "Claude Code" });
-    assert.equal((await s.call(c, "avraxe_chat_with_agent", { message: "And you?" })).agent.id, claude.id);
+    await s.call(c, "switch_agent", { agent: "Claude Code" });
+    assert.equal((await s.call(c, "message_agent", { message: "And you?" })).agent.id, claude.id);
 
-    const ambiguous = await s.call(c, "avraxe_chat_with_agent", { agent: "software engineer", message: "hi" });
+    const ambiguous = await s.call(c, "message_agent", { agent: "software engineer", message: "hi" });
     assert.equal(ambiguous.error.code, "AGENT_NOT_FOUND", "roles are not names; delegate_task routes by role");
-    const tie = await s.call(c, "avraxe_delegate_task", { instruction: "Refactor the parser", skill: "software engineer" });
+    const tie = await s.call(c, "delegate_task", { instruction: "Refactor the parser", skill: "software engineer" });
     assert.equal(tie.error.code, "AGENT_AMBIGUOUS");
     assert.equal(tie.error.candidates.length, 2);
 
     const before = (await s.db.query("SELECT count(*)::int AS n FROM tasks")).rows[0].n;
-    const down = await s.call(c, "avraxe_chat_with_agent", { agent: "Hermes", message: "research this" });
+    const down = await s.call(c, "message_agent", { agent: "Hermes", message: "research this" });
     assert.equal(down.error.code, "AGENT_UNAVAILABLE");
     assert.equal((await s.db.query("SELECT count(*)::int AS n FROM tasks")).rows[0].n, before, "nothing was queued and nothing was invented");
 
     const audit = await s.db.query("SELECT tool, outcome, code FROM voice_audit ORDER BY id");
-    assert.ok(audit.rows.some((r: Json) => r.tool === "avraxe_chat_with_agent" && r.outcome === "error" && r.code === "AGENT_UNAVAILABLE"));
+    assert.ok(audit.rows.some((r: Json) => r.tool === "message_agent" && r.outcome === "error" && r.code === "AGENT_UNAVAILABLE"));
     assert.ok(audit.rows.every((r: Json) => !JSON.stringify(r).includes("research this")), "arguments are digested, not stored");
   } finally {
     await s.close();
@@ -175,20 +175,20 @@ test("memory: persists across sessions, corrections replace stale facts in curre
     await createAgent(s.db, s.owner.principal, { name: "Claude Code", role: "Engineer", runtime: "claude", model: "opus" });
     await s.worker.start();
     const first = await s.connect();
-    const stored = await s.call(first, "avraxe_remember", { agent: "Claude Code", content: "The owner's favourite colour is Ocean blue", factKey: "owner.colour" });
+    const stored = await s.call(first, "remember", { agent: "Claude Code", content: "The owner's favourite colour is Ocean blue", factKey: "owner.colour" });
     await first.close();
     const second = await s.connect();
-    const recalled = await s.call(second, "avraxe_memory_recall", { agent: "Claude Code", query: "favourite colour" });
+    const recalled = await s.call(second, "memory_recall", { agent: "Claude Code", query: "favourite colour" });
     assert.match(recalled.memories[0].content, /Ocean blue/);
-    const chat = await s.call(second, "avraxe_chat_with_agent", { agent: "Claude Code", message: "What is my favourite colour?" });
+    const chat = await s.call(second, "message_agent", { agent: "Claude Code", message: "What is my favourite colour?" });
     assert.match(chat.result, /knows: ocean/, "the kernel injected the remembered fact into the agent's context");
-    const fixed = await s.call(second, "avraxe_memory_correct", { agent: "Claude Code", memoryId: stored.memoryId,
+    const fixed = await s.call(second, "memory_correct", { agent: "Claude Code", memoryId: stored.memoryId,
       content: "The owner's favourite colour is Forest green", reason: "Owner corrected it" });
     assert.equal(fixed.supersedes, stored.memoryId);
-    const now = await s.call(second, "avraxe_memory_recall", { agent: "Claude Code", query: "favourite colour" });
+    const now = await s.call(second, "memory_recall", { agent: "Claude Code", query: "favourite colour" });
     assert.ok(now.memories.some((m: Json) => /Forest green/.test(m.content)));
     assert.ok(!now.memories.some((m: Json) => /Ocean blue/.test(m.content)), "superseded fact excluded from current recall");
-    const hist = await s.call(second, "avraxe_memory_history", { agent: "Claude Code", about: "colour owner favourite" });
+    const hist = await s.call(second, "memory_history", { agent: "Claude Code", about: "colour owner favourite" });
     assert.ok(hist.versions.some((v: Json) => /Ocean blue/.test(v.content) && !v.current));
     assert.ok(hist.versions.some((v: Json) => /Forest green/.test(v.content) && v.current && v.reason === "Owner corrected it"));
     const ingested = await s.db.query("SELECT count(*)::int AS n FROM memory_ingestion WHERE source_ref LIKE 'chatgpt-voice:task:%'");
@@ -203,9 +203,9 @@ test("tasks survive a dropped voice session and an API/worker restart; blocked, 
   try {
     const claude = await createAgent(s.db, s.owner.principal, { name: "Claude Code", role: "Engineer", runtime: "claude", model: "opus" });
     const c = await s.connect();
-    const assigned = await s.call(c, "avraxe_assign_task", { agent: "Claude Code", instruction: "Audit the Avraxe README for broken links", requestId: "t1" });
+    const assigned = await s.call(c, "assign_task", { agent: "Claude Code", instruction: "Audit the Avraxe README for broken links", requestId: "t1" });
     assert.equal(assigned.status, "queued");
-    const replay = await s.call(c, "avraxe_assign_task", { agent: "Claude Code", instruction: "Audit the Avraxe README for broken links", requestId: "t1" });
+    const replay = await s.call(c, "assign_task", { agent: "Claude Code", instruction: "Audit the Avraxe README for broken links", requestId: "t1" });
     assert.equal(replay.taskId, assigned.taskId);
     await c.close(); // the voice call ends before any worker runs
 
@@ -220,7 +220,7 @@ test("tasks survive a dropped voice session and an API/worker restart; blocked, 
     await client.connect(new StreamableHTTPClientTransport(new URL("/mcp", origin2), { requestInit: { headers: { authorization: `Bearer ${s.gateway.token}` } } }));
     let status: Json = {};
     for (let i = 0; i < 50 && status.status !== "completed"; i++) {
-      status = await s.call(client, "avraxe_get_task_status", { taskId: assigned.taskId });
+      status = await s.call(client, "get_task_status", { taskId: assigned.taskId });
       if (status.status !== "completed") await new Promise((r) => setTimeout(r, 100));
     }
     assert.equal(status.status, "completed");
@@ -232,18 +232,18 @@ test("tasks survive a dropped voice session and an API/worker restart; blocked, 
 
     // A task that fails is listed as blocked work and can be resumed.
     await s.db.query("UPDATE tasks SET status = 'failed', error = 'Model request failed: HTTP 503' WHERE id = $1", [assigned.taskId]);
-    const blocked = await s.call(client, "avraxe_list_blocked_tasks");
+    const blocked = await s.call(client, "list_blocked_tasks");
     assert.ok(blocked.tasks.some((t: Json) => t.taskId === assigned.taskId && /503/.test(t.error)));
-    const resumed = await s.call(client, "avraxe_resume_task", { taskId: assigned.taskId });
+    const resumed = await s.call(client, "resume_task", { taskId: assigned.taskId });
     assert.equal(resumed.results[0].outcome, "resumed");
-    const again = await s.call(client, "avraxe_resume_task", { taskId: assigned.taskId });
+    const again = await s.call(client, "resume_task", { taskId: assigned.taskId });
     assert.equal(again.results[0].newTaskId, resumed.results[0].newTaskId, "resuming twice does not duplicate");
 
     await s.worker.stop(5_000);
-    const pending = await s.call(client, "avraxe_assign_task", { agent: "Claude Code", instruction: "Something to cancel" });
-    const active = await s.call(client, "avraxe_list_active_tasks");
+    const pending = await s.call(client, "assign_task", { agent: "Claude Code", instruction: "Something to cancel" });
+    const active = await s.call(client, "list_tasks");
     assert.ok(active.tasks.some((t: Json) => t.taskId === pending.taskId));
-    const cancelled = await s.call(client, "avraxe_cancel_task", { taskId: pending.taskId });
+    const cancelled = await s.call(client, "cancel_task", { taskId: pending.taskId });
     assert.equal(cancelled.status, "cancelled");
     await client.close();
     app2.close();
@@ -259,12 +259,12 @@ test("collaboration fans out to agents and the lead synthesizes their real contr
     await createAgent(s.db, s.owner.principal, { name: "Codex", role: "Engineer", runtime: "codex", model: "gpt" });
     await s.worker.start();
     const c = await s.connect();
-    const started = await s.call(c, "avraxe_coordinate_agents", { objective: "Pick a name for the release", agents: ["Claude Code", "Codex"], lead: "Codex", requestId: "co1" });
+    const started = await s.call(c, "coordinate_agents", { objective: "Pick a name for the release", agents: ["Claude Code", "Codex"], lead: "Codex", requestId: "co1" });
     assert.equal(started.tasks.length, 2);
-    assert.equal((await s.call(c, "avraxe_coordinate_agents", { objective: "Pick a name for the release", agents: ["Claude Code", "Codex"], lead: "Codex", requestId: "co1" })).duplicate, true);
+    assert.equal((await s.call(c, "coordinate_agents", { objective: "Pick a name for the release", agents: ["Claude Code", "Codex"], lead: "Codex", requestId: "co1" })).duplicate, true);
     let status: Json = {};
     for (let i = 0; i < 80 && status.synthesis?.status !== "completed"; i++) {
-      status = await s.call(c, "avraxe_get_coordination_status", { coordinationId: started.coordinationId });
+      status = await s.call(c, "get_coordination_status", { coordinationId: started.coordinationId });
       if (status.synthesis?.status !== "completed") await new Promise((r) => setTimeout(r, 100));
     }
     assert.equal(status.contributions.length, 2);
@@ -286,29 +286,29 @@ test("admin tools, take the wheel, status, rate limiting and secret redaction", 
     await createAgent(s.db, s.owner.principal, { name: "Claude Code", role: "Engineer", runtime: "claude", model: "opus" });
     await s.worker.start();
     const c = await s.connect();
-    const wheel = await s.call(c, "avraxe_take_the_wheel", { agent: "Claude Code", objective: "Ship the docs fix" });
+    const wheel = await s.call(c, "take_the_wheel", { agent: "Claude Code", objective: "Ship the docs fix" });
     assert.equal(wheel.status, "queued");
     let status: Json = {};
     for (let i = 0; i < 50 && status.status !== "completed"; i++) {
-      status = await s.call(c, "avraxe_get_task_status", { taskId: wheel.taskId });
+      status = await s.call(c, "get_task_status", { taskId: wheel.taskId });
       if (status.status !== "completed") await new Promise((r) => setTimeout(r, 100));
     }
     assert.ok(!JSON.stringify(status).includes(leak));
     assert.match(status.result, /\[redacted\]/);
-    const configured = await s.call(c, "avraxe_configure_agent", { agent: "Claude Code", addAlias: "Claudie" });
+    const configured = await s.call(c, "configure_agent", { agent: "Claude Code", addAlias: "Claudie" });
     assert.equal(configured.agent.name, "Claude Code");
-    assert.equal((await s.call(c, "avraxe_switch_agent", { agent: "claudie" })).selectedAgent.name, "Claude Code");
-    const system = await s.call(c, "avraxe_get_system_status");
+    assert.equal((await s.call(c, "switch_agent", { agent: "claudie" })).selectedAgent.name, "Claude Code");
+    const system = await s.call(c, "system_health");
     assert.equal(system.database, "ready");
     assert.equal(system.agentsAvailable, 1);
-    const activity = await s.call(c, "avraxe_get_activity_summary", { sinceHours: 1 });
+    const activity = await s.call(c, "get_activity_summary", { sinceHours: 1 });
     assert.ok(activity.tasksByAgent["Claude Code"]);
-    const caps = await s.call(c, "avraxe_get_agent_capabilities", { agent: "Claude Code" });
+    const caps = await s.call(c, "get_agent_capabilities", { agent: "Claude Code" });
     assert.equal(caps.available, true);
-    await s.call(c, "avraxe_configure_agent", { agent: "Claude Code", enabled: false });
-    assert.equal((await s.call(c, "avraxe_chat_with_agent", { agent: "Claude Code", message: "hi" })).error.code, "AGENT_UNAVAILABLE");
+    await s.call(c, "configure_agent", { agent: "Claude Code", enabled: false });
+    assert.equal((await s.call(c, "message_agent", { agent: "Claude Code", message: "hi" })).error.code, "AGENT_UNAVAILABLE");
     let limited = false;
-    for (let i = 0; i < 120 && !limited; i++) limited = (await s.call(c, "avraxe_list_agents")).error?.code === "RATE_LIMITED";
+    for (let i = 0; i < 120 && !limited; i++) limited = (await s.call(c, "list_agents")).error?.code === "RATE_LIMITED";
     assert.ok(limited, "per-principal rate limit applies");
   } finally {
     await s.close();
@@ -379,5 +379,193 @@ test("native bridge: auth, Claude/Codex parsing, Hermes forwarding, busy and ref
   } finally {
     bridge.close();
     hermesServer.close();
+  }
+});
+
+test("ChatGPT compatibility: canonical tools, legacy aliases, narrow Accept, lenient arguments, short task IDs", async () => {
+  const s = await stack();
+  try {
+    await createAgent(s.db, s.owner.principal, { name: "Claude Code", role: "Software engineer", runtime: "claude", model: "opus" });
+    await createAgent(s.db, s.owner.principal, { name: "Codex", role: "Software engineer", runtime: "codex", model: "gpt" });
+    await s.worker.start();
+    const c = await s.connect();
+    const names = (await c.listTools()).tools.map((t) => t.name);
+    for (const required of ["list_agents", "get_agent_status", "message_agent", "assign_task", "get_task_status", "list_tasks", "cancel_task", "system_health"]) {
+      assert.ok(names.includes(required), `${required} is published`);
+    }
+    assert.ok(!names.some((n) => n.startsWith("avraxe_")), "legacy names are not listed");
+    assert.ok(names.every((n) => /^[a-z][a-z0-9_]{0,63}$/.test(n)));
+
+    // Legacy names a cached ChatGPT tool list may still call keep working.
+    assert.equal((await s.call(c, "avraxe_list_agents")).agents.length, 2);
+    assert.equal((await s.call(c, "avraxe_list_active_tasks")).status, "active");
+
+    // Raw HTTP exactly as a strict client or proxy might send it: Accept without text/event-stream.
+    const raw = async (accept: string | null, body: Json) => {
+      const headers: Record<string, string> = { "content-type": "application/json", authorization: `Bearer ${s.gateway.token}` };
+      if (accept !== null) headers.accept = accept;
+      const res = await fetch(s.origin + "/mcp", { method: "POST", headers, body: JSON.stringify(body) });
+      return { status: res.status, body: await res.json() as Json };
+    };
+    const init = { jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "strict", version: "1" } } };
+    for (const accept of ["application/json", "*/*", null]) {
+      const r = await raw(accept, init);
+      assert.equal(r.status, 200, `initialize with Accept=${accept}`);
+      assert.equal(r.body.result.serverInfo.name, "avraxe-os");
+    }
+    const listed = await raw("application/json", { jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "list_agents", arguments: {} } });
+    assert.equal(listed.status, 200);
+    assert.equal(listed.body.result.structuredContent.agents.length, 2);
+
+    // Arguments as models really send them: nulls, extra keys, free-text session and request IDs.
+    const loose = await s.call(c, "list_agents", { session: "ChatGPT Voice #1", extra: "ignored" });
+    assert.equal(loose.agents.length, 2);
+    const reply = await s.call(c, "message_agent", { agent: "Claude Code", message: "Say hi", requestId: "request 1 (voice)", waitSeconds: null, repeat: null });
+    assert.equal(reply.status, "completed");
+    assert.match(reply.speech, /^Claude Code says:/);
+
+    // Tasks: assign, list active vs completed, status and cancel by the spoken short ID.
+    const done = await s.call(c, "assign_task", { agent: "Codex", instruction: "Reply with the word ready" });
+    assert.match(done.speech, new RegExp(done.taskId.slice(0, 8)));
+    let status: Json = {};
+    for (let i = 0; i < 60 && status.status !== "completed"; i++) {
+      status = await s.call(c, "get_task_status", { taskId: done.taskId.slice(0, 8) });
+      if (status.status !== "completed") await new Promise((r) => setTimeout(r, 100));
+    }
+    assert.equal(status.status, "completed");
+    assert.equal(status.taskId, done.taskId);
+    assert.equal((await s.call(c, "get_task_status", { taskId: done.taskId.slice(-6) })).taskId, done.taskId, "suffix works too");
+    assert.equal((await s.call(c, "get_task_status", { taskId: "abc" })).error.code, "BAD_REQUEST", "too short to resolve safely");
+    const completed = await s.call(c, "list_tasks", { status: "completed", agent: "Codex" });
+    assert.ok(completed.tasks.some((t: Json) => t.taskId === done.taskId && t.result));
+    await s.worker.stop(5_000);
+    const pending = await s.call(c, "assign_task", { agent: "Codex", instruction: "Wait for cancellation" });
+    assert.ok((await s.call(c, "list_tasks")).tasks.some((t: Json) => t.taskId === pending.taskId));
+    assert.equal((await s.call(c, "cancel_task", { taskId: pending.taskId.slice(0, 8) })).status, "cancelled");
+    assert.ok(!(await s.call(c, "list_tasks", { status: "active" })).tasks.some((t: Json) => t.taskId === pending.taskId));
+    assert.equal((await s.call(c, "get_task_status", { taskId: "00000000" })).error.code, "NOT_FOUND");
+    const unknown = await s.call(c, "list_agentz");
+    assert.equal(unknown.error.code, "UNKNOWN_TOOL");
+    assert.match(unknown.error.error, /list_agents/, "names the real tools");
+  } finally {
+    await s.close();
+  }
+});
+
+test("live roster and health reflect the native bridge, never configuration alone", async () => {
+  let bridge: Json | null = { ok: true, runtimes: ["claude", "hermes"], hermes: ["nathan2"] };
+  const health = createServer((_req, res) => {
+    if (!bridge) { res.writeHead(503).end(); return; }
+    res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(bridge));
+  });
+  health.listen(0, "127.0.0.1");
+  await once(health, "listening");
+  const s = await stack({ bridgeHealthUrl: `http://127.0.0.1:${(health.address() as AddressInfo).port}/healthz` });
+  try {
+    s.registry.register(agentRuntime("hermes", s.requests));
+    await createAgent(s.db, s.owner.principal, { name: "Claude Code", role: "Engineer", runtime: "claude", model: "opus" });
+    await createAgent(s.db, s.owner.principal, { name: "Codex", role: "Engineer", runtime: "codex", model: "gpt" });
+    await createAgent(s.db, s.owner.principal, { name: "Hermes Nathan", role: "Researcher", runtime: "hermes", model: "nathan2" });
+    await createAgent(s.db, s.owner.principal, { name: "Hermes Lisa", role: "Researcher", runtime: "hermes", model: "lisa" });
+    await s.worker.start();
+    const c = await s.connect();
+    const roster = await s.call(c, "list_agents");
+    const by = (n: string) => roster.agents.find((a: Json) => a.name === n);
+    assert.equal(by("Claude Code").available, true);
+    assert.equal(by("Claude Code").health, "ready");
+    assert.equal(by("Codex").available, false);
+    assert.match(by("Codex").reason, /does not serve codex/);
+    assert.equal(by("Hermes Nathan").available, true);
+    assert.match(by("Hermes Lisa").reason, /not granted/);
+    assert.match(roster.speech, /Ready: Claude Code, Hermes Nathan/);
+
+    await s.worker.stop(5_000);
+    const queued = await s.call(c, "assign_task", { agent: "Hermes Nathan", instruction: "Give me an update" });
+    const busy = (await s.call(c, "list_agents")).agents.find((a: Json) => a.name === "Hermes Nathan");
+    assert.equal(busy.activity.liveTasks, 1);
+    assert.equal(busy.activity.current, "Give me an update");
+    assert.equal((await s.call(c, "get_agent_status", { agent: "Nathan" })).liveTasks[0].taskId, queued.taskId);
+
+    bridge = null;
+    await new Promise((r) => setTimeout(r, 15_100));
+    const down = await s.call(c, "system_health");
+    assert.equal(down.status, "degraded");
+    assert.ok(down.problems.includes("native bridge is unreachable"));
+    assert.equal(down.agentsAvailable, 0);
+    assert.match(down.speech, /native bridge is unreachable/);
+    assert.equal((await s.call(c, "list_agents")).agents.every((a: Json) => a.available === false), true);
+  } finally {
+    await s.close();
+    health.close();
+  }
+});
+
+test("full chain: MCP client → Site relay → gateway → worker, with health and a bad relay credential", async () => {
+  const relayModule = "../integrations/chatgpt/site-relay/src/index.js";
+  const { relay } = await import(relayModule) as { relay: (r: Request, env: Json) => Promise<Response> };
+  const s = await stack();
+  const serve = (env: Json) => {
+    const server = createServer(async (req, res) => {
+      const chunks: Buffer[] = [];
+      for await (const c of req) chunks.push(c as Buffer);
+      const headers = new Headers();
+      for (const [k, v] of Object.entries(req.headers)) if (typeof v === "string") headers.set(k, v);
+      const request = new Request(`http://127.0.0.1${req.url}`, { method: req.method, headers, ...(req.method === "POST" ? { body: Buffer.concat(chunks) } : {}) });
+      const out = await relay(request, env);
+      const outHeaders: Record<string, string> = {};
+      out.headers.forEach((v, k) => { outHeaders[k] = v; });
+      res.writeHead(out.status, outHeaders);
+      res.end(Buffer.from(await out.arrayBuffer()));
+    });
+    server.listen(0, "127.0.0.1");
+    return server;
+  };
+  const site = serve({ AVRAXE_MCP_URL: s.origin + "/mcp", AVRAXE_GATEWAY_TOKEN: s.gateway.token });
+  const broken = serve({ AVRAXE_MCP_URL: s.origin + "/mcp", AVRAXE_GATEWAY_TOKEN: "avx_" + "Q".repeat(43) });
+  try {
+    await Promise.all([once(site, "listening"), once(broken, "listening")]);
+    const at = (srv: typeof site, path: string) => `http://127.0.0.1:${(srv.address() as AddressInfo).port}${path}`;
+    await createAgent(s.db, s.owner.principal, { name: "Claude Code", role: "Engineer", runtime: "claude", model: "opus" });
+    await createAgent(s.db, s.owner.principal, { name: "Codex", role: "Engineer", runtime: "codex", model: "gpt" });
+    await s.worker.start();
+
+    // The client sends no credential: the relay adds it, as the Site does for ChatGPT.
+    const client = new Client({ name: "chatgpt-via-site", version: "1" });
+    await client.connect(new StreamableHTTPClientTransport(new URL(at(site, "/mcp"))));
+    const call = async (name: string, args: Json = {}) => JSON.parse(((await client.callTool({ name, arguments: args })) as Json).content[0].text);
+    assert.ok((await client.listTools()).tools.some((t) => t.name === "list_agents"));
+    assert.equal((await call("list_agents")).agents.length, 2);
+    const reply = await call("message_agent", { agent: "Claude Code", message: "What are you working on?" });
+    assert.match(reply.speech, /^Claude Code says: \[claude\] reply to:/);
+    const task = await call("assign_task", { agent: "Codex", instruction: "Summarize today's activity" });
+    let status: Json = {};
+    for (let i = 0; i < 60 && status.status !== "completed"; i++) {
+      status = await call("get_task_status", { taskId: task.taskId.slice(0, 8) });
+      if (status.status !== "completed") await new Promise((r) => setTimeout(r, 100));
+    }
+    assert.equal(status.status, "completed");
+    assert.match(status.result, /^\[codex\]/);
+    await client.close();
+
+    const health = await (await fetch(at(site, "/health"))).json() as Json;
+    assert.equal(health.status, "ok");
+    assert.ok(health.tools.includes("message_agent"));
+    assert.equal(health.avraxe.agentsAvailable, 2);
+    assert.ok(!JSON.stringify(health).includes(s.gateway.token));
+
+    const narrow = await fetch(at(site, "/mcp"), { method: "POST", headers: { "content-type": "application/json", accept: "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 9, method: "tools/call", params: { name: "list_agents", arguments: {} } }) });
+    assert.equal(narrow.status, 200);
+    assert.equal(((await narrow.json()) as Json).result.structuredContent.agents.length, 2);
+
+    const denied = await fetch(at(broken, "/mcp"), { method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 4, method: "tools/call", params: { name: "list_agents", arguments: {} } }) });
+    assert.equal(denied.headers.get("www-authenticate"), null);
+    assert.equal(JSON.parse(((await denied.json()) as Json).result.content[0].text).code, "RELAY_CREDENTIAL_REJECTED");
+    assert.equal(((await (await fetch(at(broken, "/health"))).json()) as Json).status, "credential rejected");
+  } finally {
+    site.close();
+    broken.close();
+    await s.close();
   }
 });
