@@ -8,10 +8,11 @@ Two independently constructed archive objectives were submitted per authenticate
 |---|---:|---:|---:|---:|---:|
 | Codex | 2/2 | 3 → 1 | 2 → 0 | 44.89 s → 39.34 s | Unreported |
 | Claude Code | 2/2 | 3 → 1 | 2 → 0 | 31.35 s → 43.44 s | USD 0.17442 → 0.19678 |
+| Hermes (brokered) | 2/2 | 3 → 1 | 2 → 0 | 20.35 s → 20.18 s | Unreported |
 
-Codex reported 186,895 → 155,636 input tokens and 964 → 739 output tokens. Claude Code reported 16 → 14 uncached input tokens and 2,089 → 3,441 output tokens, alongside separate cache counters. Each runtime retrieved the exact marker for both independently verified outcomes. This small live evaluation establishes persistence and changed execution behavior on the fixture. Claude Code latency and cost increased on the second turn.
+Codex reported 186,895 → 155,636 input tokens and 964 → 739 output tokens. Claude Code reported 16 → 14 uncached input tokens and 2,089 → 3,441 output tokens, alongside separate cache counters. Hermes reported 1,195 → 1,669 input tokens and 173 → 184 output tokens. Each runtime retrieved the exact marker for both independently verified outcomes. This small live evaluation establishes persistence and changed execution behavior on the fixture. Claude Code latency and cost increased on the second turn. Hermes input and output token counts also rose.
 
-Run each authenticated client with `node --experimental-strip-types scripts/evaluate-native-mcp.ts --cross-session codex` or `--cross-session claude` and a disposable pgvector database.
+Run each authenticated native client with `node --experimental-strip-types scripts/evaluate-native-mcp.ts --cross-session codex` or `--cross-session claude` and a disposable pgvector database. Run the Hermes pair with `scripts/evaluate-hermes.ts`, `AVRAXE_EVAL_CODEX_AUTH_FILE` and `AVRAXE_EVAL_HERMES_MODEL` against a disposable broker project. All three runs exhausted the planned recoverable failures under their scope and recorded zero unnecessary terminal refusals in this fixture. Production has no agent traffic from which to derive a refusal rate.
 
 ## Hermes
 
