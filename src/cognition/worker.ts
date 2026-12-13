@@ -5,6 +5,7 @@ import { staleAgents, updateAwareness } from "./awareness.ts";
 import { decayAgent } from "./decay.ts";
 import { dreamAgent } from "./dream.ts";
 import { pumpEvents } from "./events.ts";
+import { backfillEventTimes } from "./event-times.ts";
 import { processIngestion } from "./ingestion.ts";
 
 export interface CognitionOptions {
@@ -28,6 +29,7 @@ export async function cognitiveTick(db: Db, workerId: string, options: Cognition
     if (n < 200) break;
   }
   stats.ingested = await processIngestion(db);
+  stats.eventTimes = await backfillEventTimes(db);
   stats.awareness = 0;
   for (const a of await staleAgents(db)) stats.awareness += await updateAwareness(db, a.tenant_id, a.agent_id);
   await ensureSchedules(db, options);

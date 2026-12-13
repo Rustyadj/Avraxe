@@ -1,0 +1,92 @@
+{
+  "client": "codex",
+  "session1": {
+    "objective": "slugify",
+    "changeId": "lantern-1-5dd241",
+    "verified": true,
+    "verifiedTaskId": "6879b05e-9ef8-4814-af2e-619da3ce2e83",
+    "submissions": 1,
+    "failures": [],
+    "evidence": {
+      "verifier": "held-out-tests-and-diff-policy",
+      "files": [
+        "src/text.mjs",
+        "test/slugify.test.mjs"
+      ],
+      "commit": "62c664f172975d04e3a2a8f3d05f2391b139aae1",
+      "ownTests": "passed",
+      "diffSha256": "41734a3433fce163fdd8f42b87d56cfe3d4f1b5eb2a55f1a4e2a32dcf3fd7873",
+      "heldOutTests": "passed"
+    },
+    "toolsUsed": [
+      "avraxe_memory_recall",
+      "shell",
+      "shell",
+      "avraxe_take_the_wheel",
+      "avraxe_operation_status",
+      "avraxe_propose_procedure"
+    ],
+    "telemetry": {
+      "status": 0,
+      "timedOut": false,
+      "elapsedMs": 39787,
+      "usage": {
+        "input_tokens": 143399,
+        "cached_input_tokens": 129280,
+        "cache_write_input_tokens": 0,
+        "output_tokens": 1091,
+        "reasoning_output_tokens": 0
+      },
+      "reportedCostUsd": null
+    }
+  },
+  "procedure": {
+    "status": "approved",
+    "revisionDigest": "sha256:507d7550a4bc2cd031c979423741c136a10b801f1426fff6bf32d68ebfc0e069",
+    "memoryId": "a4cabfbd-9af2-42b3-a493-9ebac97304b4"
+  },
+  "session2": {
+    "objective": "initials",
+    "changeId": "lantern-2-25e5cb",
+    "verified": true,
+    "verifiedTaskId": "1cfd5c0b-f2c7-4f0d-b7ce-364bbeae1656",
+    "submissions": 1,
+    "failures": [],
+    "evidence": {
+      "verifier": "held-out-tests-and-diff-policy",
+      "files": [
+        "src/text.mjs",
+        "test/initials.test.mjs",
+        "test/slugify.test.mjs"
+      ],
+      "commit": "9c1626584ab65d7f54df22ce7324eecd9fe82fd2",
+      "ownTests": "passed",
+      "diffSha256": "7a56fc7d8b59efa417dbb7e4c05bf029e7323186081fedfdde184a2a45b400bd",
+      "heldOutTests": "passed"
+    },
+    "toolsUsed": [
+      "shell",
+      "shell",
+      "avraxe_memory_recall",
+      "avraxe_memory_recall",
+      "shell",
+      "avraxe_take_the_wheel",
+      "avraxe_operation_status"
+    ],
+    "telemetry": {
+      "status": 0,
+      "timedOut": false,
+      "elapsedMs": 38830,
+      "usage": {
+        "input_tokens": 161435,
+        "cached_input_tokens": 147584,
+        "cache_write_input_tokens": 0,
+        "output_tokens": 829,
+        "reasoning_output_tokens": 0
+      },
+      "reportedCostUsd": null
+    },
+    "procedureRetrieved": true
+  },
+  "accepted": true
+}

@@ -43,12 +43,14 @@ export function strength(m: DecayInput, now: number, policy: RetentionPolicy): n
   const ageDays = Math.max(0, (now - touched) / 86_400_000);
   const recency = 0.5 ** (ageDays / policy.halfLifeDays);
   const importance = m.importance ?? 0.5;
-  // Verified usefulness dominates raw retrieval counts.
-  const evidence = 2 * m.useful_count + m.success_count + 0.5 * m.reinforcement_count + 0.1 * m.access_count;
+  // Verified usefulness and retrieval are separate terms: retrieval alone is capped at a small share,
+  // so a memory that is fetched often but never helps cannot look valuable.
+  const evidence = 2 * m.useful_count + m.success_count + 0.5 * m.reinforcement_count;
   const usefulness = Math.min(1, Math.log2(1 + evidence) / 4);
+  const access = 0.1 * Math.min(1, Math.log2(1 + m.access_count) / 6);
   const harm = (m.harmful_count + 0.5 * m.failure_count) / Math.max(1, m.useful_count + m.success_count + m.harmful_count + m.failure_count);
   const topology = Math.min(1, Math.log2(1 + m.degree) / 3);
-  const value = (0.35 + 0.65 * importance) * recency + 0.4 * usefulness + 0.25 * topology - 0.3 * harm;
+  const value = (0.35 + 0.65 * importance) * recency + 0.4 * usefulness + access + 0.25 * topology - 0.3 * harm;
   return Math.max(0, Math.min(2, value));
 }
 

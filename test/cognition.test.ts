@@ -367,7 +367,14 @@ test("procedures require original verified execution traces, owner approval, and
   assert.equal(proposal.applicability.capability, "deploy.check");
   assert.equal(proposal.traces[0].verifier, "independent-readback");
   await assert.rejects(decideProcedure(db, runtime, proposal.id, { decision: "approve" }), (e: unknown) => e instanceof AppError && e.status === 403);
-  const approved = await decideProcedure(db, owner.principal, proposal.id, { decision: "approve" });
+  assert.match(proposal.revision_digest, /^sha256:[0-9a-f]{64}$/);
+  await assert.rejects(decideProcedure(db, owner.principal, proposal.id, { decision: "approve", revisionDigest: "sha256:" + "0".repeat(64) }),
+    (e: unknown) => e instanceof AppError && e.status === 409, "approval pins one exact revision");
+  await db.query("UPDATE procedures SET strategy = strategy || ' (edited)' WHERE id = $1", [proposal.id]);
+  await assert.rejects(decideProcedure(db, owner.principal, proposal.id, { decision: "approve" }),
+    (e: unknown) => e instanceof AppError && e.status === 409, "a revision altered after proposal is refused");
+  await db.query("UPDATE procedures SET strategy = replace(strategy, ' (edited)', '') WHERE id = $1", [proposal.id]);
+  const approved = await decideProcedure(db, owner.principal, proposal.id, { decision: "approve", revisionDigest: proposal.revision_digest });
   assert.equal(approved.status, "approved");
   const portable = await exportProcedure(db, runtime, agent.id, approved.id);
   assert.match(portable.revision, /^sha256:[a-f0-9]{64}$/);
