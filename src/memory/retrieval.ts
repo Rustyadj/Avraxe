@@ -142,7 +142,13 @@ export async function recall(
        SELECT string_agg(word, ' | ')::tsquery AS any_term,
          CASE WHEN count(*) >= 5 THEN
            string_agg('(' || word || ' & ' || next_word || ' & ' || third_word || ')', ' | ')::tsquery
-         END AS groups
+         END AS groups,
+         -- Minimum-should-match: any two distinct terms. A broad any-term match on common words can
+         -- touch a third of a large store and rank every row; two terms bound that by an order of magnitude.
+         CASE WHEN count(*) >= 3 THEN (
+           SELECT string_agg('(' || a.word || ' & ' || b.word || ')', ' | ')::tsquery
+             FROM (SELECT DISTINCT word FROM terms LIMIT 12) a JOIN (SELECT DISTINCT word FROM terms LIMIT 12) b ON a.word < b.word)
+         END AS pairs
        FROM terms
      ),
      focused AS MATERIALIZED (
@@ -151,16 +157,24 @@ export async function recall(
         WHERE ${visibleWhere} AND search_document @@ groups
         ORDER BY text_rank DESC, recorded_from DESC, id LIMIT ${CANDIDATES}
      ),
+     paired AS MATERIALIZED (
+       SELECT id, ts_rank(search_document, any_term, 32) AS text_rank
+         FROM memory_versions CROSS JOIN words
+        WHERE (SELECT count(*) FROM focused) < 20 AND words.pairs IS NOT NULL
+          AND ${visibleWhere} AND search_document @@ words.pairs
+        ORDER BY text_rank DESC, recorded_from DESC, id LIMIT ${CANDIDATES}
+     ),
      broad AS MATERIALIZED (
        SELECT id, ts_rank(search_document, any_term, 32) AS text_rank
          FROM memory_versions CROSS JOIN words
-        WHERE (SELECT count(*) FROM focused) < 20
+        WHERE (SELECT count(*) FROM focused) + (SELECT count(*) FROM paired) < 20
           AND ${visibleWhere} AND search_document @@ any_term
         ORDER BY text_rank DESC, recorded_from DESC, id LIMIT ${CANDIDATES}
      ),
      lexical AS (
-       SELECT * FROM broad UNION ALL SELECT * FROM focused
-       WHERE NOT EXISTS (SELECT 1 FROM broad WHERE broad.id = focused.id)
+       SELECT DISTINCT ON (id) id, text_rank FROM (
+         SELECT * FROM broad UNION ALL SELECT * FROM paired UNION ALL SELECT * FROM focused) tiers
+       ORDER BY id, text_rank DESC
      ),
      semantic AS MATERIALIZED (${semanticSql}),
      matches AS (

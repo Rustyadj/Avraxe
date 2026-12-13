@@ -73,7 +73,7 @@ for await (const query of documents("scifact", "queries.jsonl")) {
 if (cases.length !== 300) throw new Error(`Expected all 300 held-out SciFact queries, found ${cases.length}`);
 
 const embeddingRows = vectorsPath ? vectors(vectorsPath) : null;
-const { db, drop } = await testDatabase();
+const { db, url: databaseUrl, drop } = await testDatabase();
 try {
   const { principal } = await tenant(db, "BEIR retrieval benchmark");
   const agent = await createAgent(db, principal, { name: "Benchmark agent", role: "benchmark" });
@@ -166,5 +166,7 @@ try {
     host: { cpu: cpus()[0]?.model, logicalCpus: cpus().length, memoryBytes: totalmem() }, results }, null, 2));
 } finally {
   await embeddingRows?.return(undefined);
-  await drop();
+  // AVRAXE_BEIR_KEEP_DATABASE=1 keeps the loaded database for query-plan analysis; drop it afterwards.
+  if (process.env.AVRAXE_BEIR_KEEP_DATABASE === "1") { console.error(`kept database ${new URL(databaseUrl).pathname.slice(1)}`); await db.end(); }
+  else await drop();
 }
