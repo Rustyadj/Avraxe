@@ -1,9 +1,10 @@
-import { claimObjective, createObjective, objectiveDetails, objectiveInbox, reportObjectiveProgress, submitObjectivePlan } from "../intelligence/objectives.ts";
+import { claimObjective, createObjective, objectiveDetails, objectiveInbox, reportObjectiveFailure, reportObjectiveProgress, submitObjectivePlan } from "../intelligence/objectives.ts";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { readFile } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import type { Db } from "../db/pool.ts";
 import { schemaIsCurrent } from "../db/migrate.ts";
+import { recoveryMetrics } from "../recovery/metrics.ts";
 import { AppError, badRequest, notFound } from "../errors.ts";
 import { authenticate, createPrincipal, revokePrincipalTokens, requirePermission, requireTenantWide, type Principal } from "../identity/principals.ts";
 import { changeAgentModel, createAgent, getAgent, listAgents } from "../agents/agents.ts";
@@ -14,7 +15,7 @@ import { checkpoint, checkpointHistory, getCheckpoint, THREAD_KEY_PATTERN, unfin
 import { graphView, knowledgeGraph } from "../memory/graph.ts";
 import type { Embedder } from "../memory/embeddings.ts";
 import { readEvents } from "../events/outbox.ts";
-import { cancelTask, enqueueChat, getTask, listTasks, TERMINAL, type Task } from "../execution/tasks.ts";
+import { cancelTask, enqueueChat, getTask, listTasks, runtimeFailureHistory, TERMINAL, type Task } from "../execution/tasks.ts";
 import { createCapabilityRegistry } from "../operations/capabilities.ts";
 import { assignOperation, enqueueOperation, operationDetails, operationSchedules, pauseOperationSchedule, scheduleOperation, promoteOperationProcedure, reauthorizeOperation, unfinishedOperations } from "../operations/kernel.ts";
 import type { CapabilityRegistry } from "../operations/registry.ts";
@@ -65,6 +66,7 @@ interface Context {
   thread: string | undefined;
   query: URLSearchParams;
   body: () => Promise<Record<string, unknown>>;
+  hasBody: boolean;
 }
 interface Route {
   method: string;
@@ -206,8 +208,12 @@ export function createApp(deps: AppDeps): Server {
       ok(await objectiveInbox(db, principal)) },
     { method: "GET", pattern: new RegExp(`^/api/objectives/${ID}$`), handler: async ({ principal, params }) =>
       ok(await objectiveDetails(db, principal, params[0]!)) },
-    { method: "POST", pattern: new RegExp(`^/api/objectives/${ID}/claim$`), handler: async ({ principal, params }) =>
-      ok(await claimObjective(db, principal, params[0]!)) },
+    { method: "POST", pattern: new RegExp(`^/api/objectives/${ID}/claim$`), handler: async ({ principal, params, body, hasBody }) =>
+      ok(await claimObjective(db, principal, params[0]!, hasBody ? (await body()).client : undefined)) },
+    { method: "POST", pattern: new RegExp(`^/api/objectives/${ID}/failure$`), handler: async ({ principal, params, body }) =>
+      ok(await reportObjectiveFailure(db, principal, params[0]!, await body())) },
+    { method: "GET", pattern: new RegExp(`^/api/agents/${ID}/recovery/metrics$`), handler: async ({ principal, params }) =>
+      ok(await recoveryMetrics(db, principal, params[0]!)) },
     { method: "POST", pattern: new RegExp(`^/api/objectives/${ID}/progress$`), handler: async ({ principal, params, body }) =>
       ok(await reportObjectiveProgress(db, principal, params[0]!, await body())) },
     { method: "POST", pattern: new RegExp(`^/api/objectives/${ID}/plan$`), handler: async ({ principal, params, body }) =>
@@ -242,6 +248,8 @@ export function createApp(deps: AppDeps): Server {
       },
     },
     { method: "GET", pattern: new RegExp(`^/api/tasks/${ID}$`), handler: async ({ principal, params }) => ok(publicTask(await getTask(db, principal, params[0]!))) },
+    { method: "GET", pattern: new RegExp(`^/api/tasks/${ID}/failures$`), handler: async ({ principal, params }) =>
+      ok(await runtimeFailureHistory(db, principal, params[0]!)) },
     { method: "POST", pattern: new RegExp(`^/api/tasks/${ID}/cancel$`), handler: async ({ principal, params }) => ok(publicTask(await cancelTask(db, principal, params[0]!))) },
     {
       method: "GET",
@@ -305,7 +313,7 @@ export function createApp(deps: AppDeps): Server {
       if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(p)) throw notFound("Resource");
       return p.toLowerCase();
     });
-    const result = await route.handler({ principal, params, thread, query: url.searchParams, body: () => readJson(req) });
+    const result = await route.handler({ principal, params, thread, query: url.searchParams, hasBody: Boolean(req.headers["content-type"] || req.headers["transfer-encoding"] || Number(req.headers["content-length"])), body: () => readJson(req) });
     send(res, result.status, result.body, requestId);
   }
 

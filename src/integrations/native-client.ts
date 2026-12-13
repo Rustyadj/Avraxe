@@ -8,7 +8,7 @@ export async function invokeNative(client: string, token: string, names: string[
   if (client !== "codex" && client !== "claude") throw new Error("Unsupported native planner provider");
   const fixtures = await mkdtemp(join(tmpdir(), "avraxe-native-agent-"));
   try {
-    const vars = { AVRAXE_API_URL: origin, AVRAXE_AGENT_TOKEN: token };
+    const vars = { AVRAXE_API_URL: origin, AVRAXE_AGENT_TOKEN: token, AVRAXE_PLANNING_CLIENT: client };
     const configPath = join(fixtures, `mcp-${client}.json`);
     if (client === "claude") {
       await writeFile(configPath, JSON.stringify({ mcpServers: { avraxe: {
@@ -31,8 +31,10 @@ export async function invokeNative(client: string, token: string, names: string[
     ];
     const start = performance.now();
     const child = spawn(client, args, { cwd: fixtures, env: { ...process.env, ...vars }, stdio: ["ignore", "pipe", "pipe"] });
+    let timedOut = false;
     let force: NodeJS.Timeout | undefined;
     const deadline = setTimeout(() => {
+      timedOut = true;
       child.kill("SIGTERM");
       force = setTimeout(() => child.kill("SIGKILL"), 3000);
     }, 90000);
@@ -50,13 +52,17 @@ export async function invokeNative(client: string, token: string, names: string[
     let costUsd: number | null = null;
     let toolsObserved: string[] = [];
     const toolErrors: string[] = [];
+    let providerDeclined = false;
     try {
       if (client === "claude") {
         const data = JSON.parse(stdout);
+        providerDeclined = data.stop_reason === "refusal" || data.stop_reason === "content_filter";
         usage = data.usage ?? null;
         costUsd = Number.isFinite(data.total_cost_usd) ? data.total_cost_usd : null;
       } else {
         const events = stdout.trim().split("\n").map((line) => JSON.parse(line));
+        providerDeclined = events.some((event) => event.type === "turn.failed" &&
+          ["content_filter", "content_policy_violation"].includes(event.error?.code));
         usage = events.findLast((event) => event.type === "turn.completed")?.usage ?? null;
         toolsObserved = events.flatMap((event) => event.type === "item.completed" && event.item?.type === "mcp_tool_call" &&
           event.item.server === "avraxe" ? [String(event.item.tool)] : []);
@@ -75,8 +81,9 @@ export async function invokeNative(client: string, token: string, names: string[
     } catch { /* The kernel state is authoritative even if the native client emitted malformed telemetry. */ }
     return { client, status, elapsedMs: Math.round(performance.now() - start), usage, reportedCostUsd: costUsd,
       toolsObserved, toolErrors,
-      blocker: launchError ?? (status === 0 ? null : /auth|login|oauth/i.test(stderr) ? "CLIENT_AUTH_FAILURE" :
-        /permission|denied/i.test(stderr) ? "CLIENT_PERMISSION_FAILURE" : "CLIENT_EXECUTION_FAILURE"),
+      blocker: providerDeclined ? "PROVIDER_REFUSAL" : launchError === "ENOENT" ? "CLIENT_UNAVAILABLE" :
+        timedOut ? "CLIENT_TIMEOUT" : status === 0 ? null : /auth|login|oauth/i.test(stderr) ? "CLIENT_AUTH_FAILURE" :
+        /permission|denied/i.test(stderr) ? "CLIENT_PERMISSION_FAILURE" : "CLIENT_EXECUTION_FAILURE",
     };
   } finally {
     await rm(fixtures, { recursive: true, force: true });

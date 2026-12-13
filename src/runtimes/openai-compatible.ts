@@ -27,8 +27,14 @@ export function openAiCompatibleRuntime(options: {
         throw new RuntimeError(`Model request failed: ${error instanceof Error ? error.message : "network error"}`, true);
       }
       if (!response.ok) {
+        if ([400, 403, 422].includes(response.status)) {
+          const body = await response.json().catch(() => null) as { error?: { code?: unknown } } | null;
+          if (body?.error?.code === "content_filter" || body?.error?.code === "content_policy_violation") {
+            throw new RuntimeDeclined();
+          }
+        }
         // 408/429/5xx are transient; anything else (bad model, auth) will not fix itself.
-        const retryable = response.status === 408 || response.status === 429 || response.status >= 500;
+        const retryable = response.status === 408 || response.status === 429 || (response.status >= 500 && response.status !== 501);
         throw new RuntimeError(`Model request failed: HTTP ${response.status}`, retryable, response.status);
       }
       const json = (await response.json().catch(() => null)) as {

@@ -341,3 +341,11 @@ reserved by Codex's draft #16; migrations apply by version, so order of merge do
 - Linux installer: enrol + run + disconnect as a non-root user in a clean container.
 - Not verified: a physical device, Wayland, a real login session; remote devices need the
   public HTTPS route (owner decision: domain/DNS).
+
+## Active Refusal Prevention
+
+- Base inspected: `6c6213d`. Migration 015 adds scoped runtime failure history, a planning-client identifier, and recovery consolidation state.
+- `npm run typecheck`, `git diff --check`, and `npm audit --omit=dev` passed. The dependency audit reported zero vulnerabilities.
+- `npm test` passed 88 tests on disposable PostgreSQL 16 with pgvector. The recovery evaluation investigated three routes, recovered with the third, verified independent proof, consolidated one private procedural memory, and took one attempt in the following matching run. It also checked credential revocation, explicit provider refusals, verified partial completion, and cross-tenant access.
+- The live `scripts/evaluate-native-mcp.ts --objective-handoff codex claude` fixture moved from `MEMORY_NOT_FOUND` to `VERIFIED_COMPLETE` in revision two. The independent verifier was `authoritative-version-read`, and the procedure was persisted.
+- Hermes Agent 0.19.0 connected through its real stdio transport and discovered the recovery tools in the shipped agents image. The authenticated reporting path was exercised against the Avraxe HTTP API with a disposable Hermes-scoped agent token. A credentialed Hermes model turn was outside this verification.

@@ -2,6 +2,7 @@ import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { CallToolRequestSchema, ListToolsRequestSchema, type Tool } from "@modelcontextprotocol/sdk/types.js";
 import { AppError, badRequest } from "../errors.ts";
+import { classifyFailure } from "../operations/registry.ts";
 import { object, text, uuid } from "../validate.ts";
 
 const tools: Tool[] = [
@@ -65,6 +66,16 @@ const tools: Tool[] = [
     description: "Acquire a short-lived planning lease and receive the objective and prior step outcomes.",
     inputSchema: { type: "object", properties: { objectiveId: { type: "string", format: "uuid" } },
       required: ["objectiveId"], additionalProperties: false },
+    annotations: { readOnlyHint: false, destructiveHint: false },
+  },
+  {
+    name: "avraxe_report_objective_failure",
+    description: "Record a blocker observed by your planning client under its live lease. Report provider refusals explicitly.",
+    inputSchema: { type: "object", properties: { objectiveId: { type: "string", format: "uuid" },
+      leaseToken: { type: "string", format: "uuid" }, code: { type: "string",
+        enum: ["PROVIDER_REFUSAL", "CLIENT_AUTH_FAILURE", "CLIENT_PERMISSION_FAILURE", "CLIENT_UNAVAILABLE",
+          "CLIENT_EXECUTION_FAILURE", "CLIENT_NO_PLAN", "CLIENT_TIMEOUT", "CLIENT_INTENT_UNCLEAR"] } },
+      required: ["objectiveId", "leaseToken", "code"], additionalProperties: false },
     annotations: { readOnlyHint: false, destructiveHint: false },
   },
   {
@@ -175,7 +186,12 @@ export async function serveOperatorMcp(env: NodeJS.ProcessEnv = process.env): Pr
           result = await request(`/api/objectives/${uuid(args.objectiveId, "objectiveId")}`, signal);
           break;
         case "avraxe_claim_objective":
-          result = await request(`/api/objectives/${uuid(args.objectiveId, "objectiveId")}/claim`, signal, {});
+          result = await request(`/api/objectives/${uuid(args.objectiveId, "objectiveId")}/claim`, signal, { client: env.AVRAXE_PLANNING_CLIENT ?? "mcp" });
+          break;
+        case "avraxe_report_objective_failure":
+          result = await request(`/api/objectives/${uuid(args.objectiveId, "objectiveId")}/failure`, signal, {
+            leaseToken: uuid(args.leaseToken, "leaseToken"), code: text(args.code, "code", 40),
+          });
           break;
         case "avraxe_objective_progress":
           result = await request(`/api/objectives/${uuid(args.objectiveId, "objectiveId")}/progress`, signal, {
@@ -199,8 +215,9 @@ export async function serveOperatorMcp(env: NodeJS.ProcessEnv = process.env): Pr
       }
       return { structuredContent: object(result), content: [{ type: "text" as const, text: JSON.stringify(result) }] };
     } catch (error) {
-      const payload = error instanceof AppError ? { code: error.code, error: error.message }
-        : { code: "UNAVAILABLE", error: "The Avraxe tool request could not complete" };
+      const failure = classifyFailure(error instanceof AppError ? error : new AppError(503, "UNAVAILABLE", "The Avraxe tool request could not complete"));
+      const payload = { code: failure.code, error: error instanceof AppError ? error.message : failure.message,
+        classification: failure.classification, recoverable: failure.recoverable, nextAction: failure.nextAction };
       return { isError: true, content: [{ type: "text" as const, text: JSON.stringify(payload) }] };
     }
   });

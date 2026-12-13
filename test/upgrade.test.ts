@@ -125,9 +125,14 @@ test("Phase 8 preserves populated Phase 6 operations, their evidence, and enable
     const request = { mode: "take_the_wheel", capability: "memory.verify", objective: "Verify the legacy handoff",
       parameters: { content: memory.content, source: memory.source } };
     const { task } = await enqueueOperation(db, registry, principal, agent.id, request);
-    const claimed = await claimNext(db, "pre-upgrade", 30_000);
-    assert.equal(claimed?.id, task.id);
-    await runOperation(db, claimed!, "pre-upgrade", registry, new AbortController().signal);
+    // Reproduce a Phase 6 claim against its schema before objective tables exist.
+    await db.query(`UPDATE tasks SET status='running', operation_stage='VERIFYING', lease_owner='pre-upgrade',
+      lease_token=gen_random_uuid(), lease_expires_at=clock_timestamp()+interval '30 seconds',
+      attempts=attempts+1 WHERE id=$1`, [task.id]);
+    const proof = (await db.query<{ id: string }>(`INSERT INTO operation_evidence (task_id, approach, verifier, facts)
+      VALUES ($1,'exact-snapshot','authoritative-version-read',$2) RETURNING id`, [task.id, { versionId: memory.id }])).rows[0]!;
+    await db.query(`UPDATE tasks SET status='succeeded', operation_stage='VERIFIED_COMPLETE', verified_evidence_id=$2,
+      output='{}', finished_at=clock_timestamp(), lease_owner=NULL, lease_token=NULL, lease_expires_at=NULL WHERE id=$1`, [task.id, proof.id]);
     const schedule = await scheduleOperation(db, registry, principal, agent.id, {
       ...request, idempotencyKey: "legacy-schedule", intervalSeconds: 60, firstRunAt: "2040-01-01T00:00:00Z",
     });

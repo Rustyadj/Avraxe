@@ -7,7 +7,7 @@ import { getAgent } from "../agents/agents.ts";
 import type { Principal } from "../identity/principals.ts";
 import { requirePermission } from "../identity/principals.ts";
 import { getCheckpoint, threadKey } from "../intelligence/threads.ts";
-import type { OperationRequest } from "../operations/registry.ts";
+import { describeFailure, OperationFailure, type Failure, type OperationRequest } from "../operations/registry.ts";
 import type { RuntimeRegistry } from "../runtimes/runtime.ts";
 import { text } from "../validate.ts";
 
@@ -102,6 +102,25 @@ export async function getTask(q: Queryable, principal: Principal, taskId: string
   return rows[0];
 }
 
+export async function runtimeFailureHistory(q: Queryable, principal: Principal, taskId: string) {
+  await getTask(q, principal, taskId);
+  return (await q.query(
+    "SELECT attempt, failure, recorded_at FROM task_runtime_failures WHERE tenant_id=$1 AND task_id=$2 ORDER BY attempt",
+    [principal.tenantId, taskId],
+  )).rows;
+}
+
+export async function taskAuthorityActive(q: Queryable, task: Task) {
+  return (await q.query(
+    `SELECT 1 FROM principals p JOIN agents a ON a.tenant_id=p.tenant_id AND a.id=$3 AND a.enabled
+      WHERE p.tenant_id=$1 AND p.id=$2 AND p.enabled AND p.role IN ('owner','operator')
+        AND (p.agent_id IS NULL OR p.agent_id=a.id)
+        AND EXISTS (SELECT 1 FROM api_tokens k WHERE k.principal_id=p.id AND k.revoked_at IS NULL
+          AND (k.expires_at IS NULL OR k.expires_at>clock_timestamp()))`,
+    [task.tenant_id, task.requested_by, task.agent_id],
+  )).rowCount === 1;
+}
+
 export async function listTasks(q: Queryable, principal: Principal, agentId: string): Promise<Task[]> {
   await getAgent(q, principal, agentId);
   const { rows } = await q.query<Task>(
@@ -135,6 +154,33 @@ export async function cancelTask(db: Db, principal: Principal, taskId: string): 
 
 // Worker-side transitions require the live claim token. A stale process
 // cannot renew or finish a claim, even if a different process reused its name.
+
+// Evaluate committed restrictions before claiming and again at the dispatch boundary.
+const OBJECTIVE_PERMITS_DISPATCH = `NOT EXISTS (
+  SELECT 1 FROM objective_steps own
+  JOIN agent_objectives o ON o.tenant_id=own.tenant_id AND o.id=own.objective_id AND o.revision=own.revision
+  WHERE own.tenant_id=t.tenant_id AND own.task_id=t.id AND (o.stage='BLOCKED' OR o.deadline<=clock_timestamp()
+    OR EXISTS (
+      SELECT 1 FROM objective_steps sibling JOIN tasks stopped
+        ON stopped.tenant_id=sibling.tenant_id AND stopped.id=sibling.task_id AND stopped.status='failed'
+      JOIN operation_history h ON h.task_id=stopped.id AND h.event IN ('blocked','kernel_failed')
+      WHERE sibling.tenant_id=own.tenant_id AND sibling.objective_id=own.objective_id
+        AND sibling.revision=own.revision AND
+        (h.detail->>'cause'='security' OR h.detail->>'code'='PROVIDER_DENIED' OR h.detail->>'classification' IN
+          ('binding_provider_restriction','security_restriction','missing_credentials'))
+    ))
+) AND NOT EXISTS (
+  SELECT 1 FROM agent_objectives o WHERE o.tenant_id=t.tenant_id AND o.acceptance_task_id=t.id
+    AND (o.stage='BLOCKED' OR o.deadline<=clock_timestamp())
+)`;
+
+export async function requireObjectiveDispatch(q: Queryable, task: Task) {
+  const allowed = await q.query(`SELECT 1 FROM tasks t WHERE t.tenant_id=$1 AND t.id=$2 AND ${OBJECTIVE_PERMITS_DISPATCH}`,
+    [task.tenant_id, task.id]);
+  if (!allowed.rowCount) throw new OperationFailure({
+    cause: "security", code: "OBJECTIVE_BOUNDARY", message: "A binding restriction stopped this objective",
+  });
+}
 
 export async function claimNext(db: Db, workerId: string, leaseMs: number): Promise<Task | null> {
   return withTransaction(db, async (tx) => {
@@ -170,6 +216,7 @@ export async function claimNext(db: Db, workerId: string, leaseMs: number): Prom
                        WHERE d.tenant_id = t.tenant_id AND d.operation_id = t.id
                          AND p.operation_stage IS DISTINCT FROM 'VERIFIED_COMPLETE'
                      )
+                     AND ${OBJECTIVE_PERMITS_DISPATCH}
                      ORDER BY t.run_after, t.created_at FOR UPDATE OF t SKIP LOCKED LIMIT 1)
         RETURNING *`,
       [workerId, leaseMs],
@@ -187,6 +234,7 @@ export async function requireOperationDispatch(q: Queryable, task: Task, workerI
   const result = await q.query(`SELECT 1 FROM tasks WHERE ${OWNED} AND operation_stage = 'EXECUTING' FOR UPDATE`,
     [task.id, workerId, task.lease_token]);
   if (result.rowCount !== 1) throw new LeaseLost();
+  await requireObjectiveDispatch(q, task);
 }
 
 export async function renewLease(q: Queryable, task: Task, workerId: string, leaseMs: number): Promise<boolean> {
@@ -261,10 +309,17 @@ export async function completeTask(db: Db, task: Task, workerId: string, output:
 const RELEASE = "lease_owner = NULL, lease_token = NULL, lease_expires_at = NULL";
 
 /** Back to the queue after `delayMs`, or failed when attempts are exhausted. */
-export async function retryOrFail(db: Db, task: Task, workerId: string, error: string, delayMs: number) {
+async function recordRuntimeFailure(tx: Tx, task: Task, failure?: Failure) {
+  if (task.kind !== "chat" || !failure) return;
+  await tx.query("INSERT INTO task_runtime_failures (tenant_id, task_id, attempt, failure) VALUES ($1,$2,$3,$4)",
+    [task.tenant_id, task.id, task.attempts, JSON.stringify(describeFailure(failure))]);
+}
+
+export async function retryOrFail(db: Db, task: Task, workerId: string, error: string, delayMs: number, failure?: Failure) {
   return withTransaction(db, async (tx) => {
     if (task.attempts >= task.max_attempts) {
       const failed = await owned(tx, task, workerId, `status = 'failed', operation_stage = CASE WHEN kind = 'operation' THEN 'BLOCKED'::operation_stage END, error = $4, ${RELEASE}, finished_at = clock_timestamp()`, [error]);
+      await recordRuntimeFailure(tx, failed, failure);
       await emit(tx, task.tenant_id, "task.failed", task.id, { attempt: task.attempts, error });
       return failed;
     }
@@ -275,17 +330,19 @@ export async function retryOrFail(db: Db, task: Task, workerId: string, error: s
       `status = 'queued', error = $4, ${RELEASE}, run_after = clock_timestamp() + make_interval(secs => $5::double precision / 1000)`,
       [error, delayMs],
     );
+    await recordRuntimeFailure(tx, queued, failure);
     await emit(tx, task.tenant_id, "task.retrying", task.id, { attempt: task.attempts, error, delayMs });
     return queued;
   });
 }
 
-export async function failTask(db: Db, task: Task, workerId: string, error: string) {
+export async function failTask(db: Db, task: Task, workerId: string, error: string, failure?: Failure) {
   return withTransaction(db, async (tx) => {
     const failed = await owned(tx, task, workerId, `status = 'failed', operation_stage = CASE WHEN kind = 'operation' THEN 'BLOCKED'::operation_stage END, error = $4, ${RELEASE}, finished_at = clock_timestamp()`, [error]);
+    await recordRuntimeFailure(tx, failed, failure);
     if (failed.kind === "operation") await tx.query(
-      "INSERT INTO operation_history (task_id, stage, event, detail) VALUES ($1, 'BLOCKED', 'kernel_failed', jsonb_build_object('claim', $2::int))",
-      [task.id, task.attempts],
+      "INSERT INTO operation_history (task_id, stage, event, detail) VALUES ($1, 'BLOCKED', 'kernel_failed', $2::jsonb)",
+      [task.id, JSON.stringify({ claim: task.attempts, ...failure })],
     );
     await emit(tx, task.tenant_id, "task.failed", task.id, { attempt: task.attempts, error });
     return failed;
@@ -293,9 +350,10 @@ export async function failTask(db: Db, task: Task, workerId: string, error: stri
 }
 
 /** Park a task whose side effects may already have happened. A person decides. */
-export async function parkForReview(db: Db, task: Task, workerId: string, error: string) {
+export async function parkForReview(db: Db, task: Task, workerId: string, error: string, failure?: Failure) {
   return withTransaction(db, async (tx) => {
     const parked = await owned(tx, task, workerId, `status = 'needs_review', operation_stage = CASE WHEN kind = 'operation' THEN 'AWAITING_AUTHORIZATION'::operation_stage END, error = $4, ${RELEASE}, finished_at = clock_timestamp()`, [error]);
+    await recordRuntimeFailure(tx, parked, failure);
     await emit(tx, task.tenant_id, "task.needs_review", task.id, { attempt: task.attempts, error });
     return parked;
   });
