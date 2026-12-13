@@ -1,4 +1,4 @@
-import { readFile } from "node:fs/promises";
+import { appendFile, readFile } from "node:fs/promises";
 import { createAgent } from "../src/agents/agents.ts";
 import { openAiCompatibleEmbedder, toVectorLiteral } from "../src/memory/embeddings.ts";
 import { recall, type RetrievalProfile } from "../src/memory/retrieval.ts";
@@ -89,7 +89,14 @@ try {
           limit: 80, maxVectorDistance: 0.8, eventReasoning: variant !== "baseline" });
       const elapsed = performance.now() - start;
       if (queryEmbedder && hit.vectorUnavailable?.startsWith("query embedding failed")) throw new Error(hit.vectorUnavailable);
-      const sessions = [...new Set(hit.results.map(({ memory }) => memory.source))].slice(0, 10);
+      const pool = new Set(hit.results.map(({ memory }) => memory.source));
+      const sessions = [...pool].slice(0, 10);
+      // Optional per-case diagnostics: is a missed gold session absent from the candidate pool, or ranked out of the top ten?
+      if (process.env.AVRAXE_LONGMEMEVAL_CASES_OUT) {
+        await appendFile(process.env.AVRAXE_LONGMEMEVAL_CASES_OUT, JSON.stringify({ id: sample.question_id, type: sample.question_type, profile,
+          question: sample.question, gold: [...gold], top10: sessions.filter((id) => gold.has(id)).length, inPool: [...gold].filter((id) => pool.has(id)).length,
+          window: hit.events?.window?.cue ?? null, clauses: hit.events?.clauses ?? [] }) + "\n");
+      }
       const position = sessions.findIndex((id) => gold.has(id));
       results.push({ profile, type: sample.question_type, elapsed,
         recall: sessions.filter((id) => gold.has(id)).length / gold.size,

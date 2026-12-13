@@ -27,7 +27,11 @@ export interface RecallOptions {
   trackAccess?: boolean;
   /** Use an approximate HNSW index when one exists for the embedding model (default true). */
   approximate?: boolean;
-  /** Relative-time windows and multi-event decomposition (default true). */
+  /**
+   * Relative-time windows and multi-event decomposition. Off by default: on full LongMemEval it
+   * did not improve temporal evidence recall beyond run-to-run noise (docs/PHASE9_RESULTS.md),
+   * because session dates are not event dates.
+   */
   eventReasoning?: boolean;
   /** Second-stage cross-encoder over the top fused candidates. */
   reranker?: Reranker | null;
@@ -212,7 +216,7 @@ export async function recall(
 
   // A relative reference ("5 days ago", "last Saturday") names a window of valid time
   // anchored at the question's instant. Candidates inside it gain one ranked signal.
-  const window = options.eventReasoning === false ? null : relativeWindow(q, validAt ?? at.knownAt ?? new Date());
+  const window = options.eventReasoning !== true ? null : relativeWindow(q, validAt ?? at.knownAt ?? new Date());
   if (window) {
     const inside = [...fused].filter(([id]) => {
       const from = new Date(byId.get(id)!.valid_from).getTime();
@@ -259,13 +263,13 @@ export async function recall(
   }
   // A question relating several events needs evidence for each. Each event is retrieved on
   // its own and the rankings are interleaved, so no event is crowded out of the top results.
-  const clauses = options.eventReasoning === false ? [] : eventClauses(q).slice(0, 4);
+  const clauses = options.eventReasoning !== true ? [] : eventClauses(q).slice(0, 4);
   let merged = results.slice(0, limit);
-  if (clauses.length) {
-    const lists = [merged];
-    for (const clause of clauses) {
-      lists.push((await recall(db, principal, agentId, clause, at, { ...options, eventReasoning: false, trackAccess: false })).results);
-    }
+  const sub = { ...options, eventReasoning: false, trackAccess: false };
+  const extra: { label: string; results: RecallResult["results"] }[] = [];
+  for (const clause of clauses) extra.push({ label: clause, results: (await recall(db, principal, agentId, clause, at, sub)).results });
+  if (extra.length) {
+    const lists = [merged, ...extra.map((e) => e.results)];
     const seen = new Set<string>();
     merged = [];
     for (let i = 0; merged.length < limit && lists.some((list) => i < list.length); i++) {
@@ -273,7 +277,7 @@ export async function recall(
         const entry = list[i];
         if (!entry || seen.has(entry.memory.logical_id) || merged.length >= limit) continue;
         seen.add(entry.memory.logical_id);
-        merged.push(n === 0 ? entry : { ...entry, factors: [...entry.factors, { name: "event_clause", weight: 1, score: 0, detail: clauses[n - 1]! }] });
+        merged.push(n === 0 ? entry : { ...entry, factors: [...entry.factors, { name: "event_clause", weight: 1, score: 0, detail: extra[n - 1]!.label }] });
       }
     }
   }
