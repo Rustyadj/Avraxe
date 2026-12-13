@@ -1,3 +1,4 @@
+import { boundedAudio, type VoiceProvider } from "../communications/voice.ts";
 import { communicationsStatus, receiveTelnyx, sendSms, type TelnyxConfig } from "../communications/telnyx.ts";
 import { claimObjective, createObjective, objectiveDetails, objectiveInbox, reportObjectiveFailure, reportObjectiveProgress, submitObjectivePlan } from "../intelligence/objectives.ts";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
@@ -35,6 +36,7 @@ export interface AppDeps {
   capabilities?: CapabilityRegistry;
   workstations?: WorkstationProvider;
   telnyx?: TelnyxConfig;
+  voice?: VoiceProvider;
   embedder: Embedder | null;
   /** Named model providers (AVRAXE_MODEL_PROVIDERS_FILE), for the owner's model catalog. */
   modelProviders?: ProviderConfig[];
@@ -375,6 +377,29 @@ export function createApp(deps: AppDeps): Server {
       if (method !== "POST") throw new AppError(405, "METHOD_NOT_ALLOWED", "Method not allowed");
       if (!deps.telnyx) throw notFound("Route");
       return send(res, 200, await receiveTelnyx(db, deps.telnyx, req), requestId);
+    }
+
+    const voice = new RegExp(`^/api/agents/${ID}/voice/(transcribe|speech)$`).exec(url.pathname);
+    if (voice) {
+      if (method !== "POST") throw new AppError(405, "METHOD_NOT_ALLOWED", "Method not allowed");
+      const principal = await authenticate(db, req.headers.authorization);
+      requirePermission(principal, "write");
+      const agent = await getAgent(db, principal, uuid(voice[1], "agent"));
+      if (!agent.enabled || !deps.voice || agent.communications.channel !== "voice") throw notFound("Enabled agent voice");
+      if (voice[2] === "transcribe") {
+        const mime = (req.headers["content-type"] ?? "").split(";")[0]!.trim();
+        const audio = await boundedAudio(req, 4 * 1024 * 1024);
+        return send(res, 200, { text: await deps.voice.transcribe(audio, mime) }, requestId);
+      }
+      const { taskId } = await readJson(req);
+      const task = await getTask(db, principal, uuid(taskId, "chat task"));
+      if (task.agent_id !== agent.id || task.kind !== "chat" || task.status !== "succeeded" || !task.output?.answer) {
+        throw notFound("Completed agent reply");
+      }
+      if (!agent.communications.voice) throw badRequest("Configure a voice for this agent");
+      const audio = await deps.voice.speak(task.output.answer, agent.communications.voice);
+      res.writeHead(200, { ...SECURITY_HEADERS, "Content-Type": "audio/mpeg", "X-Request-Id": requestId });
+      return res.end(audio);
     }
 
     const terminal = new RegExp(`^/api/agents/${ID}/workstation/terminal$`).exec(url.pathname);

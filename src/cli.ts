@@ -1,3 +1,4 @@
+import { voiceFromEnv } from "./communications/voice.ts";
 import { telnyxFromEnv } from "./communications/telnyx.ts";
 import { loadConfig } from "./config.ts";
 import { createPool } from "./db/pool.ts";
@@ -148,7 +149,7 @@ async function main(argv: string[]) {
     case "serve": {
       let draining = false;
       const broker = sandboxClientFromEnv();
-      const server = createApp({ db, registry, capabilities, embedder, modelProviders: modelProviders ?? undefined, workstations: broker ? containerWorkstations(broker) : undefined, assessments: broker ? kaliAssessments(broker) : undefined, telnyx: telnyxFromEnv(process.env), vectorMaxDistance: config.vectorMaxDistance,
+      const server = createApp({ db, registry, capabilities, embedder, modelProviders: modelProviders ?? undefined, workstations: broker ? containerWorkstations(broker) : undefined, assessments: broker ? kaliAssessments(broker) : undefined, telnyx: telnyxFromEnv(process.env), voice: voiceFromEnv(process.env), vectorMaxDistance: config.vectorMaxDistance,
         retrievalProfile: config.retrievalProfile, chatWaitMs: config.chatWaitMs, log: log("info"), isDraining: () => draining });
       server.headersTimeout = 30_000;
       server.requestTimeout = config.chatWaitMs + 30_000;
