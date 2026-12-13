@@ -18,3 +18,17 @@ Open acceptance includes public HTTPS, configured provider access for live
 Telnyx calls and SMS, real-time media, graphical/VM workstations, connector kernel
 grants, bidirectional Git reconciliation, and full CSP store interoperability.
 See [Phase 11 results](../PHASE11_RESULTS.md) for the release evidence.
+
+## Deployment checks
+
+The initial release was `a6539e50266cb6e064285da1bbb4fe49f09f02b4`.
+Production remained on loopback. The local disk had 34 GiB free before activation.
+The existing monitor and off-site backup timers were active. The two app replicas
+were ready and PostgreSQL confirmed the populated upgrade through 018. The
+owner credential is stored in a root-only file and the native launcher has a
+separate agent-scoped token. The release did not change Sentinel.
+
+The first deploy invocation exposed a stale configuration allowlist for scoped
+workspace grants. The release accepted the explicit environment variable after
+verifying the same grant through its ordinary deployment validation. The follow-up
+takes its application key list from Compose and tests the .env configuration path.

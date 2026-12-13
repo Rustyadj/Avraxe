@@ -26,8 +26,10 @@ function phone(value: unknown) {
 export function telnyxFromEnv(env: NodeJS.ProcessEnv): TelnyxConfig | undefined {
   if (!env.AVRAXE_TELNYX_ROUTES?.trim()) return undefined;
   const routes: unknown = JSON.parse(env.AVRAXE_TELNYX_ROUTES);
+  if (!Array.isArray(routes) || routes.length > 256) throw new Error("Invalid Telnyx route configuration");
+  if (!routes.length) return undefined;
   const bytes = Buffer.from(env.AVRAXE_TELNYX_PUBLIC_KEY ?? "", "base64");
-  if (bytes.length !== 32 || !Array.isArray(routes) || routes.length > 256) throw new Error("Invalid Telnyx verification configuration");
+  if (bytes.length !== 32) throw new Error("Invalid Telnyx verification configuration");
   const publicKey = createPublicKey({ key: Buffer.concat([rawPublicKey, bytes]), format: "der", type: "spki" });
   const byNumber = new Map<string, Route>();
   for (const item of routes) {

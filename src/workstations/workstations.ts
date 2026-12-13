@@ -121,11 +121,13 @@ export async function streamTerminal(db: Db, principal: Principal, agentId: stri
       if (!abort.signal.aborted) output({ type: "error", error: "The workstation execution did not complete", code: error instanceof SandboxError ? error.code : "WORKSTATION_FAILED" });
       await emit(guard, tenantId, abort.signal.aborted ? "workstation.command_cancelled" : "workstation.command_failed", agentId, { agentId });
     }
-    res.end();
   } finally {
     res.off("close", cancel);
     if (session) await provider.close(tenantId, session.sessionId).catch(() => {});
-    if (held) await guard.query("SELECT pg_advisory_unlock(hashtextextended($1,0))", [lock]).catch(() => {});
-    guard.release();
+    const unlocked = !held || await guard.query<{ released: boolean }>(
+      "SELECT pg_advisory_unlock(hashtextextended($1,0)) AS released", [lock],
+    ).then(({ rows }) => rows[0]?.released === true, () => false);
+    guard.release(!unlocked);
+    if (res.headersSent && !res.destroyed) res.end();
   }
 }

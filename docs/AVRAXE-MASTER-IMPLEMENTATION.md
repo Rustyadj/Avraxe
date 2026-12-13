@@ -31,3 +31,8 @@ PostgreSQL and pgvector are canonical. Agent identity, authority and evidence re
 
 See [Phase 11 results](PHASE11_RESULTS.md) and the
 [production audit](audits/AVRAXE-PHASE11-AUDIT.md).
+
+The first production Codex acceptance performed a recoverable broker-backed
+artifact write, verified it, and reused the learned strategy after restart.
+The second run required one artifact attempt, down from two. This covers one
+governed workflow and leaves broader production domain evaluations open.

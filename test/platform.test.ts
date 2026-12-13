@@ -1,5 +1,9 @@
 import assert from "node:assert/strict";
 import { after, before, test } from "node:test";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { once } from "node:events";
 import { generateKeyPairSync, sign } from "node:crypto";
 import type { Db } from "../src/db/pool.ts";
@@ -8,6 +12,7 @@ import { createPrincipal } from "../src/identity/principals.ts";
 import { RuntimeRegistry } from "../src/runtimes/runtime.ts";
 import { createApp } from "../src/http/app.ts";
 import { observe } from "../src/memory/memory.ts";
+import { launchPendingObjective } from "../src/integrations/native-command.ts";
 import { telnyxFromEnv } from "../src/communications/telnyx.ts";
 import { tenant, testDatabase } from "./helpers.ts";
 import type { WorkstationProvider } from "../src/workstations/workstations.ts";
@@ -44,8 +49,9 @@ test("owner provisions an agent, witnesses a workstation, streams and cancels un
         limits: { memoryMb: 512, cpus: 1, pids: 128 }, recovered: false, overQuota: false, busy: false };
     },
     async probe() {},
-    async close() { closed++; },
-    async run(_scope, _id, _command, output, signal) {
+    async close() { await delay(50); closed++; },
+    async run(_scope, _id, command, output, signal) {
+      if (command === "true") return { exitCode: 0 };
       output({ type: "output", stream: "stdout", data: "fixture started" });
       await new Promise<void>((resolve) => signal.addEventListener("abort", () => { aborted = true; resolve(); }, { once: true }));
       return { exitCode: null };
@@ -73,9 +79,23 @@ test("owner provisions an agent, witnesses a workstation, streams and cancels un
     for (let i = 0; i < 40 && closed !== 2; i++) await new Promise((r) => setTimeout(r, 20));
     assert.equal(aborted, true);
     assert.equal(closed, 2);
+    for (let i = 0; i < 2; i++) {
+      const finished = await server.call(path + "/workstation/terminal", owner.token, "POST", { command: "true" });
+      assert.equal(finished.status, 200);
+      await finished.text();
+    }
+    assert.equal(closed, 4);
     assert.equal((await server.call(path, owner.token, "PATCH", { runtime: "claude" })).status, 400);
     const updated = await server.call(path, owner.token, "PATCH", { personality: "Precise", communications: { channel: "sms" } });
     assert.equal((await updated.json()).personality, "Precise");
+    const credentialDir = await mkdtemp(join(tmpdir(), "avraxe-launcher-test-"));
+    try {
+      const file = join(credentialDir, "token");
+      await writeFile(file, JSON.stringify(token), { mode: 0o400 });
+      assert.equal(await launchPendingObjective("codex", { AVRAXE_API_URL: server.origin, AVRAXE_AGENT_TOKEN_FILE: file }), null);
+    } finally {
+      await rm(credentialDir, { recursive: true, force: true });
+    }
   } finally { await server.close(); }
 });
 

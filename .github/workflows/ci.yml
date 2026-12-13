@@ -100,6 +100,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: shellcheck -x scripts/*.sh
+      - name: Use supported platform configuration from the deployment file
+        run: |
+          printf '%s\n' 'AVRAXE_WORKSPACE_ARTIFACT_GRANTS=[]' 'AVRAXE_TELNYX_ROUTES=[]' > .env
       - name: Deploy
         run: sudo --preserve-env=AVRAXE_PROJECT,AVRAXE_HOST_PORT,AVRAXE_IMAGE_TAG AVRAXE_BACKUP_DIR="$RUNNER_TEMP/backups" scripts/deploy.sh
       - name: Secrets are 0400 in a root-only directory, unreadable by the runner account
