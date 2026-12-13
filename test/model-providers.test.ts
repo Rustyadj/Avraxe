@@ -9,6 +9,7 @@ import { RuntimeDeclined, RuntimeRegistry } from "../src/runtimes/runtime.ts";
 import { clearModelCatalogCache, listProviderModels, parseProviders, providerRuntime, splitModel } from "../src/runtimes/providers.ts";
 import { enqueueChat } from "../src/execution/tasks.ts";
 import { Worker } from "../src/execution/worker.ts";
+import { recoveryMetrics } from "../src/recovery/metrics.ts";
 
 let db: Db;
 let drop: () => Promise<void>;
@@ -128,6 +129,7 @@ test("owner fallback models serve a task after a technical failure, never after 
     assert.deepEqual(done.output.modelFallback.attempts.map((a: { model: string }) => a.model), ["p/down-1", "p/down-2"]);
     assert.match(done.output.modelFallback.attempts[0].error, /HTTP 503/);
     assert.ok((await readEvents(db, principal.tenantId, "0:0", 500)).some((e) => e.topic === "task.model_fallback"));
+    assert.equal((await recoveryMetrics(db, principal, agent.id)).tasksServedByFallbackModel, 1);
 
     // A refusal is binding: the fallback chain is not consulted and the task is not retried.
     await changeAgentModel(db, principal, agent.id, { model: "p/refuser", fallbacks: ["p/backup"] });

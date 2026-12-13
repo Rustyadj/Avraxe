@@ -58,6 +58,11 @@ export async function recoveryMetrics(q: Queryable, principal: Principal, agentI
       (SELECT count(*)::int FROM objectives WHERE stage<>'VERIFIED_COMPLETE' AND has_proof) AS partial
     FROM runs`, [principal.tenantId, agentId]);
   const counts = rows[0]!;
+  // Provider resilience: chat tasks the owner's fallback models served after a technical failure.
+  // (A task whose every candidate failed has no output; it counts among its failures, not here.)
+  const fallback = (await q.query<{ served: number }>(`
+    SELECT count(*)::int AS served FROM tasks WHERE tenant_id=$1 AND agent_id=$2 AND status='succeeded'
+       AND output ? 'modelFallback' AND finished_at >= statement_timestamp() - interval '30 days'`, [principal.tenantId, agentId])).rows[0]!;
   return {
     windowDays: 30,
     counts,
@@ -70,5 +75,6 @@ export async function recoveryMetrics(q: Queryable, principal: Principal, agentI
     averageRecoveryAttempts: counts.recovery_attempts,
     averageRecoveryLatencyMs: counts.latency_ms,
     successfulStrategyReuse: counts.reused,
+    tasksServedByFallbackModel: fallback.served,
   };
 }
