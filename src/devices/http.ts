@@ -7,7 +7,7 @@ import { AppError, badRequest, notFound } from "../errors.ts";
 import type { Principal } from "../identity/principals.ts";
 import {
   authenticateDevice, awaitCommand, createEnrollment, deviceAuditLog, deviceEvent, enqueueCommand, enrollDevice,
-  getCommand, getDevice, listDevices, MAX_RESULT_BYTES, pollCommands, setDeviceGrants, setDeviceStatus, submitResult,
+  deviceAgentGrant, getCommand, getDevice, listDevices, MAX_RESULT_BYTES, pollCommands, setDeviceGrants, setDeviceStatus, submitResult,
 } from "./devices.ts";
 
 const ID = "([0-9a-fA-F-]{36})";
@@ -22,6 +22,10 @@ export function deviceRoutes(db: Db): DeviceRoute[] {
     { method: "GET", pattern: /^\/api\/devices$/, handler: async ({ principal }) => ok(await listDevices(db, principal)) },
     { method: "GET", pattern: new RegExp(`^/api/devices/${ID}$`), handler: async ({ principal, params }) => ok(await getDevice(db, principal, params[0]!)) },
     { method: "PUT", pattern: new RegExp(`^/api/devices/${ID}/grants$`), handler: async ({ principal, params, body }) => ok(await setDeviceGrants(db, principal, params[0]!, await body())) },
+    { method: "GET", pattern: new RegExp(`^/api/devices/${ID}/agents/${ID}/grants$`), handler: async ({ principal, params }) =>
+      ok(await deviceAgentGrant(db, principal, params[0]!, params[1]!)) },
+    { method: "PUT", pattern: new RegExp(`^/api/devices/${ID}/agents/${ID}/grants$`), handler: async ({ principal, params, body }) =>
+      ok(await deviceAgentGrant(db, principal, params[0]!, params[1]!, await body())) },
     { method: "POST", pattern: new RegExp(`^/api/devices/${ID}/pause$`), handler: async ({ principal, params }) => ok(await setDeviceStatus(db, principal, params[0]!, "paused")) },
     { method: "POST", pattern: new RegExp(`^/api/devices/${ID}/resume$`), handler: async ({ principal, params }) => ok(await setDeviceStatus(db, principal, params[0]!, "active")) },
     { method: "POST", pattern: new RegExp(`^/api/devices/${ID}/revoke$`), handler: async ({ principal, params }) => ok(await setDeviceStatus(db, principal, params[0]!, "revoked")) },
@@ -31,9 +35,9 @@ export function deviceRoutes(db: Db): DeviceRoute[] {
       pattern: new RegExp(`^/api/devices/${ID}/commands$`),
       handler: async ({ principal, params, body }) => {
         const input = await body();
-        const queued = await enqueueCommand(db, principal, params[0]!, input);
         const waitMs = input.waitMs === undefined ? 0 : Number(input.waitMs);
         if (!Number.isFinite(waitMs) || waitMs < 0) throw badRequest("waitMs must be a non-negative number");
+        const queued = await enqueueCommand(db, principal, params[0]!, input);
         const command = waitMs > 0 ? await awaitCommand(db, principal, queued.id, waitMs) : queued;
         return ok(command, ["queued", "delivered"].includes(command.status) ? 202 : 200);
       },

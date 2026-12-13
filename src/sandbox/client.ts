@@ -153,7 +153,7 @@ export class SandboxClient {
   closeSession(tenantId: string, sessionId: string) { return this.#call<{ closed: boolean }>("DELETE", `/v1/sessions/${sessionId}?tenantId=${tenantId}`); }
 
   exec(tenantId: string, sessionId: string, request: {
-    argv: string[]; cwd?: string; env?: Record<string, string>; secrets?: string[]; timeoutMs?: number; maxOutputBytes?: number;
+    argv: string[]; cwd?: string; env?: Record<string, string>; secrets?: string[]; agentSecret?: string; timeoutMs?: number; maxOutputBytes?: number;
   }, signal?: AbortSignal) {
     return this.#call<ExecResult>("POST", `/v1/sessions/${sessionId}/exec`, { tenantId, ...request }, (request.timeoutMs ?? 60_000) + 30_000, signal);
   }

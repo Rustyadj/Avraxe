@@ -118,11 +118,19 @@ test("managed planning replans after failed acceptance and independently verifie
     allowedCapabilities: ["memory.capture"], acceptance,
   });
   let proposals = 0;
-  const fake = fakeRuntime({}, async () => ({ actualModel: "managed-fixture-model", text: JSON.stringify({
-    rationale: "Apply historical operating instructions",
-    steps: [{ key: "apply", capability: "memory.capture", objective: "Capture the handoff",
-      parameters: ++proposals === 1 ? { ...acceptance.parameters, content: "Unverified draft" } : acceptance.parameters }],
-  }) }));
+  const fake = fakeRuntime({}, async () => {
+    const first = ++proposals === 1;
+    const checkpoint = first ? "checkpoint" : "existing-checkpoint";
+    return { actualModel: "managed-fixture-model", text: JSON.stringify({
+      rationale: "Apply historical operating instructions",
+      steps: [
+        { key: checkpoint, capability: "memory.capture", objective: "Record independently verified preparation",
+          parameters: { content: "Amethyst preparation receipt", source: "managed-work" } },
+        { key: "apply", capability: "memory.capture", objective: "Capture the handoff", dependsOn: [checkpoint],
+          parameters: first ? { ...acceptance.parameters, content: "Unverified draft" } : acceptance.parameters },
+      ],
+    }) };
+  });
   assert.equal(await planWithModel(db, registry, fake.registry, null), true);
   assert.match(fake.requests[0]?.messages[1]?.content ?? "", /Amethyst handoff instructions/);
   const worker = new Worker({ db, registry: fake.registry, capabilities: registry, workerId: "managed-test", log: () => {} });
@@ -134,7 +142,9 @@ test("managed planning replans after failed acceptance and independently verifie
   const result = await objectiveDetails(db, principal, objective.id);
   assert.equal(proposals, 2);
   assert.match(fake.requests[1]?.messages[1]?.content ?? "", /new_plan_needed/);
-  assert.deepEqual(result.stepHistory.map(({ revision }) => revision), [1, 2]);
+  assert.deepEqual(result.stepHistory.map(({ revision }) => revision), [1, 1, 2, 2]);
+  assert.equal(result.stepHistory.find(({ step_key }) => step_key === "checkpoint")?.task_id,
+    result.stepHistory.find(({ step_key }) => step_key === "existing-checkpoint")?.task_id);
   assert.equal(result.objective.stage, "VERIFIED_COMPLETE");
   assert.ok(result.events.some(({ event }) => event === "managed_plan_returned"));
 });

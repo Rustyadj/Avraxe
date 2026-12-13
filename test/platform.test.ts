@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { once } from "node:events";
-import { generateKeyPairSync, sign } from "node:crypto";
+import { createHash, generateKeyPairSync, sign } from "node:crypto";
 import type { Db } from "../src/db/pool.ts";
 import { createAgent } from "../src/agents/agents.ts";
 import { createPrincipal } from "../src/identity/principals.ts";
@@ -16,6 +16,7 @@ import { launchPendingObjective } from "../src/integrations/native-command.ts";
 import { telnyxFromEnv } from "../src/communications/telnyx.ts";
 import { tenant, testDatabase } from "./helpers.ts";
 import type { WorkstationProvider } from "../src/workstations/workstations.ts";
+import { processIngestion } from "../src/cognition/ingestion.ts";
 
 let db: Db;
 let drop: () => Promise<void>;
@@ -113,6 +114,23 @@ test("Git records only the current canonical projection and keeps tenant scope",
     assert.equal((await (await server.call(path + "/revisions", owner.token)).json()).length, 1);
     await observe(db, owner.principal, agent.id, { content: "Project fact", source: "fixture" });
     assert.equal((await server.call(path + "/revisions", outsider.token)).status, 404);
+    const section = "The guide test fixture reads from the local archive.";
+    const incoming = { ...body, digest: createHash("sha256").update(section).digest("hex"),
+      file: { path: ".avraxe/knowledge.md", content: section } };
+    const results = await Promise.all([0, 1].map(() => server.call(path + "/imports", owner.token, "POST", incoming)));
+    assert.ok(results.every(({ status }) => status === 202));
+    const [first, second] = await Promise.all(results.map((result) => result.json()));
+    assert.equal(first.ingestionId, second.ingestionId);
+    assert.equal((await server.call(path + "/imports", outsider.token, "POST", incoming)).status, 404);
+    const changed = "A different claim from the same commit.";
+    assert.equal((await server.call(path + "/imports", owner.token, "POST", {
+      ...incoming, digest: createHash("sha256").update(changed).digest("hex"), file: { ...incoming.file, content: changed },
+    })).status, 409);
+    await processIngestion(db);
+    const [receipt] = await (await server.call(path + "/imports", owner.token)).json();
+    assert.equal(receipt.status, "promoted");
+    const { rows } = await db.query("SELECT project_key,origin_trust,epistemic FROM memory_versions WHERE id=$1", [receipt.memoryIds[0]]);
+    assert.deepEqual(rows, [{ project_key: "guide", origin_trust: "external", epistemic: "observation" }]);
   } finally { await server.close(); }
 });
 

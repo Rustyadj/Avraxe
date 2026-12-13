@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { once } from "node:events";
-import { copyFile, mkdtemp, chmod, rm } from "node:fs/promises";
+import { copyFile, mkdir, mkdtemp, chmod, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -42,7 +42,7 @@ const { principal } = await tenant(db, "Hermes live fixture");
 const agent = await createAgent(db, principal, { name: "Hermes archive planner", role: "Archive recovery", model });
 const tenantId = principal.tenantId;
 const policy = { ...DEFAULT_POLICY, tenants: { [tenantId]: {
-  profiles: ["agents"], network: ["none", "egress"] as const, secrets: [secretName],
+  profiles: ["agents"], network: ["none", "egress"] as const,
   egressAllow: ["chatgpt.com", "auth.openai.com"], maxMemoryMb: 1024,
 } } };
 const broker = new Broker({
@@ -59,8 +59,10 @@ let sessionId: string | undefined;
 let client: SandboxClient | undefined;
 
 try {
-  await copyFile(credential, join(root, secretName));
-  await chmod(join(root, secretName), 0o600);
+  const directory = join(root, tenantId, agent.id);
+  await mkdir(directory, { recursive: true, mode: 0o700 });
+  await copyFile(credential, join(directory, secretName));
+  await chmod(join(directory, secretName), 0o600);
   docker("volume", "create", volume);
   socket = await proxy.listenUnix(join(docker("volume", "inspect", "-f", "{{.Mountpoint}}", volume), "proxy.sock"));
   server.listen(0, "127.0.0.1");

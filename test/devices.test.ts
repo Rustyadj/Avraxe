@@ -93,6 +93,34 @@ async function enrolled(name: string, grants: string[], extra: string[] = []) {
 const command = (deviceId: string, action: string, args: Record<string, unknown> = {}, token = owner) =>
   api(token, "POST", `/api/devices/${deviceId}/commands`, { action, args, waitMs: 15_000, timeoutMs: 10_000 });
 
+test("agent grants scope observation to a device and cancel commands on withdrawal", async () => {
+  const { home, deviceId } = await enrolled("Agent fixture", ["screen", "shell"]);
+  const agent = (await api(owner, "POST", "/api/agents", { name: "Observer", role: "Operator" })).json;
+  const sibling = (await api(owner, "POST", "/api/agents", { name: "Sibling", role: "Operator" })).json;
+  const credential = async (agentId: string) =>
+    (await api(owner, "POST", "/api/principals", { name: "Observer token", role: "operator", agentId })).json.token;
+  const token = await credential(agent.id), ungranted = await credential(sibling.id);
+  const grants = `/api/devices/${deviceId}/agents/${agent.id}/grants`;
+  const queue = (actor: string, action: string) => api(actor, "POST", `/api/devices/${deviceId}/commands`, { action });
+  assert.equal((await queue(token, "system.info")).status, 403);
+  assert.equal((await api(token, "PUT", grants, { actions: ["system.info"] })).status, 403);
+  assert.equal((await api(owner, "PUT", grants, { actions: ["shell.exec"] })).status, 400);
+  assert.equal((await api(owner, "PUT", grants, { actions: ["system.info", "screen.capture"] })).status, 200);
+  assert.equal((await queue(ungranted, "system.info")).status, 403);
+  assert.equal((await queue(token, "shell.exec")).status, 403);
+  const queued = await queue(token, "screen.capture");
+  assert.equal(queued.status, 202);
+  assert.equal((await api(ungranted, "GET", `/api/device-commands/${queued.json.id}`)).status, 404);
+  assert.equal((await api(owner, "PUT", grants, { actions: ["system.info"] })).status, 200);
+  assert.equal((await api(token, "GET", `/api/device-commands/${queued.json.id}`)).json.status, "cancelled");
+  const running = connector(home, ["run"]);
+  try {
+    const receipt = await command(deviceId, "system.info", {}, token);
+    assert.equal(receipt.status, 200);
+    assert.equal(receipt.json.status, "succeeded");
+  } finally { running.child.kill(); }
+});
+
 test("enrolment: owner-only, one-time code, key stays on the device", async () => {
   const viewer = await api(owner, "POST", "/api/principals", { name: "viewer", role: "viewer" });
   assert.equal((await api(viewer.json.token, "POST", "/api/device-enrollments", { name: "x", grants: [] })).status, 403);

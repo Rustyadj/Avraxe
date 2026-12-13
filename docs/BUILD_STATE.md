@@ -416,3 +416,11 @@ runs. Verified strategy reuse reduced artifact attempts from two to one.
 The final Phase 11 release, `6c69a0c`, verified the terminal lease fix and ran
 a third production objective through the supervised Codex launcher. The host
 is ready on both Avraxe loopback ports and the populated backup restored.
+
+## Platform continuation
+
+See [platform continuation](PLATFORM_CONTINUATION.md) for the recovered
+production baseline, agent-scoped Hermes credential lookup, device grants,
+Git imports, CSP store transport, DNS checks, and remaining prerequisites.
+The local suite uses disposable PostgreSQL 16 and pgvector with `npm test`.
+Type checking uses `npm run typecheck`.

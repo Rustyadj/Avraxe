@@ -48,6 +48,10 @@ interface Session {
   recovered: boolean;
 }
 
+function hermesScope(scope: Pick<Session, "agentId" | "workspace" | "profile" | "network">) {
+  return scope.workspace === "hermes-" + scope.agentId.replaceAll("-", "") && scope.profile === "agents" && scope.network === "egress";
+}
+
 class HttpError extends Error {
   readonly status: number;
   readonly code: string;
@@ -238,6 +242,9 @@ export class Broker {
     const network = str(body.network ?? "none", "network", 10) as Network;
     if (network !== "none" && network !== "egress") throw bad("network must be none or egress");
     if (!limits.network.includes(network)) throw denied(`network ${network} is not permitted for this tenant`);
+    if (/^hermes-[0-9a-f]{32}$/.test(workspace) && !hermesScope({ agentId, workspace, profile, network })) {
+      throw denied("Hermes workspace belongs to its model session");
+    }
     if (network === "egress" && !(this.#c.egressVolume && this.#c.egressKey)) throw new HttpError(503, "EGRESS_UNAVAILABLE", "The egress proxy is not configured");
     const memoryMb = int(body.memoryMb, "memoryMb", Math.min(512, limits.maxMemoryMb), 64, limits.maxMemoryMb);
     const cpus = num(body.cpus, "cpus", Math.min(1, limits.maxCpus), 0.1, limits.maxCpus);
@@ -355,7 +362,7 @@ export class Broker {
   }
 
   /** Validates env and resolves named tool secrets against the tenant's policy. */
-  async #environment(body: Record<string, unknown>, limits: Limits) {
+  async #environment(body: Record<string, unknown>, limits: Limits, session?: Session) {
     const env: string[] = [];
     for (const [k, v] of Object.entries((body.env ?? {}) as Record<string, unknown>)) {
       if (!ENV_NAME.test(k) || typeof v !== "string" || v.length > 8192) throw bad(`env ${k} is invalid`);
@@ -364,17 +371,30 @@ export class Broker {
     if (env.length > 64) throw bad("at most 64 env entries");
     const requested = body.secrets === undefined ? [] : (Array.isArray(body.secrets) ? body.secrets : null);
     if (!requested || !requested.every((n) => typeof n === "string" && SECRET_NAME.test(n))) throw bad("secrets must be a list of NAMEs");
+    if (body.agentSecret !== undefined) {
+      const name = body.agentSecret;
+      if (requested.length || typeof name !== "string" || !SECRET_NAME.test(name)) throw bad("Invalid scoped provider secret");
+      if (!session || !hermesScope(session) || !limits.profiles.includes(session.profile) || !limits.network.includes(session.network)) {
+        throw denied("Scoped provider secrets require an eligible Hermes model session");
+      }
+      const value = await this.#readSecret(name, [session.tenantId, session.agentId]);
+      return { env, secrets: [{ name, value }] };
+    }
     return { env, secrets: await this.#secretValues(requested as string[], limits) };
+  }
+
+  async #readSecret(name: string, scope: string[] = []) {
+    if (!this.#c.secretsDir) throw new HttpError(503, "SECRETS_UNAVAILABLE", "No tool secrets are configured");
+    const value = (await readFile(posix.join(this.#c.secretsDir, ...scope, name), "utf8").catch(() => "")).trim();
+    if (!value) throw new HttpError(503, "SECRETS_UNAVAILABLE", `secret ${name} is not installed`);
+    return value;
   }
 
   async #secretValues(names: string[], limits: Limits) {
     const secrets: { name: string; value: string }[] = [];
     for (const name of new Set(names)) {
       if (!limits.secrets.includes(name)) throw denied(`secret ${name} is not permitted for this tenant`);
-      if (!this.#c.secretsDir) throw new HttpError(503, "SECRETS_UNAVAILABLE", "No tool secrets are configured");
-      const value = (await readFile(posix.join(this.#c.secretsDir, name), "utf8").catch(() => "")).trim();
-      if (!value) throw new HttpError(503, "SECRETS_UNAVAILABLE", `secret ${name} is not installed`);
-      secrets.push({ name, value });
+      secrets.push({ name, value: await this.#readSecret(name) });
     }
     return secrets;
   }
@@ -396,7 +416,7 @@ export class Broker {
     const timeoutMs = int(body.timeoutMs, "timeoutMs", Math.min(60_000, limits.maxTimeoutMs), 1000, limits.maxTimeoutMs);
     const maxOutputBytes = int(body.maxOutputBytes, "maxOutputBytes", Math.min(262_144, limits.maxOutputBytes), 1024, limits.maxOutputBytes);
     const cwd = body.cwd === undefined ? "/workspace" : workspacePath(body.cwd);
-    const { env, secrets } = await this.#environment(body, limits);
+    const { env, secrets } = await this.#environment(body, limits, s);
     for (const { name, value } of secrets) env.push(`${name}=${value}`);
     const redact = redactor(secrets);
 
