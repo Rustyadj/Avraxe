@@ -422,8 +422,12 @@ is ready on both Avraxe loopback ports and the populated backup restored.
 See [platform continuation](PLATFORM_CONTINUATION.md) for the recovered
 production baseline, agent-scoped Hermes credential lookup, device grants,
 Git imports, CSP store transport, DNS checks, and remaining prerequisites.
-The local suite uses disposable PostgreSQL 16 and pgvector with `npm test`.
-Type checking uses `npm run typecheck`.
+The combined local suite passed 114 tests on disposable PostgreSQL 16 and
+pgvector with `npm test`. `npm run typecheck` and all eight release checks
+passed. PR #28 deployed as `25c1245`. The production acceptance exercised Git
+export, recording, import, and worker promotion, plus agent-scoped device
+command denial, delivery, and revocation via a real loopback connector.
+Both replicas were ready and Sentinel's IDs matched the Phase 11 baseline.
 
 ## Phase 9 reconciliation
 

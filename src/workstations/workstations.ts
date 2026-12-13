@@ -32,9 +32,10 @@ export interface WorkstationProvider {
 
 async function desktop(broker: SandboxClient, scope: Scope, action: DesktopAction) {
   const { tenantId } = scope;
-  const session = action.kind === "frame" ? await broker.openSession({ ...scope, network: "none", ttlSeconds: 1800, reuse: true })
+  const session = action.kind === "frame" ? await broker.openSession({ ...scope, network: "none", purpose: "desktop", ttlSeconds: 1800, reuse: true })
     : await broker.getSession(tenantId, action.sessionId);
-  if (!sameScope(session, scope)) throw new AppError(502, "WORKSPACE_SCOPE_MISMATCH", "The broker did not confirm the requested scope");
+  if (!sameScope(session, scope) || session.purpose !== "desktop") throw conflict("Refresh the graphical session before sending input");
+  if (Date.parse(session.expiresAt) <= Date.now()) throw conflict("The graphical session expired");
   const processes = await broker.listProcesses(tenantId, session.sessionId);
   const existing = processes.processes.find(({ name }) => name === desktopProcess);
   // Only a frame request starts a desktop. An input after expiration must be

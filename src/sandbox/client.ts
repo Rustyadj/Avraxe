@@ -16,6 +16,7 @@ export interface SandboxSession {
   workspace: string;
   profile: string;
   network: SandboxNetwork;
+  purpose?: "desktop";
   limits: { memoryMb: number; cpus: number; pids: number };
   createdAt: string;
   expiresAt: string;
@@ -144,7 +145,7 @@ export class SandboxClient {
 
   openSession(request: {
     tenantId: string; agentId: string; workspace?: string; profile?: string; network?: SandboxNetwork;
-    memoryMb?: number; cpus?: number; pids?: number; ttlSeconds?: number; reuse?: boolean;
+    memoryMb?: number; cpus?: number; pids?: number; ttlSeconds?: number; reuse?: boolean; purpose?: "desktop";
   }) {
     return this.#call<SandboxSession>("POST", "/v1/sessions", request, 120_000);
   }

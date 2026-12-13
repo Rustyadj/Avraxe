@@ -37,6 +37,7 @@ interface Session {
   volume: string;
   profile: string;
   network: Network;
+  purpose?: "desktop";
   memoryMb: number;
   cpus: number;
   pids: number;
@@ -169,6 +170,7 @@ export class Broker {
       this.#sessions.set(l[`${LABEL}.session`]!, {
         id: l[`${LABEL}.session`]!, containerId: c.Id, tenantId: l[`${LABEL}.tenant`]!, agentId: l[`${LABEL}.agent`]!,
         workspace: l[`${LABEL}.workspace`]!, volume: l[`${LABEL}.volume`]!, profile: l[`${LABEL}.profile`]!,
+        ...(l[`${LABEL}.purpose`] === "desktop" ? { purpose: "desktop" as const } : {}),
         network: (l[`${LABEL}.network`] as Network) ?? "none", memoryMb: limits.memoryMb ?? 0, cpus: limits.cpus ?? 0, pids: limits.pids ?? 0,
         createdAt: c.Created * 1000, expiresAt, lastUsedAt: now, busy: 0, overQuota: false, recovered: true,
       });
@@ -242,6 +244,10 @@ export class Broker {
     const network = str(body.network ?? "none", "network", 10) as Network;
     if (network !== "none" && network !== "egress") throw bad("network must be none or egress");
     if (!limits.network.includes(network)) throw denied(`network ${network} is not permitted for this tenant`);
+    const purpose = body.purpose;
+    if (purpose !== undefined && (purpose !== "desktop" || profile !== "browser" || network !== "none")) {
+      throw bad("Desktop sessions require the browser profile with network denied");
+    }
     if (/^hermes-[0-9a-f]{32}$/.test(workspace) && !hermesScope({ agentId, workspace, profile, network })) {
       throw denied("Hermes workspace belongs to its model session");
     }
@@ -253,7 +259,8 @@ export class Broker {
 
     const mine = [...this.#sessions.values()].filter((s) => s.tenantId === tenantId);
     if (body.reuse === true) {
-      const existing = mine.find((s) => s.agentId === agentId && s.workspace === workspace && s.profile === profile && s.network === network);
+      const existing = mine.find((s) => s.agentId === agentId && s.workspace === workspace && s.profile === profile &&
+        s.network === network && s.purpose === purpose && s.expiresAt > Date.now());
       if (existing) {
         existing.lastUsedAt = Date.now();
         return this.#view(existing);
@@ -293,6 +300,7 @@ export class Broker {
       [`${LABEL}.agent`]: agentId, [`${LABEL}.workspace`]: workspace, [`${LABEL}.volume`]: volume, [`${LABEL}.profile`]: profile,
       [`${LABEL}.network`]: network, [`${LABEL}.expires`]: String(Math.floor(expiresAt / 1000)),
       [`${LABEL}.limits`]: JSON.stringify({ memoryMb, cpus, pids }),
+      ...(purpose ? { [`${LABEL}.purpose`]: purpose } : {}),
     };
     const spec = {
       Image: image,
@@ -331,7 +339,7 @@ export class Broker {
       throw error;
     }
     const session: Session = {
-      id, containerId: created.Id, tenantId, agentId, workspace, volume, profile, network, memoryMb, cpus, pids,
+      id, containerId: created.Id, tenantId, agentId, workspace, volume, profile, network, purpose, memoryMb, cpus, pids,
       createdAt: now, expiresAt, lastUsedAt: now, busy: 0, overQuota: false, recovered: false,
     };
     this.#sessions.set(id, session);
@@ -344,6 +352,7 @@ export class Broker {
   #view(s: Session) {
     return {
       sessionId: s.id, tenantId: s.tenantId, agentId: s.agentId, workspace: s.workspace, profile: s.profile, network: s.network,
+      ...(s.purpose ? { purpose: s.purpose } : {}),
       limits: { memoryMb: s.memoryMb, cpus: s.cpus, pids: s.pids }, createdAt: new Date(s.createdAt).toISOString(),
       expiresAt: new Date(s.expiresAt).toISOString(), lastUsedAt: new Date(s.lastUsedAt).toISOString(),
       busy: s.busy > 0, overQuota: s.overQuota, recovered: s.recovered,

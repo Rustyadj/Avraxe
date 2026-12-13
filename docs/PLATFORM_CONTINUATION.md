@@ -100,9 +100,10 @@ terminal on the same persistent per-agent disk used by the shell console.
 The tenant must have the `browser` profile in its sandbox policy. The
 workstation runs with network denied. The browser sends frames and owner
 input through the authenticated Avraxe API over the usual private tunnel
-or HTTPS route. No VNC or X11 ports are published.
+or HTTPS route. The X11 display stays inside the sandbox.
 
 The container session can expire and be rebuilt. Workspace files survive
-the rebuild. Window and process state are tied to the live session. Input
+the rebuild. Window and process state are tied to the live session. The broker
+distinguishes graphical sessions from short-lived terminal sessions. Input
 references the session shown in the viewer, and changing agents or closing
 the viewer clears the frame.
