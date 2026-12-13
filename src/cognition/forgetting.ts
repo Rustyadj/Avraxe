@@ -107,6 +107,8 @@ export async function eraseMemory(db: Db, principal: Principal, agentId: string,
     const hashes = [...new Set(versions.rows.map((v) => contentHash(v.content)))];
     const factKey = rootVersions.find((v) => v.fact_key)?.fact_key ?? null;
 
+    // Event-time evidence spans quote the erased text.
+    const eventTimes = await tx.query("DELETE FROM memory_event_times WHERE tenant_id = $1 AND version_id = ANY($2::uuid[])", [principal.tenantId, ids]);
     const links = await tx.query("DELETE FROM memory_dependencies WHERE source_id = ANY($1::uuid[]) OR derived_id = ANY($1::uuid[])", [ids]);
     const contradictions = await tx.query(
       `UPDATE memory_contradictions SET status = 'dismissed', resolved_at = clock_timestamp(), detail = detail || '{"erased": true}'::jsonb
@@ -136,7 +138,7 @@ export async function eraseMemory(db: Db, principal: Principal, agentId: string,
     const invalidated = {
       versions: ids.length, dependentMemories: logicalIds.length - 1, embeddings: ids.length, provenanceLinks: links.rowCount,
       contradictions: contradictions.rowCount, contextSnapshots: snapshots.rowCount, procedures: procedures.rowCount,
-      eventPayloads: events.rowCount, ingestionRecords: ingestion.rowCount,
+      eventPayloads: events.rowCount, ingestionRecords: ingestion.rowCount, eventTimes: eventTimes.rowCount,
     };
     const { rows } = await tx.query<{ id: string }>(
       `INSERT INTO memory_erasures (tenant_id, agent_id, logical_id, content_hashes, fact_key_hash, reason, requested_by, cascaded_logical_ids, invalidated)

@@ -35,6 +35,8 @@ export interface RecallOptions {
   eventReasoning?: boolean;
   /** Second-stage cross-encoder over the top fused candidates. */
   reranker?: Reranker | null;
+  /** With eventReasoning, expand in-window evidence through the named entities it mentions (default true). */
+  entityExpansion?: boolean;
   /** How many fused candidates the reranker scores (default 30). */
   rerankDepth?: number;
 }
@@ -49,7 +51,7 @@ export interface RecallResult {
   /** Why the reranker did not contribute, when one was configured. */
   rerankUnavailable?: string | null;
   /** The relative-time window applied, and event sub-queries merged, when any. */
-  events?: { window: { from: Date; to: Date; cue: string } | null; clauses: string[] };
+  events?: { window: { from: Date; to: Date; cue: string } | null; clauses: string[]; eventCandidates?: number };
 }
 
 type RankableVersion = MemoryVersion & {
@@ -214,15 +216,40 @@ export async function recall(
     add(r.id, vectorRank, "vector_rank", semanticWeight, `rank ${vectorRank + 1}, cosine distance ${r.distance!.toFixed(3)}`);
   });
 
-  // A relative reference ("5 days ago", "last Saturday") names a window of valid time
-  // anchored at the question's instant. Candidates inside it gain one ranked signal.
+  // A relative or named reference ("5 days ago", "last Saturday", "in March") names a window
+  // anchored at the question's instant. Memories whose extracted event time overlaps it are
+  // generated as candidates of their own, ranked by text and vector similarity within the
+  // window: most temporal misses never reach the unrestricted candidate lists, so a boost
+  // inside those lists cannot recover them. Event time, not valid time: a conversation's date
+  // is when something was said, not when it happened.
   const window = options.eventReasoning !== true ? null : relativeWindow(q, validAt ?? at.knownAt ?? new Date());
+  let eventCandidates = 0;
   if (window) {
-    const inside = [...fused].filter(([id]) => {
-      const from = new Date(byId.get(id)!.valid_from).getTime();
-      return from >= window.from.getTime() && from < window.to.getTime();
-    }).sort((a, b) => b[1].score - a[1].score || a[0].localeCompare(b[0]));
-    inside.forEach(([id], i) => add(id, i, "event_time", 1, `valid from inside ${window.cue}`));
+    const timedSql = `WITH terms AS (
+         SELECT quote_literal(lexeme) AS word FROM unnest(to_tsvector('english', $6)) LIMIT 40),
+       words AS MATERIALIZED (SELECT string_agg(word, ' | ')::tsquery AS any_term FROM terms),
+       timed AS (
+         SELECT version_id, max(confidence) AS event_confidence FROM memory_event_times
+          WHERE tenant_id = $1 AND event_from < $13 AND event_to > $12 GROUP BY version_id)
+       SELECT ${MEMORY_COLUMNS}, timed.event_confidence,
+              CASE WHEN words.any_term IS NOT NULL THEN ts_rank(search_document, words.any_term, 32) END AS text_rank,
+              CASE WHEN $7::vector IS NOT NULL AND embedding_model = $8 AND vector_dims(embedding) = $9 THEN embedding <=> $7::vector END AS distance
+         FROM memory_versions JOIN timed ON timed.version_id = memory_versions.id CROSS JOIN words
+        WHERE ${visibleWhere} AND $10::float8 IS NOT NULL
+        LIMIT 2000`;
+    const timed = (await db.query<RecallRow & { event_confidence: number }>(timedSql, [...params.slice(0, 6), vector, options.embedder?.model ?? null,
+      dimensions, options.maxVectorDistance ?? 0.35, options.kinds ?? null, window.from, window.to])).rows;
+    const byText = [...timed].filter((r) => r.text_rank).sort((a, b) => b.text_rank! - a.text_rank! || a.id.localeCompare(b.id));
+    const byVector = [...timed].filter((r) => r.distance !== null).sort((a, b) => a.distance! - b.distance! || a.id.localeCompare(b.id));
+    const within = new Map<string, number>();
+    byText.forEach((r, i) => within.set(r.id, (within.get(r.id) ?? 0) + 1 / (RRF_K + i + 1)));
+    byVector.forEach((r, i) => within.set(r.id, (within.get(r.id) ?? 0) + 1 / (RRF_K + i + 1)));
+    const confidence = new Map(timed.map((r) => [r.id, r.event_confidence]));
+    const ranked = [...within].map(([id, score]) => [id, score * (0.5 + 0.5 * confidence.get(id)!)] as const)
+      .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0])).slice(0, CANDIDATES);
+    for (const { text_rank: _t, distance: _d, event_confidence: _c, ...memory } of timed) if (!byId.has(memory.id)) byId.set(memory.id, rankable(memory));
+    ranked.forEach(([id], i) => add(id, i, "event_time", 1, `event time overlaps ${window.cue}`));
+    eventCandidates = ranked.length;
   }
 
   const logicalIds = new Set<string>();
@@ -268,6 +295,19 @@ export async function recall(
   const sub = { ...options, eventReasoning: false, trackAccess: false };
   const extra: { label: string; results: RecallResult["results"] }[] = [];
   for (const clause of clauses) extra.push({ label: clause, results: (await recall(db, principal, agentId, clause, at, sub)).results });
+  // Entity-linked evidence expansion: an event found inside the window often depends on an earlier
+  // or later mention outside it ("which book did I finish a week ago" needs the session where the
+  // book was started). Named things in the leading in-window results seed one more lexical lookup each.
+  if (window && options.entityExpansion !== false) {
+    const seeds = results.filter((r) => r.factors.some((f) => f.name === "event_time")).slice(0, 3);
+    const entities = [...new Set(seeds.flatMap((r) => namedEntities(r.memory.content)))]
+      .filter((e) => !q.toLowerCase().includes(e.toLowerCase())).slice(0, 3);
+    for (const entity of entities) {
+      const found = (await recall(db, principal, agentId, entity, at, { ...sub, embedder: null, limit: 5 })).results
+        .filter((r) => r.memory.content.includes(entity));
+      if (found.length) extra.push({ label: `entity ${entity}`, results: found });
+    }
+  }
   if (extra.length) {
     const lists = [merged, ...extra.map((e) => e.results)];
     const seen = new Set<string>();
@@ -282,7 +322,14 @@ export async function recall(
     }
   }
   return { mode: semantic.length ? "hybrid" : "lexical", vectorUnavailable, results: merged, temporal, approximate: usedApproximate,
-    rerankUnavailable: options.reranker ? rerankUnavailable : undefined, events: { window, clauses } };
+    rerankUnavailable: options.reranker ? rerankUnavailable : undefined, events: { window, clauses, eventCandidates } };
+}
+
+/** Quoted titles and multi-word capitalised names, the strongest cross-session links in conversation text. */
+export function namedEntities(content: string): string[] {
+  const quoted = [...content.matchAll(/["\u201c']([A-Z][^"\u201d'\n]{2,60})["\u201d']/g)].map((m) => m[1]!.trim());
+  const names = [...content.matchAll(/(?<![.!?]\s|^)\b([A-Z][a-z]+(?:\s+(?:of|the|and|de|&)?\s*[A-Z][a-z]+)+)\b/gm)].map((m) => m[1]!.trim());
+  return [...new Set([...quoted, ...names])].filter((e) => e.split(/\s+/).length <= 8);
 }
 
 type RecallRow = MemoryVersion & { text_rank: number | null; distance: number | null };

@@ -1,4 +1,5 @@
 import { appendFile, readFile } from "node:fs/promises";
+import { backfillEventTimes } from "../src/cognition/event-times.ts";
 import { createAgent } from "../src/agents/agents.ts";
 import { openAiCompatibleEmbedder, toVectorLiteral } from "../src/memory/embeddings.ts";
 import { recall, type RetrievalProfile } from "../src/memory/retrieval.ts";
@@ -77,6 +78,8 @@ try {
         }))), embedder.model],
       );
     }
+    // Event-time extraction runs as it does in the worker, resolving relative phrases against each session's date.
+    while ((await backfillEventTimes(db)) > 0);
     const gold = new Set(sample.answer_session_ids);
     for (const profile of profiles) {
       // A single query per profile with a separate embedder object includes uncached inference.
@@ -95,7 +98,7 @@ try {
       if (process.env.AVRAXE_LONGMEMEVAL_CASES_OUT) {
         await appendFile(process.env.AVRAXE_LONGMEMEVAL_CASES_OUT, JSON.stringify({ id: sample.question_id, type: sample.question_type, profile,
           question: sample.question, gold: [...gold], top10: sessions.filter((id) => gold.has(id)).length, inPool: [...gold].filter((id) => pool.has(id)).length,
-          window: hit.events?.window?.cue ?? null, clauses: hit.events?.clauses ?? [] }) + "\n");
+          window: hit.events?.window?.cue ?? null, clauses: hit.events?.clauses ?? [], eventCandidates: hit.events?.eventCandidates ?? 0 }) + "\n");
       }
       const position = sessions.findIndex((id) => gold.has(id));
       results.push({ profile, type: sample.question_type, elapsed,

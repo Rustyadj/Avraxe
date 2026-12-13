@@ -56,6 +56,12 @@ export function relativeWindow(query: string, anchor: Date): EventWindow | null 
       return span(n * 30, Math.max(10, n * 5), m[0]);
     }
   }
+  m = q.match(/\b(?:last|past|previous)\s+(two|three|four|five|six|several|few|\d+)\s+(day|week|month)s\b/);
+  if (m) {
+    const n = m[1] === "several" ? 4 : count(m[1]!);
+    const days = (m[2] === "day" ? 1 : m[2] === "week" ? 7 : 30) * n;
+    if (Number.isFinite(n) && n > 0) return { from: new Date(startOfDay(now - Math.round(days * 1.15) * DAY)), to: new Date(startOfDay(now) + DAY), cue: m[0] };
+  }
   if (/\byesterday\b/.test(q)) return span(1, 1, "yesterday");
   m = q.match(/\blast (sunday|monday|tuesday|wednesday|thursday|friday|saturday)\b/);
   if (m) {

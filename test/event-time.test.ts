@@ -17,6 +17,8 @@ test("relative references resolve to a valid-time window anchored at the questio
   assert.equal(day(relativeWindow("what did I buy in December", anchor)!.from), "2022-12-01", "a later month means last year");
   assert.equal(relativeWindow("You may want to check the deploy", anchor), null, "the verb 'may' is not a month");
   assert.equal(relativeWindow("Where is the office?", anchor), null);
+  const past = relativeWindow("the concerts I attended in the past two months", anchor)!;
+  assert.ok(past.from <= new Date("2023-02-22") && past.to > anchor, "a 'past N months' span ends at the question");
 });
 
 test("questions relating several events split into one retrieval clause per event", () => {
