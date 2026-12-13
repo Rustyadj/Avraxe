@@ -39,6 +39,7 @@ export function openAiCompatibleRuntime(options: {
       }
       const json = (await response.json().catch(() => null)) as {
         model?: unknown;
+        usage?: { prompt_tokens?: unknown; completion_tokens?: unknown };
         choices?: { finish_reason?: unknown; message?: { content?: unknown; refusal?: unknown } }[];
       } | null;
       const choice = json?.choices?.[0];
@@ -47,7 +48,10 @@ export function openAiCompatibleRuntime(options: {
       }
       const text = choice?.message?.content;
       if (typeof text !== "string") throw new RuntimeError("Invalid provider response", false);
-      return { text, actualModel: typeof json?.model === "string" ? json.model : null };
+      const count = (v: unknown) => (Number.isInteger(v) && (v as number) >= 0 ? (v as number) : null);
+      const input = count(json?.usage?.prompt_tokens), output = count(json?.usage?.completion_tokens);
+      return { text, actualModel: typeof json?.model === "string" ? json.model : null,
+        usage: input !== null && output !== null ? { inputTokens: input, outputTokens: output } : null };
     },
   };
 }

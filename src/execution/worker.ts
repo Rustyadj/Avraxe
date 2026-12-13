@@ -284,7 +284,7 @@ export class Worker {
         abort.signal,
       );
       abort.signal.throwIfAborted();
-      await completeTask(db, task, workerId, { answer: result.text, injected: [...injected], retrieval: retrieved.mode }, result.actualModel);
+      await completeTask(db, task, workerId, { answer: result.text, injected: [...injected], retrieval: retrieved.mode }, result.actualModel, result.usage ?? null);
       log("task succeeded", { taskId: task.id, attempt: task.attempts });
     } catch (error) {
       await this.#settleFailure(task, error, abort.signal.reason, dispatched);

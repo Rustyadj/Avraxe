@@ -39,6 +39,8 @@ export interface Task {
   operation_policy: number | null;
   verified_evidence_id: string | null;
   actual_model: string | null;
+  input_tokens?: number | null;
+  output_tokens?: number | null;
   output: { answer: string; injected: string[]; retrieval: string } | null;
   error: string | null;
   requested_by: string | null;
@@ -292,16 +294,17 @@ export async function withTaskLease<T>(db: Db, task: Task, workerId: string, fn:
   return withTransaction(db, async (tx) => fn(tx, await owned(tx, task, workerId, "lease_owner = lease_owner", [])));
 }
 
-export async function completeTask(db: Db, task: Task, workerId: string, output: NonNullable<Task["output"]>, actualModel: string | null) {
+export async function completeTask(db: Db, task: Task, workerId: string, output: NonNullable<Task["output"]>, actualModel: string | null,
+  usage: { inputTokens: number; outputTokens: number } | null = null) {
   return withTransaction(db, async (tx) => {
     const done = await owned(
       tx,
       task,
       workerId,
-      "status = 'succeeded', output = $4, actual_model = $5, error = NULL, lease_owner = NULL, lease_token = NULL, lease_expires_at = NULL, finished_at = clock_timestamp()",
-      [JSON.stringify(output), actualModel],
+      "status = 'succeeded', output = $4, actual_model = $5, input_tokens = $6, output_tokens = $7, error = NULL, lease_owner = NULL, lease_token = NULL, lease_expires_at = NULL, finished_at = clock_timestamp()",
+      [JSON.stringify(output), actualModel, usage?.inputTokens ?? null, usage?.outputTokens ?? null],
     );
-    await emit(tx, task.tenant_id, "task.succeeded", task.id, { attempt: task.attempts, actualModel });
+    await emit(tx, task.tenant_id, "task.succeeded", task.id, { attempt: task.attempts, actualModel, usage });
     return done;
   });
 }

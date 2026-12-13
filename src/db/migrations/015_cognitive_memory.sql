@@ -263,6 +263,8 @@ CREATE TABLE procedures (
   failure_modes        jsonb NOT NULL CHECK (jsonb_typeof(failure_modes) = 'array'),
   verification_method  text NOT NULL CHECK (length(verification_method) BETWEEN 1 AND 1000),
   dependencies         jsonb NOT NULL CHECK (jsonb_typeof(dependencies) = 'array'),
+  -- Content address of this immutable revision (sha256 over its canonical fields), after CSP's pinned revisions.
+  revision_digest      text NOT NULL CHECK (revision_digest ~ '^sha256:[0-9a-f]{64}$'),
   proposed_by          uuid NOT NULL REFERENCES principals(id),
   owner_principal      uuid REFERENCES principals(id),
   approved_by          uuid REFERENCES principals(id),
@@ -285,3 +287,8 @@ CREATE TABLE procedure_outcomes (
   recorded_at   timestamptz NOT NULL DEFAULT clock_timestamp(),
   PRIMARY KEY (procedure_id, task_id)
 );
+
+-- Usage accounting: provider-reported tokens per model call (null when the provider does not report usage).
+ALTER TABLE tasks
+  ADD COLUMN input_tokens integer CHECK (input_tokens >= 0),
+  ADD COLUMN output_tokens integer CHECK (output_tokens >= 0);

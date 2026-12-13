@@ -14,6 +14,8 @@ export interface RuntimeResult {
   text: string;
   /** The model the provider reports having used; null when it does not report one. */
   actualModel: string | null;
+  /** Provider-reported token usage; null when the provider does not report it. */
+  usage?: { inputTokens: number; outputTokens: number } | null;
 }
 
 /**
