@@ -1,5 +1,7 @@
 import type pg from "pg";
 import { forbidden } from "../errors.ts";
+import { cognitiveTick, type CognitionOptions } from "../cognition/worker.ts";
+import { recordSnapshot } from "../cognition/knowledge.ts";
 import type { Db } from "../db/pool.ts";
 import { getAgent } from "../agents/agents.ts";
 import type { Principal } from "../identity/principals.ts";
@@ -44,11 +46,16 @@ export interface WorkerOptions {
   concurrency?: number;
   recoverEveryMs?: number;
   log?: (message: string, fields?: Record<string, unknown>) => void;
+  /** Run the cognitive cycle (event pump, ingestion, awareness, dreaming, decay). Default on. */
+  cognition?: boolean | CognitionOptions;
+  cognitionEveryMs?: number;
 }
 
 type ResolvedOptions = Required<Omit<WorkerOptions, "embedder">> & { embedder: Embedder | null };
 
+
 class Shutdown extends Error {}
+const MANAGED_PLANNER = "managed-objective-planner";
 
 export const retryDelayMs = (attempt: number) => Math.min(60_000, 2_000 * 2 ** Math.max(0, attempt - 1));
 
@@ -74,6 +81,8 @@ export class Worker {
       maxVectorDistance: 0.35,
       retrievalProfile: "balanced",
       contextTokenBudget: DEFAULT_CONTEXT_TOKEN_BUDGET,
+      cognition: true,
+      cognitionEveryMs: 15_000,
       log: (message, fields) => console.log(JSON.stringify({ level: "info", message, ...fields })),
       ...options,
       embedder: options.embedder ?? null,
@@ -98,13 +107,24 @@ export class Worker {
         setInterval(() => void backfillEmbeddings(this.#o.db, embedder).catch((e) => this.#o.log("embedding backfill failed", { error: String(e) })), 10_000),
       );
     }
+    if (this.#o.cognition) {
+      const options = typeof this.#o.cognition === "object" ? this.#o.cognition : {};
+      let running = false;
+      this.#timers.push(setInterval(() => {
+        if (running) return;
+        running = true;
+        void cognitiveTick(this.#o.db, this.#o.workerId, { log: this.#o.log, ...options })
+          .catch((e) => this.#o.log("cognitive cycle failed", { error: String(e) }))
+          .finally(() => { running = false; });
+      }, this.#o.cognitionEveryMs));
+    }
     this.#loop = this.#run();
   }
 
   async #run(): Promise<void> {
     while (!this.#stopping) {
       let claimed = false;
-      if (this.#inFlight.size < this.#o.concurrency) {
+      if (this.#inFlight.size < this.#o.concurrency + Number(this.#inFlight.has(MANAGED_PLANNER))) {
         try {
           claimed = await this.tick();
         } catch (error) {
@@ -138,8 +158,15 @@ export class Worker {
       { code: classifyFailure(error).code }));
     const task = await claimNext(this.#o.db, this.#o.workerId, this.#o.leaseMs);
     if (!task) {
-      return planWithModel(this.#o.db, this.#o.capabilities, this.#o.registry, this.#o.embedder)
-        .catch((error) => { this.#o.log("managed objective planning failed", { code: classifyFailure(error).code }); return false; });
+      if (!this.#stopping && !this.#inFlight.has(MANAGED_PLANNER)) {
+        const abort = new AbortController();
+        const promise = planWithModel(this.#o.db, this.#o.capabilities, this.#o.registry, this.#o.embedder, abort.signal)
+          .then((started) => { if (started) this.#wake?.(); })
+          .catch((error) => this.#o.log("managed objective planning failed", { code: classifyFailure(error).code }))
+          .finally(() => { this.#inFlight.delete(MANAGED_PLANNER); });
+        this.#inFlight.set(MANAGED_PLANNER, { promise, abort });
+      }
+      return false;
     }
     const abort = new AbortController();
     const promise = this.#execute(task, abort).finally(() => {
@@ -198,13 +225,13 @@ export class Worker {
       // The task runs with the rights it needs and no more: read access in its own tenant.
       const principal: Principal = { tenantId: task.tenant_id, principalId: task.requested_by ?? "", agentId: task.agent_id, name: "worker", role: "viewer" };
       const agent = await getAgent(db, principal, task.agent_id);
-      const [retrieved, checkpoint] = await Promise.all([
-        recall(db, principal, agent.id, task.input.message, { validAt: null, knownAt: null }, {
-          embedder: this.#o.embedder,
-          maxVectorDistance: this.#o.maxVectorDistance,
-          profile: this.#o.retrievalProfile,
-        }),
+      const recallOptions = { embedder: this.#o.embedder, maxVectorDistance: this.#o.maxVectorDistance, profile: this.#o.retrievalProfile };
+      const [retrieved, checkpoint, failures] = await Promise.all([
+        recall(db, principal, agent.id, task.input.message, { validAt: null, knownAt: null }, { ...recallOptions, trackAccess: true }),
         task.input.threadKey ? getCheckpoint(db, principal, agent.id, task.input.threadKey) : null,
+        // Failed-attempt recurrence prevention: relevant known failures are surfaced separately.
+        recall(db, principal, agent.id, task.input.message, { validAt: null, knownAt: null }, { ...recallOptions, kinds: ["failure"], limit: 3 })
+          .catch(() => null),
       ]);
       const continuity = checkpoint ? {
         id: checkpoint.thread_key,
@@ -223,9 +250,20 @@ export class Worker {
           source: r.memory.source,
           validFrom: r.memory.valid_from,
         })),
-        notes: continuity ? [continuity] : undefined,
+        notes: [
+          ...(continuity ? [continuity] : []),
+          ...(failures?.results.length ? [{ id: "known-failures", title: "Known failed attempts relevant to this request",
+            content: failures.results.map((r) => r.memory.content).join(" | ") }] : []),
+        ],
       }, { tokenBudget: this.#o.contextTokenBudget });
       const injected = new Set(context.injected.map((i) => i.memoryId));
+      // Version-pinned snapshot of exactly the memory text this attempt receives.
+      const pinned = retrieved.results.filter((r) => injected.has(r.memory.id));
+      const pinnedText = assembleContext({ memories: pinned.map((r) => ({ id: r.memory.id, content: r.memory.content, scope: r.memory.scope,
+        source: r.memory.source, validFrom: r.memory.valid_from })) }, { tokenBudget: this.#o.contextTokenBudget }).text;
+      await recordSnapshot(db, { tenantId: task.tenant_id, agentId: agent.id, taskId: task.id, attempt: task.attempts, query: task.input.message,
+        validAt: null, params: { profile: this.#o.retrievalProfile, tokenBudget: this.#o.contextTokenBudget, mode: retrieved.mode },
+        memoryIds: pinned.map((r) => r.memory.id), text: pinnedText }).catch((e) => log("context snapshot failed", { taskId: task.id, error: String(e) }));
       abort.signal.throwIfAborted();
       if (!(await taskAuthorityActive(db, task))) throw forbidden();
       await recordContextAndDispatch(
@@ -246,6 +284,7 @@ export class Worker {
       const result = await runtime.execute(
         {
           model,
+          identity: { tenantId: task.tenant_id, agentId: task.agent_id },
           messages: [
             { role: "system", content: system },
             { role: "user", content: context.text ? `${context.text}\n\n---\n\nRequest:\n${task.input.message}` : task.input.message },

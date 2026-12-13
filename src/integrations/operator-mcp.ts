@@ -91,8 +91,53 @@ const tools: Tool[] = [
     description: "Commit an authorized plan. Each step is a key, objective, capability, parameters and optional dependsOn array of earlier step keys. Pass the array as JSON. The kernel selects eligible execution agents and independently verifies the goal.",
     inputSchema: { type: "object", properties: { objectiveId: { type: "string", format: "uuid" },
       leaseToken: { type: "string", format: "uuid" }, rationale: { type: "string", maxLength: 2000 },
-      stepsJson: { type: "string", maxLength: 32000 } },
+      stepsJson: { type: "string", maxLength: 32000 },
+      hypothesis: { type: "object", description: "Optional testable assumption and its read-only evidence step",
+        properties: { statement: { type: "string", maxLength: 600 }, expected: { type: "string", maxLength: 600 },
+          stepKey: { type: "string", maxLength: 40 } },
+        required: ["statement", "expected", "stepKey"], additionalProperties: false } },
       required: ["objectiveId", "leaseToken", "rationale", "stepsJson"], additionalProperties: false },
+    annotations: { readOnlyHint: false, destructiveHint: false },
+  },
+  {
+    name: "avraxe_awareness",
+    description: "Read this agent's persistent awareness: goals, objectives, commitments, decisions, pending actions, blockers, open questions and recent verified observations, derived from its durable event log.",
+    inputSchema: { type: "object", additionalProperties: false },
+    annotations: { readOnlyHint: true },
+  },
+  {
+    name: "avraxe_memory_ingest",
+    description: "Submit a source item for governed memory ingestion (conversation, tool_execution, coding_session, repository_change, agent_observation). Content is screened for secrets and injection; nothing you submit becomes an owner instruction.",
+    inputSchema: { type: "object", properties: {
+      sourceKind: { type: "string", enum: ["conversation", "tool_execution", "coding_session", "repository_change", "agent_observation"] },
+      sourceRef: { type: "string", maxLength: 300 },
+      payloadJson: { type: "string", maxLength: 60000, description: "JSON object for the source kind, e.g. {\"content\": \"...\"} or {\"repository\", \"summary\", \"commits\", \"testsPassed\"}" },
+      external: { type: "boolean", description: "True when the content came from outside the tenant (web page, third-party repository)" },
+    }, required: ["sourceKind", "sourceRef", "payloadJson"], additionalProperties: false },
+    annotations: { readOnlyHint: false, idempotentHint: true },
+  },
+  {
+    name: "avraxe_memory_archive",
+    description: "Archive (reversibly hide) one of this agent's memories that is no longer relevant.",
+    inputSchema: { type: "object", properties: { memoryId: { type: "string", format: "uuid" }, reason: { type: "string", maxLength: 500 } },
+      required: ["memoryId", "reason"], additionalProperties: false },
+    annotations: { readOnlyHint: false, destructiveHint: false },
+  },
+  {
+    name: "avraxe_memory_provenance",
+    description: "Reconstruct where a memory came from: its temporal history, derivation sources, ingestion record and verified executions.",
+    inputSchema: { type: "object", properties: { memoryId: { type: "string", format: "uuid" } }, required: ["memoryId"], additionalProperties: false },
+    annotations: { readOnlyHint: true },
+  },
+  {
+    name: "avraxe_propose_procedure",
+    description: "Propose a reusable procedure backed by independently verified executions of this agent. The owner approves it before it becomes procedural memory.",
+    inputSchema: { type: "object", properties: {
+      procedureKey: { type: "string", maxLength: 120 }, objective: { type: "string", maxLength: 1000 }, strategy: { type: "string", maxLength: 4000 },
+      verificationMethod: { type: "string", maxLength: 1000 }, evidenceTaskIds: { type: "array", maxItems: 20, items: { type: "string", format: "uuid" } },
+      preconditions: { type: "array", maxItems: 20, items: { type: "string", maxLength: 500 } },
+      failureModes: { type: "array", maxItems: 20, items: { type: "string", maxLength: 500 } },
+    }, required: ["procedureKey", "objective", "strategy", "verificationMethod", "evidenceTaskIds"], additionalProperties: false },
     annotations: { readOnlyHint: false, destructiveHint: false },
   },
   {
@@ -204,11 +249,35 @@ export async function serveOperatorMcp(env: NodeJS.ProcessEnv = process.env): Pr
           try { steps = JSON.parse(json); } catch { throw badRequest("stepsJson must be a JSON array"); }
           result = await request(`/api/objectives/${uuid(args.objectiveId, "objectiveId")}/plan`, signal, {
             leaseToken: uuid(args.leaseToken, "leaseToken"), rationale: text(args.rationale, "rationale", 2000), steps,
+            ...(args.hypothesis === undefined ? {} : { hypothesis: object(args.hypothesis) }),
           });
           break;
         }
         case "avraxe_operation_status":
           result = await request(`/api/operations/${uuid(args.taskId, "taskId")}`, signal);
+          break;
+        case "avraxe_awareness":
+          result = await request(`/api/agents/${agentId}/awareness`, signal);
+          break;
+        case "avraxe_memory_ingest": {
+          let payload: unknown;
+          try { payload = JSON.parse(text(args.payloadJson, "payloadJson", 60000)); } catch { throw badRequest("payloadJson must be a JSON object"); }
+          result = await request(`/api/agents/${agentId}/memory/ingest`, signal, {
+            sourceKind: text(args.sourceKind, "sourceKind", 40), sourceRef: text(args.sourceRef, "sourceRef", 300), payload: object(payload), external: args.external === true,
+          });
+          break;
+        }
+        case "avraxe_memory_archive":
+          result = await request(`/api/agents/${agentId}/memory/${uuid(args.memoryId, "memoryId")}/archive`, signal, { reason: text(args.reason, "reason", 500) });
+          break;
+        case "avraxe_memory_provenance":
+          result = await request(`/api/agents/${agentId}/memory/${uuid(args.memoryId, "memoryId")}/provenance`, signal);
+          break;
+        case "avraxe_propose_procedure":
+          result = await request(`/api/agents/${agentId}/procedures`, signal, {
+            procedureKey: args.procedureKey, objective: args.objective, strategy: args.strategy, verificationMethod: args.verificationMethod,
+            evidenceTaskIds: args.evidenceTaskIds, preconditions: args.preconditions, failureModes: args.failureModes,
+          });
           break;
         default:
           throw new AppError(404, "UNKNOWN_TOOL", "Unknown Avraxe tool");

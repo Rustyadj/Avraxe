@@ -89,3 +89,24 @@ export async function proseContradictions(q: Queryable, principal: Principal, ag
   }
   return { recognizedClaims: proposed.length, candidates };
 }
+
+/** Pairwise detection over stored memories, for background consolidation. Same narrow rules as above. */
+export function contradictingPairs<T extends { id: string; content: string }>(rows: T[], limit = 50) {
+  const index = new Map<string, { row: T; claim: Claim }[]>();
+  const pairs: { a: T; b: T; subject: string; attribute: string; quoteA: string; quoteB: string }[] = [];
+  for (const row of rows) {
+    for (const claim of claims(row.content)) {
+      const key = JSON.stringify([claim.subject, claim.attribute]);
+      const prior = index.get(key) ?? [];
+      for (const other of prior) {
+        if (other.row.id !== row.id && incompatible(other.claim.assertion, claim.assertion)) {
+          pairs.push({ a: other.row, b: row, subject: claim.subject, attribute: claim.attribute, quoteA: other.claim.quote, quoteB: claim.quote });
+          if (pairs.length >= limit) return pairs;
+        }
+      }
+      prior.push({ row, claim });
+      index.set(key, prior);
+    }
+  }
+  return pairs;
+}

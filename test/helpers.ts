@@ -13,25 +13,40 @@ export async function testDatabase({ applyMigrations = true } = {}): Promise<{ d
   const admin = process.env.AVRAXE_TEST_DATABASE_URL;
   if (!admin) throw new Error("Set AVRAXE_TEST_DATABASE_URL to a disposable Postgres server (pgvector required)");
   const name = "avraxe_test_" + randomBytes(6).toString("hex");
-  const control = new pg.Client({ connectionString: admin });
-  await control.connect();
-  await control.query(`CREATE DATABASE ${name}`);
-  await control.end();
   const url = new URL(admin);
   url.pathname = "/" + name;
+  const control = new pg.Client({ connectionString: admin });
+  try {
+    await control.connect();
+    await control.query(`CREATE DATABASE ${name}`);
+  } finally {
+    await control.end();
+  }
   const db = createPool(url.toString(), 20);
-  if (applyMigrations) await migrate(db);
-  return {
-    db,
-    url: url.toString(),
-    async drop() {
+  async function drop() {
+    try {
       await db.end();
-      const c = new pg.Client({ connectionString: admin });
-      await c.connect();
-      await c.query(`DROP DATABASE IF EXISTS ${name} WITH (FORCE)`);
-      await c.end();
-    },
-  };
+    } finally {
+      const cleanup = new pg.Client({ connectionString: admin });
+      try {
+        await cleanup.connect();
+        await cleanup.query(`DROP DATABASE IF EXISTS ${name} WITH (FORCE)`);
+      } finally {
+        await cleanup.end();
+      }
+    }
+  }
+  try {
+    if (applyMigrations) await migrate(db);
+  } catch (error) {
+    try {
+      await drop();
+    } catch (cleanupError) {
+      throw new AggregateError([error, cleanupError], "Test database setup and cleanup failed");
+    }
+    throw error;
+  }
+  return { db, url: url.toString(), drop };
 }
 
 export async function tenant(db: Db, name = "Tenant"): Promise<{ principal: Principal; token: string }> {

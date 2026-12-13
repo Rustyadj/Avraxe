@@ -25,6 +25,7 @@ x-app: &app
     AVRAXE_MODEL: ${AVRAXE_MODEL:-}
     AVRAXE_EMBEDDING_URL: ${AVRAXE_EMBEDDING_URL:-}
     AVRAXE_EMBEDDING_KEY_FILE: /run/secrets/embedding_key
+    AVRAXE_EMBEDDING_REVISION: ${AVRAXE_EMBEDDING_REVISION:-}
     AVRAXE_EMBEDDING_MODEL: ${AVRAXE_EMBEDDING_MODEL:-}
     AVRAXE_EMBEDDING_QUERY_PREFIX: ${AVRAXE_EMBEDDING_QUERY_PREFIX:-}
     AVRAXE_EMBEDDING_PASSAGE_PREFIX: ${AVRAXE_EMBEDDING_PASSAGE_PREFIX:-}
@@ -37,6 +38,8 @@ x-app: &app
     # Execution infrastructure (docs/EXECUTION_INFRA_API.md), consumed through src/sandbox/client.ts.
     AVRAXE_SANDBOX_URL: http://sandbox-broker:8700
     AVRAXE_SANDBOX_TOKEN_FILE: /run/secrets/sandbox_token
+    AVRAXE_HERMES_AGENT_GRANTS: ${AVRAXE_HERMES_AGENT_GRANTS:-}
+    AVRAXE_HERMES_MODEL: ${AVRAXE_HERMES_MODEL:-}
     # workspace.file.verify grants (docs/PHASE4_RESULTS.md); empty disables the capability.
     AVRAXE_WORKSPACE_READ_GRANTS: ${AVRAXE_WORKSPACE_READ_GRANTS:-}
     # http.health targets (docs/OPERATOR_KERNEL.md); empty disables the capability.

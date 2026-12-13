@@ -349,3 +349,50 @@ reserved by Codex's draft #16; migrations apply by version, so order of merge do
 - `npm test` passed 88 tests on disposable PostgreSQL 16 with pgvector. The recovery evaluation investigated three routes, recovered with the third, verified independent proof, consolidated one private procedural memory, and took one attempt in the following matching run. It also checked credential revocation, explicit provider refusals, verified partial completion, and cross-tenant access.
 - The live `scripts/evaluate-native-mcp.ts --objective-handoff codex claude` fixture moved from `MEMORY_NOT_FOUND` to `VERIFIED_COMPLETE` in revision two. The independent verifier was `authoritative-version-read`, and the procedure was persisted.
 - Hermes Agent 0.19.0 connected through its real stdio transport and discovered the recovery tools in the shipped agents image. The authenticated reporting path was exercised against the Avraxe HTTP API with a disposable Hermes-scoped agent token. A credentialed Hermes model turn was outside this verification.
+
+## Phase 8 recovery and managed planning
+
+PR #14 was already merged with passing test, image, and stack checks. The
+Phase 8 checkout is `/root/avraxe-phase8` on
+`codex/phase8-objective-evidence`. Claude's broker v2 is in
+`/root/avraxe-infra` on `infra/live-execution` (PR #15).
+Hermes planning consumes the existing broker session, exec, and cleanup
+contract. Set `AVRAXE_HERMES_AGENT_GRANTS` to a JSON list of
+`{tenantId, agentId, provider}` grants and set `AVRAXE_HERMES_MODEL` for
+agents without a model. The broker policy must allow the agents profile,
+provider egress, and the provider credential for that tenant.
+
+The first test run failed because `AVRAXE_TEST_DATABASE_URL` was unset.
+CI's pinned image, the existing disposable Phase 8 instance, and the
+existing infrastructure test instance were reviewed. A fresh container
+using CI's image was selected to isolate the suite and benchmark from each
+other's prior runs and from Claude's infrastructure tests.
+
+```sh
+docker run -d --rm --name avraxe-phase8-verify-pg \
+  --tmpfs /var/lib/postgresql/data -p 127.0.0.1::5432 \
+  -e POSTGRES_PASSWORD=avraxe_ci pgvector/pgvector:0.8.0-pg16
+export AVRAXE_TEST_DATABASE_URL="postgresql://postgres:avraxe_ci@$(docker port avraxe-phase8-verify-pg 5432)/postgres"
+npm run typecheck
+npm test
+node --experimental-strip-types scripts/evaluate-native-mcp.ts codex --objective-handoff claude
+```
+
+Typechecking and 76 tests passed. The missing-variable run now reports
+the setup error without a secondary cleanup exception. The managed
+planning regression runs two approaches, feeds the first failed
+acceptance result back to the planner, and verifies completion through
+an authoritative read. It retains both plan revisions.
+
+The live Codex-to-Claude handoff completed in two revisions after
+`MEMORY_NOT_FOUND`. A separate executor reached `VERIFIED_COMPLETE`,
+the authoritative version read passed, and the recovery produced a
+persisted procedure. Hermes CLI flags and zero available tool schemas
+were checked in the agents image. Hermes provider calls require an
+authorized credential grant and were not verified in this run.
+
+## Phase 10 live intelligence
+
+The Phase 10 branch integrates the committed Phase 9 cognitive engine and draft #16 Hermes planner. It preserves the Phase 9 worktree's uncommitted edits. See [Phase 10 results](PHASE10_RESULTS.md), the [implementation register](AVRAXE-MASTER-IMPLEMENTATION.md), and the [security audit](audits/AVRAXE-PHASE10-AUDIT.md).
+
+Phase 10's disposable PostgreSQL verification passed 102 tests. Authenticated Codex and Claude Code each verified both restart objectives and reduced attempts from three to one. Authenticated Hermes also verified both objectives across a worker restart and reduced attempts from three to one. The live broker reported 1,195 → 1,669 input and 173 → 184 output tokens. TypeScript and the production dependency audit passed. Production Hermes still requires a dedicated credential and per-agent grant.

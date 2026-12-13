@@ -24,7 +24,7 @@ export interface Config {
   host: string;
   port: number;
   model: { url: string; apiKey: string; defaultModel: string | null } | null;
-  embedding: { url: string; apiKey: string; model: string; queryPrefix: string; passagePrefix: string } | null;
+  embedding: { url: string; apiKey: string; model: string; queryPrefix: string; passagePrefix: string; revision: string } | null;
   retrievalProfile: "balanced" | "semantic-first";
   vectorMaxDistance: number;
   chatWaitMs: number;
@@ -62,6 +62,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     model: modelUrl && modelKey ? { url: modelUrl, apiKey: modelKey, defaultModel: env.AVRAXE_MODEL?.trim() || null } : null,
     embedding: embeddingUrl && embeddingKey && embeddingModel ? {
       url: embeddingUrl, apiKey: embeddingKey, model: embeddingModel,
+      revision: env.AVRAXE_EMBEDDING_REVISION?.trim() ?? "",
       queryPrefix: env.AVRAXE_EMBEDDING_QUERY_PREFIX ?? "", passagePrefix: env.AVRAXE_EMBEDDING_PASSAGE_PREFIX ?? "",
     } : null,
     vectorMaxDistance: distance,

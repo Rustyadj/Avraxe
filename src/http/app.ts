@@ -22,6 +22,7 @@ import type { CapabilityRegistry } from "../operations/registry.ts";
 import type { RuntimeRegistry } from "../runtimes/runtime.ts";
 import { instant, object, text, uuid } from "../validate.ts";
 import { deviceRoutes, handleDeviceLink } from "../devices/http.ts";
+import { cognitionRoutes } from "../cognition/http.ts";
 
 export interface AppDeps {
   db: Db;
@@ -118,6 +119,7 @@ export function createApp(deps: AppDeps): Server {
 
   const routes: Route[] = [
     ...(deviceRoutes(db) as Route[]),
+    ...(cognitionRoutes(db) as Route[]),
     { method: "GET", pattern: /^\/api\/me$/, handler: async ({ principal }) => ok(principal) },
     { method: "GET", pattern: /^\/api\/agents$/, handler: async ({ principal }) => ok(await listAgents(db, principal)) },
     { method: "POST", pattern: /^\/api\/agents$/, handler: async ({ principal, body }) => ok(await createAgent(db, principal, await body()), 201) },

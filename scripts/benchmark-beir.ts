@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { createAgent } from "../src/agents/agents.ts";
 import { openAiCompatibleEmbedder, toVectorLiteral } from "../src/memory/embeddings.ts";
-import { recall, type RetrievalProfile } from "../src/memory/retrieval.ts";
+import { ensureVectorIndex, HNSW_EF_SEARCH, recall, type RetrievalProfile } from "../src/memory/retrieval.ts";
 import { tenant, testDatabase } from "../test/helpers.ts";
 
 type Document = { _id: string; title?: string; text: string };
@@ -22,6 +22,9 @@ const model = process.env.AVRAXE_BEIR_EMBEDDING_MODEL ?? "BAAI/bge-small-en-v1.5
 const vectorD = Number(process.env.AVRAXE_BEIR_VECTOR_DIMENSIONS ?? 384);
 const prefix = process.env.AVRAXE_BEIR_QUERY_PREFIX ?? "Represent this sentence for searching relevant passages: ";
 if (!Number.isSafeInteger(vectorD) || vectorD < 1 || vectorD > 16000) throw new Error("Invalid vector dimensions");
+// "exact" scans the scoped candidates; "hnsw" builds the partial expression index and uses it.
+const indexModes = (process.env.AVRAXE_BEIR_INDEX ?? "exact").split(",");
+if (indexModes.some((mode) => mode !== "exact" && mode !== "hnsw")) throw new Error("AVRAXE_BEIR_INDEX takes exact and/or hnsw");
 const sizes = (process.env.AVRAXE_BEIR_SIZES ?? "25000,100000,250000").split(",").map(Number);
 if (!dir || sizes.some((n, i) => !Number.isSafeInteger(n) || n < 5_183 || n > 250_000 || (i > 0 && n <= sizes[i - 1]!))) {
   throw new Error("Set AVRAXE_BEIR_DIR to the extracted datasets and choose ascending sizes from 5183 to 250000");
@@ -85,7 +88,7 @@ try {
     );
     batch.length = 0;
   }
-  const results: { profile: string; memories: number; recallAt5: number; recallAt10: number; mrr: number; p50ms: number | undefined; p95ms: number | undefined }[] = [];
+  const results: { profile: string; index: string; memories: number; recallAt5: number; recallAt10: number; mrr: number; p50ms: number | undefined; p95ms: number | undefined }[] = [];
   let scale = 0;
   for (const dataset of ["scifact", "trec-covid", "scidocs", "fiqa"]) {
     for await (const document of documents(dataset)) {
@@ -104,7 +107,16 @@ try {
 
       await flush();
       await db.query("VACUUM ANALYZE memory_versions");
+      for (const indexMode of indexModes) {
+      let indexBuildMs: number | null = null;
+      if (indexMode === "hnsw") {
+        const started = performance.now();
+        await ensureVectorIndex(db, model, vectorD);
+        indexBuildMs = Math.round(performance.now() - started);
+        await db.query("ANALYZE memory_versions");
+      }
       for (const profile of profiles) {
+        if (indexMode === "hnsw" && profile === "lexical") continue;
         const embedder = profile === "lexical" ? null : openAiCompatibleEmbedder({
           url: url!, model, apiKey: "loopback-benchmark",
           queryPrefix: prefix,
@@ -116,6 +128,7 @@ try {
             const start = performance.now();
             const result = await recall(db, principal, agent.id, query, now, {
               profile: profile === "lexical" ? "balanced" : profile as RetrievalProfile, embedder, maxVectorDistance: 0.8,
+              approximate: indexMode === "hnsw",
             });
             if (embedder && result.vectorUnavailable?.startsWith("query embedding failed")) throw new Error(result.vectorUnavailable);
             const elapsed = performance.now() - start;
@@ -127,10 +140,11 @@ try {
         }
         const mean = (key: "recall5" | "recall10" | "rr") => measurements.reduce((sum, row) => sum + row[key], 0) / measurements.length;
         const latencies = measurements.map(({ elapsed }) => elapsed).sort((a, b) => a - b);
-        const result = { profile, memories: count, semanticQueries: measurements.filter((row) => row.semantic).length, recallAt5: mean("recall5"), recallAt10: mean("recall10"), mrr: mean("rr"),
+        const result = { profile, index: indexMode, ...(indexMode === "hnsw" ? { efSearch: HNSW_EF_SEARCH, indexBuildMs } : {}), memories: count, semanticQueries: measurements.filter((row) => row.semantic).length, recallAt5: mean("recall5"), recallAt10: mean("recall10"), mrr: mean("rr"),
           p50ms: latencies[Math.ceil(latencies.length * 0.5) - 1], p95ms: latencies[Math.ceil(latencies.length * 0.95) - 1] };
         results.push(result);
         console.error(JSON.stringify(result));
+      }
       }
       if (++scale === sizes.length) break;
     }

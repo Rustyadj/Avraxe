@@ -20,7 +20,7 @@ import { tenant, testDatabase } from "./helpers.ts";
 let db: Db;
 let drop: () => Promise<void>;
 before(async () => ({ db, drop } = await testDatabase()));
-after(async () => drop());
+after(async () => drop?.());
 
 const quiet = () => {};
 const available = async () => ({ available: true, reason: "fixture capability available" });
