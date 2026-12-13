@@ -188,7 +188,7 @@ test("memory: persists across sessions, corrections replace stale facts in curre
     const now = await s.call(second, "avraxe_memory_recall", { agent: "Claude Code", query: "favourite colour" });
     assert.ok(now.memories.some((m: Json) => /Forest green/.test(m.content)));
     assert.ok(!now.memories.some((m: Json) => /Ocean blue/.test(m.content)), "superseded fact excluded from current recall");
-    const hist = await s.call(second, "avraxe_memory_history", { agent: "Claude Code", about: "favourite colour" });
+    const hist = await s.call(second, "avraxe_memory_history", { agent: "Claude Code", about: "colour owner favourite" });
     assert.ok(hist.versions.some((v: Json) => /Ocean blue/.test(v.content) && !v.current));
     assert.ok(hist.versions.some((v: Json) => /Forest green/.test(v.content) && v.current && v.reason === "Owner corrected it"));
     const ingested = await s.db.query("SELECT count(*)::int AS n FROM memory_ingestion WHERE source_ref LIKE 'chatgpt-voice:task:%'");

@@ -206,7 +206,7 @@ function availability(ctx: Ctx, agent: Agent) {
   }
 }
 
-const brief = (agent: Agent) => ({ id: agent.id, name: agent.name });
+const brief = (agent: Agent) => ({ id: agent.id, name: agent.name, runtime: agent.runtime });
 
 /** queued | running | blocked | completed | verified | failed | cancelled. */
 export function voiceStatus(task: Task): string {
@@ -657,9 +657,10 @@ const TOOLS: ToolDef[] = [
     async run(args, ctx) {
       const agent = await resolveAgent(ctx, args.agent, sessionKey(args));
       const since = args.sinceHours ? Date.now() - (args.sinceHours as number) * 3_600_000 : 0;
-      const about = args.about ? normalizeName(String(args.about)) : null;
+      // Spoken filters rarely keep the stored word order: every word must appear, in any order.
+      const about = args.about ? normalizeName(String(args.about)).split(" ").filter(Boolean) : null;
       const versions = (await history(ctx.deps.db, ctx.principal, agent.id))
-        .filter((v) => new Date(v.recorded_from).getTime() >= since && (!about || normalizeName(v.content).includes(about)))
+        .filter((v) => new Date(v.recorded_from).getTime() >= since && (!about || about.every((word) => normalizeName(v.content).split(" ").some((w) => w.startsWith(word)))))
         .slice(0, 25)
         .map((v) => ({ memoryId: v.id, content: redact(v.content), reason: v.reason, source: v.source, kind: v.kind,
           current: v.recorded_to === null && (v.valid_to === null || new Date(v.valid_to) > new Date()), supersedes: v.predecessor_id,
