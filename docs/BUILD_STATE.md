@@ -396,3 +396,15 @@ authorized credential grant and were not verified in this run.
 The Phase 10 branch integrates the committed Phase 9 cognitive engine and draft #16 Hermes planner. It preserves the Phase 9 worktree's uncommitted edits. See [Phase 10 results](PHASE10_RESULTS.md), the [implementation register](AVRAXE-MASTER-IMPLEMENTATION.md), and the [security audit](audits/AVRAXE-PHASE10-AUDIT.md).
 
 Phase 10's disposable PostgreSQL verification passed 102 tests. Authenticated Codex and Claude Code each verified both restart objectives and reduced attempts from three to one. Authenticated Hermes also verified both objectives across a worker restart and reduced attempts from three to one. The live broker reported 1,195 → 1,669 input and 173 → 184 output tokens. TypeScript and the production dependency audit passed. Production Hermes still requires a dedicated credential and per-agent grant.
+
+## Phase 11 platform activation
+
+The command center now reads tenant-scoped agent, objective, task, workstation,
+device, memory, reflection, communication, and audit state from the API. The owner
+can configure an agent, provision a container workstation, run and cancel streamed
+terminal commands, and inspect independent objective verification.
+
+Migrations 017 and 018 add workstation identity, Git projection receipts, agent
+communication preferences, and deduplicated provider events. PostgreSQL remains
+canonical. See [Phase 11 results](PHASE11_RESULTS.md) and the
+[production audit](audits/AVRAXE-PHASE11-AUDIT.md) for acceptance evidence and open work.

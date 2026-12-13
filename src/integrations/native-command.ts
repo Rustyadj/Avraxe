@@ -26,7 +26,16 @@ export async function launchPendingObjective(provider: string, env: NodeJS.Proce
   }
   const me = await call("/api/me");
   if (!me.ok) throw new AppError(me.status, "NATIVE_IDENTITY_UNAVAILABLE", "Could not authenticate the native launcher");
-  if (!object(await me.json()).agentId) throw new AppError(403, "AGENT_TOKEN_REQUIRED", "The launcher requires an agent-bound credential");
+  const identity = object(await me.json());
+  if (!identity.agentId) throw new AppError(403, "AGENT_TOKEN_REQUIRED", "The launcher requires an agent-bound credential");
+  const profileResponse = await call("/api/agents/" + uuid(identity.agentId, "agentId"));
+  if (!profileResponse.ok) throw new AppError(profileResponse.status, "NATIVE_PROFILE_UNAVAILABLE", "Could not resolve the agent profile");
+  const profile = object(await profileResponse.json());
+  if ((profile.runtime === "codex" || profile.runtime === "claude") && profile.runtime !== provider) {
+    throw new AppError(403, "NATIVE_PROVIDER_NOT_ASSIGNED", "The selected native runtime is outside the agent assignment");
+  }
+  const model = profile.runtime === provider && typeof profile.model === "string" ? profile.model : null;
+  if (profile.runtime === provider && !model) throw new AppError(409, "NATIVE_MODEL_REQUIRED", "Configure the assigned native runtime model before launching");
   const inbox = await call("/api/objectives");
   if (!inbox.ok) throw new AppError(inbox.status, "NATIVE_INBOX_UNAVAILABLE", "Could not read the objective inbox");
   const entries: unknown = await inbox.json();
@@ -43,13 +52,14 @@ export async function launchPendingObjective(provider: string, env: NodeJS.Proce
     if (!claimed.ok) throw new AppError(claimed.status, "NATIVE_CLAIM_UNAVAILABLE", "Could not claim the objective");
     const lease = uuid(object(await claimed.json()).leaseToken, "lease token");
     const prompt = `${RESOURCEFULNESS_DIRECTIVE}
+Agent profile: ${String(profile.name)}. Role: ${String(profile.role)}. Personality: ${String(profile.personality)}.
 Plan the assigned Avraxe objective ${id} using only the allowlisted Avraxe MCP tools.
 The existing planning lease token is ${lease}. Use the objective status to read the actual goal and prior results.
 Recall authorized historical knowledge when relevant.
 Record progress and submit a dependency-ordered stepsJson plan with the lease token.
 ${objectivePlannerDirectives}`;
     const cli = fileURLToPath(new URL("../cli.ts", import.meta.url));
-    const telemetry = await invokeNative(provider, token, tools, prompt, writes, origin.origin, cli);
+    const telemetry = await invokeNative(provider, token, tools, prompt, writes, origin.origin, cli, model);
     // The launcher never treats process exit status as completion.
     const followup = await call(`/api/objectives/${id}`);
     if (!followup.ok) throw new AppError(followup.status, "NATIVE_STATUS_UNAVAILABLE", "Could not verify the objective state");

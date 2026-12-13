@@ -1,1 +1,91 @@
-<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Avraxe OS</title><link rel="stylesheet" href="/style.css"><script type="module" src="/app.js"></script></head><body><aside><div class="brand">AVRAXE <small>OS</small></div><p>Intelligence that evolves.</p><label>Access token<input id="token" type="password" autocomplete="off"></label><button id="connect">Connect</button><hr><h2>Agents</h2><div id="agents"></div><form id="newAgent"><label>Name<input name="name" required maxlength="100"></label><label>Role<input name="role" required maxlength="200"></label><label>Personality<textarea name="personality" required>Resourceful, accurate, independent</textarea></label><button>Create agent</button></form></aside><main><header><div><p class="eyebrow">COGNITIVE OPERATING SYSTEM</p><h1 id="title">Agent workspace</h1><p id="role">Connect with an access token to begin.</p></div><span id="status" role="status">Disconnected</span></header><section id="workspace" hidden><nav aria-label="Workspace"><button data-tab="memory" class="active">Memory &amp; timeline</button><button data-tab="chat">Conversation</button><button data-tab="experience">Experience</button></nav><section id="memory" class="tab"><div class="columns"><article><h2>Temporal knowledge</h2><p>Inspect facts as they were valid and as they were known. Empty dates mean now.</p><form id="time"><label>Valid at<input name="validAt" type="datetime-local"></label><label>Known at<input name="knownAt" type="datetime-local"></label><button>Inspect snapshot</button></form><div class="graph-frame"><svg id="graphCanvas" viewBox="0 0 1000 680" role="img" aria-label="Temporal memory graph"></svg><div class="legend"><span>Current at selected times</span><span>Historical version</span><span>Supersession link</span></div><p id="graphNotice"></p></div><h3>Selected snapshot</h3><div id="graph"></div><h3>Version history</h3><div id="history"></div></article><article><h2>Record an observation</h2><form id="observe"><label>Content<textarea name="content" required></textarea></label><label>Source<input name="source" required></label><label>Effective time (optional)<input name="validFrom" type="datetime-local"></label><button>Remember</button></form><h2>Recall</h2><form id="recall"><label>Query<input name="query" required></label><button>Retrieve</button></form><div id="recallResults"></div><div id="correction" hidden><h2>Correct selected fact</h2><form id="correct"><label>Replacement<textarea name="content" required></textarea></label><label>Source<input name="source" required></label><label>Reason<input name="reason" required></label><label>Effective time (optional)<input name="validFrom" type="datetime-local"></label><button>Save correction</button></form></div></article></div></section><section id="chat" class="tab" hidden><h2>Talk to your agent</h2><p>Requires a configured model endpoint. Retrieved memory is attached; chat itself does not automatically create memories.</p><form id="chatForm"><label>Message<textarea name="message" required></textarea></label><button>Send</button></form><pre id="answer"></pre></section><section id="experience" class="tab" hidden><h2>Owner-attested experiences</h2><form id="experienceForm"><label>Objective<input name="objective" required></label><label>Outcome<textarea name="outcome" required></textarea></label><label>Evidence<input name="evidence" required></label><label><input name="success" type="checkbox">Successful outcome</label><button>Record outcome</button></form><div id="experiences"></div></section></section><p id="error" role="alert"></p></main></body></html>
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Avraxe OS</title>
+  <link rel="stylesheet" href="/style.css">
+  <script type="module" src="/app.js"></script>
+</head>
+<body>
+  <aside class="rail">
+    <a class="brand" href="/"><span class="mark" aria-hidden="true">A</span><span>Avraxe <small>OS</small></span></a>
+    <p class="tagline">Intelligence that evolves.</p>
+    <form id="login"><label class="sr-only" for="token">Access token</label><input id="token" type="password" autocomplete="off" placeholder="Access token" required><button id="connect">Connect</button></form>
+    <div id="session" hidden><span id="identity"></span><button id="disconnect" class="quiet">Sign out</button></div>
+    <nav id="navigation" aria-label="Avraxe OS" hidden>
+      <p>Operate</p>
+      <button data-tab="command">Command center</button><button data-tab="agentPanel">Agents</button>
+      <button data-tab="chat">Conversations</button><button data-tab="objectives">Objectives</button>
+      <button data-tab="tasks">Execution</button><button data-tab="workstations">Workstations</button>
+      <button data-tab="devices">Connected devices</button>
+      <p>Knowledge</p>
+      <button data-tab="memory">Memory &amp; timeline</button><button data-tab="cognition">Dreaming &amp; reflection</button>
+      <button data-tab="procedures">Procedures</button><button data-tab="git">Git knowledge</button>
+      <p>System</p>
+      <button data-tab="communications">Communications</button><button data-tab="activity">Activity &amp; audit</button>
+      <button data-tab="health">System health</button><button data-tab="settings">Settings</button>
+    </nav>
+  </aside>
+  <main>
+    <header class="topbar"><div><p id="role">Operating console</p><h1 id="title">Command center</h1></div>
+      <div class="topActions"><label id="agentSelectLabel" hidden>Active agent<select id="agents"></select></label><span id="status" role="status">Disconnected</span></div>
+    </header>
+    <div id="error" class="error" role="alert"></div>
+    <section id="welcome"><p class="eyebrow">AVRAXE OS</p><h2>Intelligence that evolves.</h2><p>Connect with your Avraxe access token to manage agents, verify objectives and explore their knowledge.</p></section>
+    <section id="workspace" hidden>
+      <section id="command" class="tab">
+        <form id="search" class="search" role="search"><label class="sr-only" for="globalSearch">Search agent memory and objectives</label><input id="globalSearch" name="query" placeholder="Search memory and objectives" required><button>Search</button></form>
+        <div id="searchResults" class="results"></div>
+        <div id="overview" class="stats"></div>
+        <div class="columns balanced"><article><h2>Current objectives</h2><div id="overviewObjectives"></div></article><article><h2>Agent awareness</h2><div id="awareness"></div></article></div>
+      </section>
+      <section id="agentPanel" class="tab" hidden>
+        <div class="columns balanced"><article data-owner><h2>Create an agent</h2><form id="newAgent">
+          <label>Name<input name="name" required maxlength="100"></label><label>Role<input name="role" required maxlength="200"></label>
+          <label>Personality<textarea name="personality" required>Resourceful, accurate, independent</textarea></label>
+          <label>Runtime<select name="runtime"><option>openai-compatible</option><option>hermes</option><option>codex</option><option>claude</option></select></label>
+          <label>Model<input name="model" maxlength="200" placeholder="Required for a native runtime"></label><button>Create agent</button>
+        </form></article><article><h2>Agent roster</h2><div id="roster"></div></article></div>
+      </section>
+      <section id="memory" class="tab" hidden><div class="columns"><article><h2>Temporal knowledge</h2><p>Inspect facts as they were valid and as they were known. Empty dates mean now.</p><form id="time"><label>Valid at<input name="validAt" type="datetime-local"></label><label>Known at<input name="knownAt" type="datetime-local"></label><button>Inspect snapshot</button></form><div class="graph-frame"><svg id="graphCanvas" viewBox="0 0 1000 680" role="img" aria-label="Temporal memory graph"></svg><div class="legend"><span>Current at selected times</span><span>Historical version</span><span>Supersession link</span></div><p id="graphNotice"></p></div><h3>Selected snapshot</h3><div id="graph"></div><h3>Version history</h3><div id="history"></div></article><article><h2>Record an observation</h2><form id="observe"><label>Content<textarea name="content" required></textarea></label><label>Source<input name="source" required></label><label>Effective time (optional)<input name="validFrom" type="datetime-local"></label><button>Remember</button></form><h2>Recall</h2><form id="recall"><label>Query<input name="query" required></label><button>Retrieve</button></form><div id="recallResults"></div><div id="correction" hidden><h2>Correct selected fact</h2><form id="correct"><label>Replacement<textarea name="content" required></textarea></label><label>Source<input name="source" required></label><label>Reason<input name="reason" required></label><label>Effective time (optional)<input name="validFrom" type="datetime-local"></label><button>Save correction</button></form></div></article></div></section>
+      <section id="chat" class="tab" hidden><article><h2>Conversation</h2><div id="conversation" class="results" aria-live="polite"></div><form id="chatForm">
+        <label>Message<textarea name="message" required></textarea></label><button>Send</button></form><pre id="answer" aria-live="polite"></pre></article></section>
+      <section id="objectives" class="tab" hidden><div class="columns balanced"><article><h2>Objective history</h2><div id="objectiveRows"></div></article>
+        <article data-owner><h2>Assign an objective</h2><form id="objectiveForm">
+          <label>Goal<textarea name="goal" required></textarea></label><label>Planner<select name="plannerMode"><option value="external">Native client</option><option value="hermes">Hermes</option><option value="model">Managed model</option></select></label>
+          <label>Allowed capabilities<select name="capabilities" multiple required></select></label>
+          <label>Acceptance text<input name="content" required placeholder="Exact content to verify in memory"></label>
+          <label>Acceptance source<input name="source" placeholder="Optional memory source"></label><button>Queue objective</button>
+        </form></article></div><article id="objectiveDetail" hidden><h2>Verification and history</h2><div id="objectiveEvidence"></div></article></section>
+      <section id="tasks" class="tab" hidden><div class="columns balanced"><article><h2>Task queue</h2><button id="reloadTasks" class="secondary">Refresh</button><div id="taskRows"></div></article>
+        <article><h2>Execution evidence</h2><div id="taskEvidence"></div></article></div></section>
+      <section id="workstations" class="tab" hidden><div class="columns balanced"><article><h2>Persistent workspace</h2><div id="workstationStatus"></div><form id="provision" data-owner>
+        <label>Profile<select name="profile"><option value="shell">Shell</option><option value="browser">Browser</option><option value="agents">Agent runtimes</option></select></label><button>Verify workspace</button>
+        </form></article><article data-owner><h2>Owner terminal</h2><form id="terminalForm"><label>Shell command<textarea name="command" required maxlength="2000" placeholder="pwd"></textarea></label>
+          <div class="actions"><button>Run command</button><button id="stopTerminal" type="button" class="secondary" disabled>Cancel command</button></div></form><pre id="terminalOutput" class="terminal" aria-live="polite"></pre></article></div></section>
+      <section id="devices" class="tab" hidden><div class="columns balanced"><article><h2>Devices</h2><div id="deviceRows"></div></article><article data-owner>
+        <h2>Enroll a device</h2><form id="enroll"><label>Device name<input name="name" required></label><button>Create one-time code</button></form><output id="enrollment"></output>
+        <div class="actions"><a href="/connector/install-linux.sh" download>Linux installer</a><a href="/connector/install-windows.ps1" download>Windows installer</a></div><div id="deviceDetail"></div></article></div></section>
+      <section id="cognition" class="tab" hidden><div class="columns balanced"><article><h2>Reflection runs</h2><div class="actions" data-owner>
+        <button id="runDream">Run reflection</button><button id="runDecay" class="secondary">Run decay</button></div><div id="dreamRows"></div></article><article><h2>Contradictions</h2><div id="contradictionRows"></div></article></div></section>
+      <section id="procedures" class="tab" hidden><article><h2>Evidence-linked procedures</h2><div id="procedureRows"></div></article></section>
+      <section id="git" class="tab" hidden><div class="columns balanced"><article><h2>Project projection</h2><form id="projection" data-owner>
+        <label>Project key<input name="project" value="agent" required pattern="[a-z0-9][a-z0-9_-]*"></label><button>Preview AGENTS.md</button></form>
+        <pre id="projectionText"></pre><button id="downloadKnowledge" class="secondary" hidden>Download AGENTS.md</button></article><article><h2>Recorded Git revisions</h2><div id="revisionRows"></div></article></div></section>
+      <section id="communications" class="tab" hidden><article><h2>Channel preferences</h2><div id="communicationStatus"></div><div id="communicationRows"></div>
+        <form id="sendSms" hidden><label>Recipient<input required name="to" type="tel"></label><label>Message<textarea required name="text" maxlength="1600"></textarea></label><button>Send authorized SMS</button></form></article></section>
+      <section id="activity" class="tab" hidden><article><h2>Audit stream</h2><div id="eventRows"></div></article></section>
+      <section id="health" class="tab" hidden><article><h2>Service health</h2><div id="healthRows"></div></article></section>
+      <section id="settings" class="tab" hidden><div class="columns balanced"><article data-owner><h2>Agent configuration</h2><form id="agentSettings">
+        <label>Name<input name="name" required></label><label>Role<input name="role" required></label><label>Personality<textarea name="personality" required></textarea></label>
+        <label>Runtime<select name="runtime"><option>openai-compatible</option><option>hermes</option><option>codex</option><option>claude</option></select></label>
+        <label>Model<input name="model"></label><label>Preferred channel<select name="channel"><option>text</option><option>voice</option><option>sms</option></select></label>
+        <label>Voice preference<input name="voice"></label><label class="check"><input name="enabled" type="checkbox">Agent enabled</label><button>Save configuration</button>
+      </form></article><article data-owner><h2>Agent credentials</h2><form id="newCredential">
+        <label>Label<input name="name" required></label><label>Access<select name="role"><option>operator</option><option>viewer</option></select></label><button>Issue token</button>
+      </form><output id="issuedToken"></output><div id="credentialRows"></div></article></div></section>
+    </section>
+  </main>
+</body>
+</html>

@@ -1,3 +1,4 @@
+import { exportCraft, importCraft } from "./craft.ts";
 import type { Db } from "../db/pool.ts";
 import { badRequest } from "../errors.ts";
 import type { Principal } from "../identity/principals.ts";
@@ -57,6 +58,10 @@ export function cognitionRoutes(db: Db): CognitionRoute[] {
       ok({ markdown: await agentsMarkdown(db, principal, params[0]!, query.get("project")) }) },
     { method: "GET", pattern: agentPath("memory/value"), handler: async ({ principal, params }) => ok(await valueReport(db, principal, params[0]!)) },
     { method: "GET", pattern: agentPath("procedures"), handler: async ({ principal, params }) => ok(await listProcedures(db, principal, params[0]!)) },
+    { method: "GET", pattern: agentPath(`procedures/${ID}/craft`), handler: async ({ principal, params }) =>
+      ok(await exportCraft(db, principal, params[0]!, params[1]!)) },
+    { method: "POST", pattern: agentPath("crafts/import"), handler: async ({ principal, params, body }) =>
+      ok(await importCraft(db, principal, params[0]!, await body()), 202) },
     { method: "GET", pattern: agentPath(`procedures/${ID}/export`), handler: async ({ principal, params }) =>
       ok(await exportProcedure(db, principal, params[0]!, params[1]!)) },
     { method: "POST", pattern: agentPath("procedures"), handler: async ({ principal, params, body }) =>

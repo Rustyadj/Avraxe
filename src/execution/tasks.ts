@@ -74,7 +74,7 @@ export async function enqueueChat(
     const agent = await getAgent(tx, principal, agentId);
     if (!agent.enabled) throw conflict("Agent is disabled");
     if (thread) await getCheckpoint(tx, principal, agentId, thread);
-    const { runtime, model } = registry.resolve(agent.runtime, agent.model);
+    const { runtime, model } = registry.resolve(agent.runtime, agent.model, { tenantId: principal.tenantId, agentId });
     const inserted = await tx.query<Task>(
       `INSERT INTO tasks (tenant_id, agent_id, kind, input, idempotency_key, at_most_once, runtime, requested_model, requested_by)
        VALUES ($1, $2, 'chat', $3, $4, $5, $6, $7, $8)

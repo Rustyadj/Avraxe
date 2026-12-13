@@ -1,3 +1,4 @@
+import { telnyxFromEnv } from "./communications/telnyx.ts";
 import { loadConfig } from "./config.ts";
 import { createPool } from "./db/pool.ts";
 import { migrate } from "./db/migrate.ts";
@@ -5,6 +6,8 @@ import { bootstrapTenant, recoverOwner } from "./identity/principals.ts";
 import { createApp } from "./http/app.ts";
 import { Worker } from "./execution/worker.ts";
 import { RuntimeRegistry } from "./runtimes/runtime.ts";
+import { containerWorkstations } from "./workstations/workstations.ts";
+import { sandboxClientFromEnv } from "./sandbox/client.ts";
 import { hermesRuntimeFromEnv } from "./runtimes/hermes.ts";
 import { openAiCompatibleRuntime } from "./runtimes/openai-compatible.ts";
 import { createCapabilityRegistry } from "./operations/capabilities.ts";
@@ -64,7 +67,7 @@ async function main(argv: string[]) {
   const db = createPool(config.databaseUrl);
   const registry = new RuntimeRegistry();
   if (config.model) registry.register(openAiCompatibleRuntime(config.model));
-  if (command === "worker") {
+  if (command === "worker" || command === "serve") {
     const hermes = hermesRuntimeFromEnv(process.env);
     if (hermes) registry.register(hermes);
   }
@@ -98,7 +101,8 @@ async function main(argv: string[]) {
     }
     case "serve": {
       let draining = false;
-      const server = createApp({ db, registry, capabilities, embedder, vectorMaxDistance: config.vectorMaxDistance,
+      const broker = sandboxClientFromEnv();
+      const server = createApp({ db, registry, capabilities, embedder, workstations: broker ? containerWorkstations(broker) : undefined, telnyx: telnyxFromEnv(process.env), vectorMaxDistance: config.vectorMaxDistance,
         retrievalProfile: config.retrievalProfile, chatWaitMs: config.chatWaitMs, log: log("info"), isDraining: () => draining });
       server.headersTimeout = 30_000;
       server.requestTimeout = config.chatWaitMs + 30_000;
