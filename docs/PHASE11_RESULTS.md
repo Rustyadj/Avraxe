@@ -132,3 +132,30 @@ from isolated services. Broader coding, research, planning, and workstation
 learning trials remain open, as do graphical workstations, human takeover,
 VM isolation, desktop connector capability grants, full Git synchronization,
 and full CSP interoperability. Jev remains outside routing.
+
+## Final deployment verification
+
+[PR #25](https://github.com/Rustyadj/Avraxe/pull/25) deployed as
+`6c69a0c05e26789eefd9302bafe119c73e0ae552`. All eight push and pull request checks
+passed, as did the 105-test local regression suite. Both API replicas served
+readiness responses at the expected revision. The worker, PostgreSQL, broker
+and egress proxy were verified. Back-to-back terminal commands finished in
+separate sessions, and a live cancellation released the lease.
+
+The host enables `avraxe-native-operator.service` for the single production
+Codex agent. Its systemd credential is the agent-bound token. The service uses
+the existing authenticated native account and cannot read the Avraxe owner
+credential directory. It needs the production dependencies from the lockfile
+installed on the host because the native process runs outside Compose. A
+missing host dependency stopped the first service invocation. Installing the
+locked production dependencies and restarting the service resolved it.
+
+After rollout, the supervised launcher independently completed Maple
+`8ccaeb83-908b-4bf1-8c15-3c368775eb52` in one artifact attempt using the
+learned approach. Artifact proof is `c6385f9a-e123-4e99-81c3-05569440613d`.
+The final production metrics recorded three completed objectives, nine
+operations, one successful recovery, two verified strategy reuses, and zero
+repeat failures or unnecessary refusals in this workload. The final production
+backup restored 18 migrations, one tenant, 19 memory versions, and nine tasks
+into an independent scratch database. The Git projection resides in the
+host's protected Avraxe data directory.

@@ -412,3 +412,7 @@ canonical. See [Phase 11 results](PHASE11_RESULTS.md) and the
 The first production release, `a6539e5`, provisioned Avraxe Operator and
 completed two authenticated Codex objectives. A worker restart separated the
 runs. Verified strategy reuse reduced artifact attempts from two to one.
+
+The final Phase 11 release, `6c69a0c`, verified the terminal lease fix and ran
+a third production objective through the supervised Codex launcher. The host
+is ready on both Avraxe loopback ports and the populated backup restored.
