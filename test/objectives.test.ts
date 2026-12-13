@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { after, before, test } from "node:test";
-import { changeAgentModel, createAgent } from "../src/agents/agents.ts";
+import { changeAgentModel, configureAgent, createAgent } from "../src/agents/agents.ts";
 import type { Db } from "../src/db/pool.ts";
 import { claimNext } from "../src/execution/tasks.ts";
 import { Worker } from "../src/execution/worker.ts";
@@ -201,4 +201,46 @@ test("the idle worker emits one durable warning when an objective deadline appro
   const result = await objectiveDetails(db, principal, objective.id);
   assert.equal(result.events.filter((event) => event.event === "deadline_approaching").length, 1);
   assert.equal(result.objective.stage, "RECEIVED");
+});
+
+test("objective verification resumes after the existing acceptance agent is re-enabled", async () => {
+  const { principal } = await tenant(db);
+  const agent = await createAgent(db, principal, { name: "Restorable verifier", role: "Operator" });
+  const registry = createCapabilityRegistry();
+  const parameters = { content: "Reauthorized acceptance fixture", source: "restored-authority" };
+  const objective = await createObjective(db, registry, principal, agent.id, {
+    goal: "Verify the authorized fixture", idempotencyKey: "held-acceptance", plannerMode: "model",
+    allowedCapabilities: ["memory.capture"],
+    acceptance: { capability: "memory.verify", objective: "Independently read back the fixture", parameters },
+  });
+  const { registry: runtimes } = fakeRuntime({}, async () => ({ actualModel: null, text: JSON.stringify({
+    rationale: "Capture the fixture for independent read-back",
+    steps: [{ key: "capture", capability: "memory.capture", objective: "Record the fixture", parameters }],
+  }) }));
+  assert.equal(await planWithModel(db, registry, runtimes, null), true);
+  const [capture] = (await objectiveDetails(db, principal, objective.id)).steps;
+  const workerId = "restored-authority-worker";
+  const claimed = await claimNext(db, workerId, 30_000);
+  assert.ok(claimed && claimed.id === capture?.task_id);
+  await runOperation(db, claimed, workerId, registry, new AbortController().signal);
+  const advance = async () => {
+    await db.query("UPDATE agent_objectives SET next_check=clock_timestamp() WHERE id=$1", [objective.id]);
+    await advanceObjective(db, registry);
+    return objectiveDetails(db, principal, objective.id);
+  };
+  await configureAgent(db, principal, agent.id, { enabled: false });
+  assert.equal((await advance()).objective.stage, "AWAITING_AUTHORIZATION");
+  assert.equal((await advance()).objective.acceptance_task_id, null);
+  await configureAgent(db, principal, agent.id, { enabled: true });
+  assert.equal((await advance()).objective.stage, "EXECUTING");
+  const verifying = await advance();
+  assert.equal(verifying.objective.stage, "VERIFYING");
+  assert.equal(verifying.steps[0]?.task_id, capture.task_id);
+  const verifier = await claimNext(db, workerId, 30_000);
+  assert.ok(verifier && verifier.id === verifying.objective.acceptance_task_id);
+  await runOperation(db, verifier, workerId, registry, new AbortController().signal);
+  const complete = await advance();
+  assert.equal(complete.objective.stage, "VERIFIED_COMPLETE");
+  assert.ok(complete.objective.evidence_id);
+  assert.equal(complete.events.filter(({ event }) => event === "acceptance_authority_restored").length, 1);
 });

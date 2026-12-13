@@ -32,4 +32,10 @@ PostgreSQL retains the original goal and inputs, discovery and failure history, 
 
 Objective status provides an outcome of pending, complete, partial, or blocked. It includes independently verified work from any revision and the recorded blocker. A binding operation failure prevents new sibling dispatch and cancels still-queued siblings. Work already dispatched can settle separately. Objective completion requires independent acceptance evidence, even if all execution steps previously succeeded.
 
+An objective held because its sponsor or acceptance verifier lost authority
+checks the same prerequisite again every 30 seconds. Only the original
+authority can satisfy the check. When restored, the worker resumes the
+recorded stage and preserves independently verified steps. Operation holds
+continue to use the existing owner authorization and review controls.
+
 `GET /api/agents/:id/recovery/metrics` reports 30-day rates. Operation counts are scoped to the executor. Objective completion and partial completion are scoped to the planner. Recoverable incidents count once per terminal operation, repetition means an earlier run of the same scoped capability and code, and recovery latency runs from the first recoverable failure to a verified result. Strategy reuse counts verified operations that selected a learned approach after a prior failure with that capability. Unnecessary refusals and preventable failures count explicitly classified terminal failures. A zero count describes the observed classifications in the sample. Chat and native client failures remain available through task failure history and objective events, respectively. Empty denominators return null.
