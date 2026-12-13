@@ -8,7 +8,7 @@ ARG PLAYWRIGHT_VERSION
 ENV NODE_PATH=/usr/lib/node_modules PLAYWRIGHT_BROWSERS_PATH=/ms-playwright
 RUN apt-get update \
  && apt-get upgrade -y --no-install-recommends \
- && apt-get install -y --no-install-recommends socat \
+ && apt-get install -y --no-install-recommends imagemagick openbox socat x11-utils xdotool xterm \
  && rm -rf /var/lib/apt/lists/* \
  && npm install -g --omit=dev "playwright@${PLAYWRIGHT_VERSION}" && npm cache clean --force \
  && ln -s /usr/lib/node_modules /node_modules \
@@ -18,6 +18,7 @@ RUN apt-get update \
  && mkdir -p /workspace && chown 10002:10002 /workspace && chmod 0750 /workspace
 COPY --chmod=0755 sandbox-init /usr/local/bin/sandbox-init
 COPY --chmod=0755 agentd.py /opt/avraxe/agentd.py
+COPY --chmod=0755 workstation-desktop /usr/local/bin/workstation-desktop
 USER 10002:10002
 WORKDIR /workspace
 CMD ["/usr/local/bin/sandbox-init"]

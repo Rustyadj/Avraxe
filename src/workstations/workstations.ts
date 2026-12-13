@@ -1,15 +1,24 @@
 import type { ServerResponse } from "node:http";
 import { getAgent } from "../agents/agents.ts";
-import type { Db } from "../db/pool.ts";
+import type { Db, Queryable } from "../db/pool.ts";
 import { AppError, badRequest, conflict, notFound } from "../errors.ts";
 import { emit } from "../events/outbox.ts";
 import { requirePermission, requireTenantWide, type Principal } from "../identity/principals.ts";
 import { SandboxError, type SandboxClient, type SandboxSession, type StreamEvent } from "../sandbox/client.ts";
-import { text } from "../validate.ts";
+import { text, uuid } from "../validate.ts";
+import { setTimeout as delay } from "node:timers/promises";
 
 type Profile = "shell" | "browser" | "agents";
 export type Workstation = { provider: string; profile: Profile; workspace: string; verified_at: Date };
 type Scope = { tenantId: string; agentId: string; profile: Profile; workspace: string };
+type Point = { x: number; y: number };
+type DesktopAction = { kind: "frame" } | ({ sessionId: string } & (
+  ({ kind: "click"; button: number } & Point) | { kind: "drag"; start: Point; end: Point } |
+  { kind: "key"; key: string } | { kind: "text"; value: string }
+));
+type DesktopFrame = { frame: string; width: number; height: number; sessionId: string };
+const desktopProgram = "/usr/local/bin/workstation-desktop";
+const desktopProcess = "workstation-desktop";
 
 /** A VM implementation must provide the same scoped session and cancellation contract. */
 export interface WorkstationProvider {
@@ -18,6 +27,49 @@ export interface WorkstationProvider {
   close(tenant: string, session: string): Promise<unknown>;
   probe(scope: Scope, session: string): Promise<void>;
   run(scope: Scope, session: string, command: string, output: (event: StreamEvent) => void, signal: AbortSignal): Promise<{ exitCode: number | null }>;
+  desktop?(scope: Scope, action: DesktopAction): Promise<DesktopFrame | null>;
+}
+
+async function desktop(broker: SandboxClient, scope: Scope, action: DesktopAction) {
+  const { tenantId } = scope;
+  const session = action.kind === "frame" ? await broker.openSession({ ...scope, network: "none", ttlSeconds: 1800, reuse: true })
+    : await broker.getSession(tenantId, action.sessionId);
+  if (!sameScope(session, scope)) throw new AppError(502, "WORKSPACE_SCOPE_MISMATCH", "The broker did not confirm the requested scope");
+  const processes = await broker.listProcesses(tenantId, session.sessionId);
+  const existing = processes.processes.find(({ name }) => name === desktopProcess);
+  // Only a frame request starts a desktop. An input after expiration must be
+  // preceded by a fresh frame, so input never lands on a different display.
+  let started = false;
+  if (existing?.state !== "running") {
+    if (action.kind !== "frame") throw conflict("Open the desktop before sending input");
+    if (existing) await broker.stopProcess(tenantId, session.sessionId, desktopProcess, true);
+    await broker.startProcess(tenantId, session.sessionId, { name: desktopProcess, argv: [desktopProgram, "start"], restart: "never" });
+    started = true;
+  }
+  const move = ({ x, y }: Point) => ["mousemove", String(x), String(y)];
+  let args: string[];
+  switch (action.kind) {
+    case "click": args = ["input", ...move(action), "click", String(action.button)]; break;
+    case "drag": args = ["input", ...move(action.start), "mousedown", "1", "sleep", "0.05", ...move(action.end),
+      "sleep", "0.05", "mouseup", "1"]; break;
+    case "key": args = ["input", "key", "--clearmodifiers", action.key]; break;
+    default: args = [action.kind];
+  }
+  const request = { argv: [desktopProgram, ...args], timeoutMs: 4500, maxOutputBytes: 512 * 1024,
+    env: action.kind === "text" ? { AVRAXE_DESKTOP_TEXT: action.value } : undefined };
+  for (let attempt = 0; attempt < (started ? 20 : 1); attempt++) {
+    const outcome = await broker.exec(tenantId, session.sessionId, request);
+    if (outcome.exitCode === 0 && !outcome.timedOut && !outcome.terminated && !outcome.stdoutTruncated) {
+      if (action.kind !== "frame") return null;
+      if (/^\/9j\/[A-Za-z0-9+/]+={0,2}$/.test(outcome.stdout)) {
+        return { frame: outcome.stdout, width: 1024, height: 768, sessionId: session.sessionId };
+      }
+      break;
+    }
+    if (outcome.terminated) break;
+    if (started) await delay(100);
+  }
+  throw new AppError(503, "DESKTOP_UNAVAILABLE", "The graphical workstation could not complete the request");
 }
 
 export function containerWorkstations(broker: SandboxClient): WorkstationProvider {
@@ -33,6 +85,7 @@ export function containerWorkstations(broker: SandboxClient): WorkstationProvide
       argv: ["bash", "-c", 'exec bash -c "$AVRAXE_CONSOLE_COMMAND"'],
       env: { AVRAXE_CONSOLE_COMMAND: command }, timeoutMs: 45000, maxOutputBytes: 65536,
     }, output, signal),
+    desktop: (scope, action) => desktop(broker, scope, action),
   };
 }
 
@@ -41,11 +94,15 @@ function providerFor(provider: WorkstationProvider | undefined, expected: string
   return provider;
 }
 
+function sameScope(session: SandboxSession, scope: Scope) {
+  return session.tenantId === scope.tenantId && session.agentId === scope.agentId && session.workspace === scope.workspace &&
+    session.profile === scope.profile && session.network === "none";
+}
+
 async function open(provider: WorkstationProvider, scope: Scope) {
   try {
     const session = await provider.open(scope);
-    if (session.tenantId !== scope.tenantId || session.agentId !== scope.agentId || session.workspace !== scope.workspace ||
-      session.profile !== scope.profile || session.network !== "none") {
+    if (!sameScope(session, scope)) {
       throw new AppError(502, "WORKSPACE_SCOPE_MISMATCH", "The broker did not confirm the requested scope");
     }
     return session;
@@ -55,7 +112,61 @@ async function open(provider: WorkstationProvider, scope: Scope) {
   }
 }
 
-export async function getWorkstation(db: Db, principal: Principal, agentId: string): Promise<Workstation | null> {
+function desktopPoint(value: unknown): Point {
+  if (typeof value !== "object" || !value) throw badRequest("Invalid desktop coordinates");
+  const { x, y } = value as Partial<Point>;
+  if (typeof x !== "number" || !Number.isInteger(x) || x < 0 || x >= 1024 ||
+      typeof y !== "number" || !Number.isInteger(y) || y < 0 || y >= 768) throw badRequest("Invalid desktop coordinates");
+  return { x, y };
+}
+
+function desktopAction(body?: Record<string, unknown>): DesktopAction {
+  if (!body) return { kind: "frame" };
+  const { kind, button, key, value } = body;
+  const sessionId = uuid(body.sessionId, "Desktop session");
+  if (kind === "click" && typeof button === "number" && [1, 2, 3, 4, 5].includes(button)) {
+    return { kind, ...desktopPoint(body), button, sessionId };
+  }
+  if (kind === "drag") return { kind, start: desktopPoint(body.start), end: desktopPoint(body.end), sessionId };
+  if (kind === "key" && typeof key === "string" &&
+      /^(?:(?:ctrl|alt|shift)\+){0,3}(?:[a-zA-Z0-9]|Return|BackSpace|Delete|Escape|Tab|Left|Right|Up|Down|Home|End|Prior|Next|Insert|space|F(?:[1-9]|1[0-2]))$/.test(key)) {
+    return { kind, key, sessionId };
+  }
+  if (kind === "text" && typeof value === "string" && value.length > 0 && value.length <= 64 && !/\p{C}/u.test(value)) {
+    return { kind, value, sessionId };
+  }
+  throw badRequest("Unsupported desktop input");
+}
+
+export async function operateDesktop(db: Db, principal: Principal, agentId: string, service?: WorkstationProvider, body?: Record<string, unknown>) {
+  requirePermission(principal, "admin");
+  requireTenantWide(principal);
+  const action = desktopAction(body);
+  const { tenantId } = principal;
+  const guard = await db.connect();
+  const lock = `${tenantId}/${agentId}/desktop`;
+  let held = false;
+  try {
+    held = (await guard.query<{ held: boolean }>("SELECT pg_try_advisory_lock(hashtextextended($1,0)) AS held", [lock])).rows[0]!.held;
+    if (!held) throw conflict("The graphical workstation is refreshing");
+    if (!(await getAgent(guard, principal, agentId)).enabled) throw conflict("Agent is disabled");
+    const ws = await getWorkstation(guard, principal, agentId);
+    if (!ws || ws.profile !== "browser") throw notFound("Graphical workstation");
+    const provider = providerFor(service, ws.provider);
+    if (!provider.desktop) throw new AppError(503, "DESKTOP_UNAVAILABLE", "The workstation provider does not support a graphical session");
+    return await provider.desktop({ tenantId, agentId, profile: ws.profile, workspace: ws.workspace }, action);
+  } catch (error) {
+    if (error instanceof SandboxError) throw new AppError(error.status >= 400 ? error.status : 503, error.code, "The broker could not complete the desktop request");
+    throw error;
+  } finally {
+    const unlocked = !held || await guard.query<{ released: boolean }>(
+      "SELECT pg_advisory_unlock(hashtextextended($1,0)) AS released", [lock],
+    ).then(({ rows }) => rows[0]?.released === true, () => false);
+    guard.release(!unlocked);
+  }
+}
+
+export async function getWorkstation(db: Queryable, principal: Principal, agentId: string): Promise<Workstation | null> {
   await getAgent(db, principal, agentId);
   return (await db.query<Workstation>(
     "SELECT provider,profile,workspace,verified_at FROM agent_workstations WHERE tenant_id=$1 AND agent_id=$2",

@@ -88,7 +88,21 @@ external observation pipeline. Assets stay in CSP and are never executed.
 - A dedicated Hermes provider credential is required before activating a
   production grant. Reusing the native Codex launcher's OAuth session
   would couple their credential refresh and revocation.
-- Browser sandboxes and owner terminal workstations were already installed.
-  The VPS has four CPUs, approximately 10 GiB available memory and 35 GiB
-  free disk, with no `/dev/kvm` device. No VM image has been approved for
-  production.
+- The VPS has four CPUs, approximately 10 GiB available memory and 35 GiB
+  free disk. The guest has neither a `/dev/kvm` device nor CPU virtualization
+  flags. No VM image has been approved for production.
+
+## Graphical workstations
+
+Select **Browser and desktop** under **Workstations**, verify the workspace,
+and select **Open desktop**. The browser sandbox runs an X11 desktop and
+terminal on the same persistent per-agent disk used by the shell console.
+The tenant must have the `browser` profile in its sandbox policy. The
+workstation runs with network denied. The browser sends frames and owner
+input through the authenticated Avraxe API over the usual private tunnel
+or HTTPS route. No VNC or X11 ports are published.
+
+The container session can expire and be rebuilt. Workspace files survive
+the rebuild. Window and process state are tied to the live session. Input
+references the session shown in the viewer, and changing agents or closing
+the viewer clears the frame.
