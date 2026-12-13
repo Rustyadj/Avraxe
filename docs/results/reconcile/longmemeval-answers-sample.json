@@ -1,0 +1,51 @@
+{
+  "dataset": "LongMemEval-S, answerable cases in published order",
+  "perTypeLimit": 20,
+  "candidatePassages": 80,
+  "casesPerType": {
+    "multi-session": 20,
+    "temporal-reasoning": 20,
+    "knowledge-update": 20
+  },
+  "cases": 60,
+  "documents": 17905,
+  "model": "minishlab/potion-base-8M",
+  "results": [
+    {
+      "profile": "balanced:baseline",
+      "answerCorrectness": {
+        "reader": "claude:haiku",
+        "scoring": "deterministic containment",
+        "n": 60,
+        "accuracy": 0.3333333333333333,
+        "reportedCostUsd": 0.07923854000000001
+      },
+      "recallAt10": 0.9722222222222222,
+      "mrr": 0.9416666666666667,
+      "p95ms": 51.39576600000146,
+      "perTypeRecallAt10": {
+        "multi-session": 0.9166666666666667,
+        "temporal-reasoning": 1,
+        "knowledge-update": 1
+      }
+    },
+    {
+      "profile": "balanced",
+      "answerCorrectness": {
+        "reader": "claude:haiku",
+        "scoring": "deterministic containment",
+        "n": 60,
+        "accuracy": 0.3333333333333333,
+        "reportedCostUsd": 0.02765882000000001
+      },
+      "recallAt10": 0.9805555555555556,
+      "mrr": 0.9458333333333333,
+      "p95ms": 85.48093499999959,
+      "perTypeRecallAt10": {
+        "multi-session": 0.9416666666666668,
+        "temporal-reasoning": 1,
+        "knowledge-update": 1
+      }
+    }
+  ]
+}
