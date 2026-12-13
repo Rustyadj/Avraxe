@@ -11,6 +11,31 @@ import { claimNext, getTask } from "../src/execution/tasks.ts";
 import { authenticate, bootstrapTenant } from "../src/identity/principals.ts";
 import { experienceCalibration, observe, snapshot } from "../src/memory/memory.ts";
 import { testDatabase } from "./helpers.ts";
+import type { Db } from "../src/db/pool.ts";
+import type { Principal } from "../src/identity/principals.ts";
+
+/**
+ * Pre-upgrade state is written as the earlier release wrote it. Current code
+ * reads tables from later migrations, and production never runs it before
+ * migrating (readiness requires a current schema).
+ */
+async function legacyMemory(db: Db, principal: Principal, agentId: string, content: string, source: string) {
+  const id = crypto.randomUUID();
+  await db.query(`INSERT INTO memory_versions (id, logical_id, tenant_id, agent_id, content, source, reason, valid_from, recorded_from, recorded_by)
+    VALUES ($1, $1, $2, $3, $4, $5, 'Observation', date_trunc('milliseconds', clock_timestamp()), date_trunc('milliseconds', clock_timestamp()), $6)`,
+    [id, principal.tenantId, agentId, content, source, principal.principalId]);
+  return { id, content, source };
+}
+
+async function legacyVerified(db: Db, taskId: string, memoryId: string) {
+  await db.query("UPDATE tasks SET status = 'running', operation_stage = 'EXECUTING', lease_owner = 'legacy', lease_token = gen_random_uuid(), lease_expires_at = now() + interval '1 hour' WHERE id = $1", [taskId]);
+  const evidence = (await db.query<{ id: string }>(
+    "INSERT INTO operation_evidence(task_id, approach, verifier, facts) VALUES ($1, 'exact-snapshot', 'authoritative-version-read', $2) RETURNING id",
+    [taskId, JSON.stringify({ versionId: memoryId })])).rows[0]!;
+  await db.query(`UPDATE tasks SET status = 'succeeded', operation_stage = 'VERIFIED_COMPLETE', verified_evidence_id = $2,
+    output = '{}', finished_at = now(), lease_owner = NULL, lease_token = NULL, lease_expires_at = NULL WHERE id = $1`, [taskId, evidence.id]);
+}
+
 
 test("additive migrations preserve the original tenant, memory, outcome and running execution", async () => {
   const { db, drop } = await testDatabase({ applyMigrations: false });
@@ -73,7 +98,7 @@ test("Phase 4 upgrades a populated Phase 3 database and preserves verified opera
     const { token } = await bootstrapTenant(db, { tenantName: "Phase 3 tenant", ownerName: "Owner" });
     const principal = await authenticate(db, "Bearer " + token);
     const agent = await createAgent(db, principal, { name: "Existing operator", role: "Operator" });
-    const memory = await observe(db, principal, agent.id, { content: "Blue wing release certificate", source: "fixture" });
+    const memory = await legacyMemory(db, principal, agent.id, "Blue wing release certificate", "fixture");
     const registry = createCapabilityRegistry();
     const request = { capability: "memory.verify", objective: "Verify imported certificate", mode: "take_the_wheel",
       parameters: { content: memory.content } };
@@ -120,19 +145,12 @@ test("Phase 8 preserves populated Phase 6 operations, their evidence, and enable
     const { token } = await bootstrapTenant(db, { tenantName: "Phase 6 tenant", ownerName: "Owner" });
     const principal = await authenticate(db, "Bearer " + token);
     const agent = await createAgent(db, principal, { name: "Previous planner", role: "Operator" });
-    const memory = await observe(db, principal, agent.id, { content: "Durable legacy handoff", source: "migration" });
+    const memory = await legacyMemory(db, principal, agent.id, "Durable legacy handoff", "migration");
     const registry = createCapabilityRegistry();
     const request = { mode: "take_the_wheel", capability: "memory.verify", objective: "Verify the legacy handoff",
       parameters: { content: memory.content, source: memory.source } };
     const { task } = await enqueueOperation(db, registry, principal, agent.id, request);
-    // Reproduce a Phase 6 claim against its schema before objective tables exist.
-    await db.query(`UPDATE tasks SET status='running', operation_stage='VERIFYING', lease_owner='pre-upgrade',
-      lease_token=gen_random_uuid(), lease_expires_at=clock_timestamp()+interval '30 seconds',
-      attempts=attempts+1 WHERE id=$1`, [task.id]);
-    const proof = (await db.query<{ id: string }>(`INSERT INTO operation_evidence (task_id, approach, verifier, facts)
-      VALUES ($1,'exact-snapshot','authoritative-version-read',$2) RETURNING id`, [task.id, { versionId: memory.id }])).rows[0]!;
-    await db.query(`UPDATE tasks SET status='succeeded', operation_stage='VERIFIED_COMPLETE', verified_evidence_id=$2,
-      output='{}', finished_at=clock_timestamp(), lease_owner=NULL, lease_token=NULL, lease_expires_at=NULL WHERE id=$1`, [task.id, proof.id]);
+    await legacyVerified(db, task.id, memory.id);
     const schedule = await scheduleOperation(db, registry, principal, agent.id, {
       ...request, idempotencyKey: "legacy-schedule", intervalSeconds: 60, firstRunAt: "2040-01-01T00:00:00Z",
     });
@@ -143,6 +161,41 @@ test("Phase 8 preserves populated Phase 6 operations, their evidence, and enable
     assert.equal((await createObjective(db, registry, principal, agent.id, {
       goal: "Continue the existing handoff", idempotencyKey: "migrated-objective", allowedCapabilities: ["memory.verify"], acceptance: request,
     })).stage, "RECEIVED");
+  } finally {
+    await drop();
+  }
+});
+
+test("Phase 9 cognitive migration preserves a populated database through 014 and backfills provenance", async () => {
+  const { db, drop } = await testDatabase({ applyMigrations: false });
+  try {
+    const migrations = await loadMigrations();
+    const last = migrations.findIndex(({ version }) => version === "014_devices");
+    await withTransaction(db, async (tx) => {
+      await tx.query(`CREATE TABLE schema_migrations (
+        version text PRIMARY KEY, checksum text NOT NULL, applied_at timestamptz NOT NULL DEFAULT clock_timestamp()
+      )`);
+      for (const migration of migrations.slice(0, last + 1)) {
+        await tx.query(migration.sql);
+        await tx.query("INSERT INTO schema_migrations(version, checksum) VALUES ($1, $2)", [migration.version, migration.checksum]);
+      }
+    });
+    const { token } = await bootstrapTenant(db, { tenantName: "Phase 8 tenant", ownerName: "Owner" });
+    const principal = await authenticate(db, "Bearer " + token);
+    const agent = await createAgent(db, principal, { name: "Existing agent", role: "Operator" });
+    const memory = (await db.query<{ id: string }>(`INSERT INTO memory_versions (id, logical_id, tenant_id, agent_id, content, source, reason,
+      valid_from, recorded_from, recorded_by) VALUES (gen_random_uuid(), gen_random_uuid(), $1, $2, 'Pre-upgrade fact', 'legacy', 'Observation',
+      clock_timestamp(), clock_timestamp(), $3) RETURNING id`, [principal.tenantId, agent.id, principal.principalId])).rows[0]!;
+    await db.query("UPDATE memory_versions SET logical_id = id WHERE id = $1", [memory.id]);
+    const pending = migrations.slice(last + 1).map(({ version }) => version);
+    assert.ok(pending.includes("015_cognitive_memory"));
+    assert.deepEqual(await migrate(db), pending);
+    assert.equal(await schemaIsCurrent(db), true);
+    const row = (await db.query("SELECT content, epistemic, origin_trust, derivation, erased_at FROM memory_versions WHERE id = $1", [memory.id])).rows[0];
+    assert.deepEqual(row, { content: "Pre-upgrade fact", epistemic: "observation", origin_trust: "owner", derivation: "original", erased_at: null });
+    const found = await recall(db, principal, agent.id, "Pre-upgrade fact", { validAt: null, knownAt: null });
+    assert.equal(found.results[0]?.memory.id, memory.id, "memories without cognitive state stay retrievable");
+    assert.deepEqual((await snapshot(db, principal, agent.id, { validAt: null, knownAt: null })).map((m) => m.id), [memory.id]);
   } finally {
     await drop();
   }

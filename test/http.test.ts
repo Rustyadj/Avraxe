@@ -20,7 +20,7 @@ before(async () => {
   server = createApp({ db, registry: fake.registry, embedder: null, vectorMaxDistance: 0.35, chatWaitMs: 5_000, log: () => undefined });
   await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
   base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
-  worker = new Worker({ db, registry: fake.registry, workerId: "http-test", pollMs: 50, log: () => undefined });
+  worker = new Worker({ db, registry: fake.registry, workerId: "http-test", pollMs: 50, log: () => undefined, cognition: false });
   await worker.start();
 });
 after(async () => {
@@ -302,4 +302,31 @@ test("a model change preserves an existing agent token, thread, memories and pri
   assert.equal(next.json.injected.length, 1);
   assert.match(fake.requests.at(-1)!.messages.at(-1)!.content, /Compare checksum/);
   assert.equal((await call(bound, "GET", prefix + "/threads/check")).json.revision, 1);
+});
+
+test("cognitive API: ingestion, awareness, explorer, erasure and AGENTS.md over HTTP with role checks", async () => {
+  const owner = await tenant(db, "Cognitive HTTP");
+  const agent = (await call(owner.token, "POST", "/api/agents", { name: "Cog", role: "Ops", personality: "Plain" })).json;
+  const viewer = (await call(owner.token, "POST", "/api/principals", { name: "Viewer", role: "viewer" })).json;
+  const queued = await call(owner.token, "POST", `/api/agents/${agent.id}/memory/ingest`, {
+    sourceKind: "conversation", sourceRef: "http-1", payload: { messages: [{ role: "user", content: "Always page the on-call engineer for sev1 incidents." }] } });
+  assert.equal(queued.status, 202);
+  assert.equal((await call(viewer.token, "POST", `/api/agents/${agent.id}/memory/ingest`, { sourceKind: "conversation", sourceRef: "v", payload: { messages: [] } })).status, 403);
+  assert.equal((await call(owner.token, "POST", `/api/agents/${agent.id}/memory/ingest`, { sourceKind: "verified_outcome", sourceRef: "x", payload: {} })).status, 400,
+    "verified outcomes come only from the kernel");
+  const run = await call(owner.token, "POST", `/api/agents/${agent.id}/cognition/run`, { kind: "dream" });
+  assert.equal(run.status, 200);
+  assert.equal(run.json.status, "completed");
+  const explored = await call(owner.token, "GET", `/api/agents/${agent.id}/memory/explore?epistemic=instruction`);
+  assert.equal(explored.json.length, 1);
+  const awareness = await call(owner.token, "GET", `/api/agents/${agent.id}/awareness?verify=true`);
+  assert.equal(awareness.json.reconstruction.matches, true);
+  assert.equal(awareness.json.state.commitments[0].content, "Always page the on-call engineer for sev1 incidents.");
+  const md = await call(owner.token, "GET", `/api/agents/${agent.id}/agents-md`);
+  assert.match(md.json.markdown, /Always page the on-call engineer/);
+  assert.equal((await call(viewer.token, "POST", `/api/agents/${agent.id}/memory/${explored.json[0].id}/erase`, { reason: "x" })).status, 403);
+  const erased = await call(owner.token, "POST", `/api/agents/${agent.id}/memory/${explored.json[0].id}/erase`, { reason: "Owner request" });
+  assert.equal(erased.status, 200);
+  assert.match(erased.json.limitations, /backups/);
+  assert.equal((await call(owner.token, "GET", `/api/agents/${agent.id}/memory/explore?epistemic=instruction`)).json.length, 0);
 });

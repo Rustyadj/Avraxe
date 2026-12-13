@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { getAgent } from "../agents/agents.ts";
 import type { Db } from "../db/pool.ts";
 import type { Principal } from "../identity/principals.ts";
@@ -6,6 +7,8 @@ import { classifyTemporalIntent } from "../lib/knowledge/temporal-intent.ts";
 import { text } from "../validate.ts";
 import { embedQuery, toVectorLiteral, type Embedder } from "./embeddings.ts";
 import { MEMORY_COLUMNS, type MemoryVersion, type TimePoint } from "./memory.ts";
+import { ACTIVE_MEMORY } from "../cognition/store.ts";
+import type { Queryable } from "../db/pool.ts";
 
 export type RetrievalProfile = "balanced" | "semantic-first" | "dense";
 
@@ -15,6 +18,12 @@ export interface RecallOptions {
   embedder?: Embedder | null;
   /** Cosine distance above which a vector match is not considered relevant. Not yet benchmarked. */
   maxVectorDistance?: number;
+  /** Restrict to memory kinds (e.g. failure patterns surfaced before similar work). */
+  kinds?: string[];
+  /** Count this retrieval in memory_state (access is tracked separately from usefulness). */
+  trackAccess?: boolean;
+  /** Use an approximate HNSW index when one exists for the embedding model (default true). */
+  approximate?: boolean;
 }
 
 export interface RecallResult {
@@ -23,6 +32,7 @@ export interface RecallResult {
   vectorUnavailable: string | null;
   results: RankedMemory<RankableVersion>[];
   temporal: { mode: "current" | "as_of" | "historical"; validAt: Date | null; knownAt: Date | null };
+  approximate?: boolean;
 }
 
 type RankableVersion = MemoryVersion & {
@@ -88,7 +98,23 @@ export async function recall(
   const profile = options.profile ?? "balanced";
   const identifiers = new Set(tokens.filter((token) => /[a-z]/.test(token) && /[._:-]|[0-9]/.test(token)));
   const runLexical = tokens.length > 0 && (profile !== "dense" || !vector);
-  const { rows } = await db.query<MemoryVersion & { text_rank: number | null; distance: number | null }>(
+  const index = vector && options.approximate !== false ? await vectorIndex(db, options.embedder!.model, dimensions) : null;
+  const semanticSql = index
+    // Approximate path: the ORDER BY matches the partial HNSW expression index so the planner can use it;
+    // iterative scanning keeps searching when tenant and temporal filters reject index candidates.
+    ? `SELECT id, distance FROM (
+         SELECT id, (embedding::vector(${dimensions})) <=> $7::vector(${dimensions}) AS distance
+           FROM memory_versions
+          WHERE ${visibleWhere} AND $7::vector IS NOT NULL AND ${index.predicate}
+          ORDER BY (embedding::vector(${dimensions})) <=> $7::vector(${dimensions}) LIMIT ${CANDIDATES}
+       ) nearest WHERE distance <= $10`
+    : `SELECT id, distance FROM (
+         SELECT id, CASE WHEN vector_dims(embedding) = $9 THEN embedding <=> $7::vector END AS distance
+         FROM memory_versions
+         WHERE ${visibleWhere} AND $7::vector IS NOT NULL AND embedding IS NOT NULL AND embedding_model = $8
+       ) scored
+       WHERE distance <= $10 ORDER BY distance, id LIMIT ${CANDIDATES}`;
+  const sql =
     `WITH terms AS (
        SELECT quote_literal(lexeme) AS word,
               lead(quote_literal(lexeme)) OVER (ORDER BY positions[1]) AS next_word,
@@ -120,23 +146,16 @@ export async function recall(
        SELECT * FROM broad UNION ALL SELECT * FROM focused
        WHERE NOT EXISTS (SELECT 1 FROM broad WHERE broad.id = focused.id)
      ),
-     semantic AS MATERIALIZED (
-       SELECT id, distance FROM (
-         SELECT id, CASE WHEN vector_dims(embedding) = $9 THEN embedding <=> $7::vector END AS distance
-         FROM memory_versions
-         WHERE ${visibleWhere} AND $7::vector IS NOT NULL AND embedding IS NOT NULL AND embedding_model = $8
-       ) scored
-       WHERE distance <= $10 ORDER BY distance, id LIMIT ${CANDIDATES}
-     ),
+     semantic AS MATERIALIZED (${semanticSql}),
      matches AS (
        SELECT id, lexical.text_rank, semantic.distance FROM lexical FULL JOIN semantic USING (id)
      )
      SELECT ${MEMORY_COLUMNS}, text_rank, distance
-       FROM matches JOIN memory_versions USING (id)`,
-    [principal.tenantId, agentId, validAt, temporal.knownAt, mode === "historical",
-      // Keep original forms for PostgreSQL's stemmer. The normalized tokens only detect empty queries.
-      runLexical ? q : "", vector, options.embedder?.model ?? null, dimensions, options.maxVectorDistance ?? 0.35],
-  );
+       FROM matches JOIN memory_versions USING (id)`;
+  const params = [principal.tenantId, agentId, validAt, temporal.knownAt, mode === "historical",
+    // Keep original forms for PostgreSQL's stemmer. The normalized tokens only detect empty queries.
+    runLexical ? q : "", vector, options.embedder?.model ?? null, dimensions, options.maxVectorDistance ?? 0.35, options.kinds ?? null];
+  const rows = index ? await withIterativeScan(db, sql, params) : (await db.query<RecallRow>(sql, params)).rows;
 
   const byId = new Map<string, RankableVersion>();
   for (const { text_rank: _textRank, distance: _distance, ...memory } of rows) byId.set(memory.id, rankable(memory));
@@ -182,16 +201,81 @@ export async function recall(
     results.push({ memory, score, factors });
     if (results.length >= limit) break;
   }
-  return { mode: semantic.length ? "hybrid" : "lexical", vectorUnavailable, results: results.slice(0, limit), temporal };
+  if (options.trackAccess && results.length) {
+    await db.query(
+      `UPDATE memory_state SET access_count = access_count + 1, last_accessed_at = clock_timestamp()
+        WHERE tenant_id = $1 AND logical_id = ANY($2::uuid[])`,
+      [principal.tenantId, results.map((r) => r.memory.logical_id)],
+    ).catch(() => undefined);
+  }
+  return { mode: semantic.length ? "hybrid" : "lexical", vectorUnavailable, results: results.slice(0, limit), temporal, approximate: Boolean(index) };
 }
 
-const visibleWhere = `tenant_id = $1 AND fact_namespace IN ($1, $2)
+type RecallRow = MemoryVersion & { text_rank: number | null; distance: number | null };
+
+/** ef_search and iterative scans are transaction-local settings, so the approximate query runs in its own transaction. */
+async function withIterativeScan(db: Db, sql: string, params: unknown[]): Promise<RecallRow[]> {
+  const client = await db.connect();
+  try {
+    await client.query("BEGIN READ ONLY");
+    await client.query(`SET LOCAL hnsw.ef_search = ${HNSW_EF_SEARCH}`);
+    await client.query("SET LOCAL hnsw.iterative_scan = relaxed_order");
+    await client.query(`SET LOCAL hnsw.max_scan_tuples = ${HNSW_MAX_SCAN}`);
+    const { rows } = await client.query<RecallRow>(sql, params);
+    await client.query("COMMIT");
+    return rows;
+  } catch (error) {
+    await client.query("ROLLBACK").catch(() => undefined);
+    throw error;
+  } finally {
+    client.release();
+  }
+}
+
+export const HNSW_EF_SEARCH = Number(process.env.AVRAXE_HNSW_EF_SEARCH ?? 200);
+const HNSW_MAX_SCAN = Number(process.env.AVRAXE_HNSW_MAX_SCAN_TUPLES ?? 40000);
+
+const literal = (value: string) => `'${value.replace(/'/g, "''")}'`;
+export const vectorIndexName = (model: string, dimensions: number) =>
+  `memory_hnsw_${createHash("sha256").update(`${model}:${dimensions}`).digest("hex").slice(0, 16)}`;
+const indexCache = new Map<string, { checked: number; predicate: string | null }>();
+
+/** The partial HNSW index for one embedding model, if it has been built and is valid. */
+async function vectorIndex(db: Queryable, model: string, dimensions: number): Promise<{ predicate: string } | null> {
+  const name = vectorIndexName(model, dimensions);
+  const cached = indexCache.get(name);
+  if (cached && Date.now() - cached.checked < 60_000) return cached.predicate ? { predicate: cached.predicate } : null;
+  const { rows } = await db.query(
+    `SELECT 1 FROM pg_class c JOIN pg_index i ON i.indexrelid = c.oid WHERE c.relname = $1 AND i.indisvalid`, [name]);
+  const predicate = rows.length ? `embedding_model = ${literal(model)} AND embedding IS NOT NULL` : null;
+  indexCache.set(name, { checked: Date.now(), predicate });
+  return predicate ? { predicate } : null;
+}
+
+/**
+ * Build the approximate index for an embedding model. An expression index is
+ * needed because the column holds vectors of several models and dimensions.
+ * Runs CONCURRENTLY, so writes continue; call it from operations, not requests.
+ */
+export async function ensureVectorIndex(db: Queryable, model: string, dimensions: number, options: { m?: number; efConstruction?: number } = {}) {
+  if (!Number.isSafeInteger(dimensions) || dimensions < 1 || dimensions > 2000) throw new Error("HNSW supports 1 to 2000 dimensions");
+  const name = vectorIndexName(model, dimensions);
+  await db.query(
+    `CREATE INDEX CONCURRENTLY IF NOT EXISTS ${name} ON memory_versions
+       USING hnsw ((embedding::vector(${dimensions})) vector_cosine_ops) WITH (m = ${options.m ?? 16}, ef_construction = ${options.efConstruction ?? 64})
+       WHERE embedding_model = ${literal(model)} AND embedding IS NOT NULL`);
+  indexCache.delete(name);
+  return name;
+}
+
+const visibleWhere = `tenant_id = $1 AND fact_namespace IN ($1, $2) AND ${ACTIVE_MEMORY}
   AND (agent_id = $2 OR scope = 'organization')
   AND valid_from <= coalesce($3, statement_timestamp())
   AND (CASE WHEN $5::boolean THEN valid_to <= coalesce($3, statement_timestamp()) AND kind <> 'working'
        ELSE valid_to IS NULL OR valid_to > coalesce($3, statement_timestamp()) END)
   AND recorded_from <= coalesce($4, statement_timestamp())
-  AND (recorded_to IS NULL OR recorded_to > coalesce($4, statement_timestamp()))`;
+  AND (recorded_to IS NULL OR recorded_to > coalesce($4, statement_timestamp()))
+  AND ($11::text[] IS NULL OR kind::text = ANY($11::text[]))`;
 
 /**
  * Embed versions that have no vector yet. Runs in the worker, never in the
@@ -200,7 +284,7 @@ const visibleWhere = `tenant_id = $1 AND fact_namespace IN ($1, $2)
  */
 export async function backfillEmbeddings(db: Db, embedder: Embedder, batch = 32): Promise<number> {
   const { rows } = await db.query<{ id: string; content: string }>(
-    `SELECT id, content FROM memory_versions WHERE embedding IS NULL ORDER BY recorded_from LIMIT $1`,
+    `SELECT id, content FROM memory_versions WHERE embedding IS NULL AND erased_at IS NULL ORDER BY recorded_from LIMIT $1`,
     [batch],
   );
   if (rows.length === 0) return 0;
@@ -208,7 +292,7 @@ export async function backfillEmbeddings(db: Db, embedder: Embedder, batch = 32)
   let written = 0;
   for (const [i, row] of rows.entries()) {
     const result = await db.query(
-      "UPDATE memory_versions SET embedding = $1::vector, embedding_model = $2 WHERE id = $3 AND embedding IS NULL",
+      "UPDATE memory_versions SET embedding = $1::vector, embedding_model = $2 WHERE id = $3 AND embedding IS NULL AND erased_at IS NULL",
       [toVectorLiteral(vectors[i]!), embedder.model, row.id],
     );
     written += result.rowCount ?? 0;

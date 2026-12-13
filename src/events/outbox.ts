@@ -21,7 +21,15 @@ export type Topic =
   | "objective.replanning"
   | "objective.blocked"
   | "objective.deadline_approaching"
-  | "objective.verified";
+  | "objective.verified"
+  | "memory.archived"
+  | "memory.restored"
+  | "memory.erased"
+  | "memory.contradiction_detected"
+  | "procedure.proposed"
+  | "procedure.approved"
+  | "cognition.dreamed"
+  | "cognition.decayed";
 
 /** Append an event. Call with the transaction that made the change it describes. */
 export async function emit(q: Queryable, tenantId: string, topic: Topic, aggregateId: string, payload: Record<string, unknown> = {}) {
