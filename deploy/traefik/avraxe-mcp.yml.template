@@ -1,0 +1,49 @@
+# Traefik dynamic configuration for the Avraxe ChatGPT voice gateway only, rendered by
+# scripts/deploy.sh when AVRAXE_ROUTE_SCOPE=mcp. Exactly one public path: POST /mcp.
+# The console, /api, /readyz and every other path stay loopback-only (no router matches them).
+http:
+  routers:
+    avraxe:
+      rule: "Host(`__AVRAXE_DOMAIN__`) && Path(`/mcp`) && Method(`POST`)"
+      entryPoints: [__TRAEFIK_ENTRYPOINT__]
+      tls:
+        certResolver: __TRAEFIK_CERT_RESOLVER__
+      middlewares: [avraxe-headers, avraxe-ratelimit, avraxe-inflight, avraxe-body, avraxe-retry]
+      service: avraxe
+
+  middlewares:
+    avraxe-headers:
+      headers:
+        stsSeconds: 31536000
+        stsIncludeSubdomains: true
+        contentTypeNosniff: true
+        frameDeny: true
+        referrerPolicy: "no-referrer"
+        customRequestHeaders:
+          X-Forwarded-Proto: "https"
+    avraxe-ratelimit:
+      rateLimit:
+        average: 5
+        burst: 30
+    avraxe-inflight:
+      inFlightReq:
+        amount: 20
+    avraxe-body:
+      buffering:
+        maxRequestBodyBytes: 65536
+    # Only connection failures are retried (a replica being replaced); tool calls are idempotent.
+    avraxe-retry:
+      retry:
+        attempts: 2
+        initialInterval: 100ms
+
+  services:
+    avraxe:
+      loadBalancer:
+        servers:
+          - url: "http://__AVRAXE_UPSTREAM_HOST__:__AVRAXE_HOST_PORT__"
+          - url: "http://__AVRAXE_UPSTREAM_HOST__:__AVRAXE_HOST_PORT_B__"
+        healthCheck:
+          path: /readyz
+          interval: 2s
+          timeout: 1s

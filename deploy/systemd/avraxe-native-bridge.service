@@ -1,0 +1,41 @@
+# Avraxe native runtime bridge (src/runtimes/native-bridge.ts).
+# Runs the owner's Claude Code and Codex CLIs with every tool disabled, and forwards Hermes agent
+# turns to granted loopback Hermes API servers, for agents whose runtime is claude, codex or hermes.
+# Install: cp to /etc/systemd/system/, create /etc/avraxe-native-bridge.env (see
+# docs/integrations/CHATGPT_VOICE_INTEGRATION.md), then systemctl enable --now avraxe-native-bridge.
+[Unit]
+Description=Avraxe native runtime bridge (Claude Code, Codex, Hermes)
+After=docker.service network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=10min
+StartLimitBurst=10
+
+[Service]
+Type=simple
+User=root
+WorkingDirectory=/opt/avraxe
+Environment=PATH=/root/.local/bin:/usr/local/bin:/usr/bin:/bin
+Environment=HOME=/root
+Environment=AVRAXE_NATIVE_BRIDGE_KEY_FILE=%d/bridge-key
+EnvironmentFile=/etc/avraxe-native-bridge.env
+LoadCredential=bridge-key:/opt/avraxe/secrets/native_bridge_key
+ExecStart=/usr/bin/node --experimental-strip-types /opt/avraxe/src/cli.ts native-bridge
+# The listen address is the Avraxe egress network gateway; it exists only once Docker has created it.
+Restart=always
+RestartSec=10s
+TimeoutStopSec=30s
+UMask=0077
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+PrivateTmp=yes
+ProtectSystem=strict
+ReadWritePaths=/root/.claude /root/.claude.json /root/.codex /root/.cache
+InaccessiblePaths=/opt/avraxe/secrets -/opt/sentinel-secrets -/root/.ssh
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+
+[Install]
+WantedBy=multi-user.target

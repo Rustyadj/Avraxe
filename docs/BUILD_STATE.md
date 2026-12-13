@@ -1,5 +1,19 @@
 # Build state
 
+## ChatGPT voice gateway (2026-12-13, branch `claude/chatgpt-voice-gateway`)
+
+Authenticated Streamable-HTTP MCP gateway at `/mcp` (24 tools) over the existing kernel, migration 023
+(voice sessions, agent aliases, coordinations, audit), host native bridge for `claude`/`codex`/`hermes`
+runtimes, MCP-only Traefik route option, and the ChatGPT Site relay for the "Avraxe OS" plugin.
+Design, security and owner steps: `docs/integrations/CHATGPT_VOICE_INTEGRATION.md`.
+
+```
+node_modules/.bin/tsc -p .                                    → pass
+node --test test/voice-gateway.test.ts (real Postgres, worker, MCP client) → 8/8 pass
+node --test integrations/chatgpt/site-relay/test/relay.test.js → 2/2 pass
+full suite (test/**/*.test.ts)                                → 136/136 after updating the pinned migration list
+```
+
 _Updated 2026-12-07. Branch `claude/sentinel-audit-hardening-e25ck6`._
 
 ## Implemented in this cycle
