@@ -7,6 +7,7 @@ import { createApp } from "./http/app.ts";
 import { Worker } from "./execution/worker.ts";
 import { RuntimeRegistry } from "./runtimes/runtime.ts";
 import { containerWorkstations } from "./workstations/workstations.ts";
+import { kaliAssessments } from "./security/engagements.ts";
 import { sandboxClientFromEnv } from "./sandbox/client.ts";
 import { hermesRuntimeFromEnv } from "./runtimes/hermes.ts";
 import { openAiCompatibleRuntime } from "./runtimes/openai-compatible.ts";
@@ -147,7 +148,7 @@ async function main(argv: string[]) {
     case "serve": {
       let draining = false;
       const broker = sandboxClientFromEnv();
-      const server = createApp({ db, registry, capabilities, embedder, modelProviders: modelProviders ?? undefined, workstations: broker ? containerWorkstations(broker) : undefined, telnyx: telnyxFromEnv(process.env), vectorMaxDistance: config.vectorMaxDistance,
+      const server = createApp({ db, registry, capabilities, embedder, modelProviders: modelProviders ?? undefined, workstations: broker ? containerWorkstations(broker) : undefined, assessments: broker ? kaliAssessments(broker) : undefined, telnyx: telnyxFromEnv(process.env), vectorMaxDistance: config.vectorMaxDistance,
         retrievalProfile: config.retrievalProfile, chatWaitMs: config.chatWaitMs, log: log("info"), isDraining: () => draining });
       server.headersTimeout = 30_000;
       server.requestTimeout = config.chatWaitMs + 30_000;

@@ -5,6 +5,7 @@
 #   AVRAXE_DOMAIN=avraxe.example.com scripts/deploy.sh  also install the Traefik route
 #   AVRAXE_SANDBOX_BROWSER=1 scripts/deploy.sh          also build the browser sandbox image (~3.7 GB)
 #   AVRAXE_SANDBOX_AGENTS=1 scripts/deploy.sh           also build the agent-runtime image (Claude Code, Codex, Hermes; ~2 GB)
+#   AVRAXE_SANDBOX_KALI=1 scripts/deploy.sh             also build the Kali assessment image (authorized, scoped engagements only)
 #
 # Guarantees:
 #   * operates only on Compose project "avraxe" (never sentinel-os or any other)
@@ -84,7 +85,7 @@ done
 build_sandbox_profile shell
 # Optional profiles: built when asked for, and rebuilt whenever already installed so they
 # keep the current supervisor (agentd) and base-image fixes.
-for profile in browser agents; do
+for profile in browser agents kali; do
   flag="AVRAXE_SANDBOX_${profile^^}"
   if [[ "${!flag:-0}" == 1 ]] || docker image inspect "avraxe-sandbox-$profile:1" >/dev/null 2>&1; then
     log "building sandbox profile $profile"

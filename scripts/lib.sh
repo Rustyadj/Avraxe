@@ -96,7 +96,7 @@ record_state() {
 # image to return to. A created-but-never-started container per image is the reference:
 # `docker image prune -a` never removes an image a container (running or not) uses.
 # Pins carry no Compose or broker labels, so neither Compose nor the broker adopts them.
-SANDBOX_PROFILES=(shell browser agents)
+SANDBOX_PROFILES=(shell browser agents kali)
 pin_name() { printf '%s-pin-%s' "$PROJECT" "$1"; }
 
 # pin_image <pin-suffix> <image>: (re)create the pin so it references the image's current id.

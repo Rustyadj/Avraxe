@@ -27,6 +27,7 @@ import { getWorkstation, operateDesktop, provisionWorkstation, streamTerminal, t
 import { importKnowledgeRevision, knowledgeImports, knowledgeProjection, recordKnowledgeRevision, knowledgeRevisions } from "../cognition/git-knowledge.ts";
 import { cognitionRoutes } from "../cognition/http.ts";
 import { listProviderModels, type ProviderConfig } from "../runtimes/providers.ts";
+import { closeEngagement, createEngagement, engagementReport, listActivity, listEngagements, reportFinding, runAssessmentCommand, verifyFinding, type AssessmentRunner } from "../security/engagements.ts";
 
 export interface AppDeps {
   db: Db;
@@ -37,6 +38,8 @@ export interface AppDeps {
   embedder: Embedder | null;
   /** Named model providers (AVRAXE_MODEL_PROVIDERS_FILE), for the owner's model catalog. */
   modelProviders?: ProviderConfig[];
+  /** Scoped Kali workstation for authorized security engagements. */
+  assessments?: AssessmentRunner;
   vectorMaxDistance: number;
   retrievalProfile?: RetrievalProfile;
   chatWaitMs: number;
@@ -147,6 +150,22 @@ export function createApp(deps: AppDeps): Server {
       await operateDesktop(db, principal, params[0]!, deps.workstations, await body());
       return ok({ accepted: true });
     } },
+    // Authorized security assessments (src/security/engagements.ts).
+    { method: "POST", pattern: new RegExp(`^/api/agents/${ID}/security/engagements$`), handler: async ({ principal, params, body }) =>
+      ok(await createEngagement(db, principal, params[0]!, await body()), 201) },
+    { method: "GET", pattern: /^\/api\/security\/engagements$/, handler: async ({ principal }) => ok(await listEngagements(db, principal)) },
+    { method: "GET", pattern: new RegExp(`^/api/security/engagements/${ID}$`), handler: async ({ principal, params }) =>
+      ok(await engagementReport(db, principal, params[0]!)) },
+    { method: "POST", pattern: new RegExp(`^/api/security/engagements/${ID}/(close|revoke)$`), handler: async ({ principal, params }) =>
+      ok(await closeEngagement(db, principal, params[0]!, params[1] === "revoke")) },
+    { method: "POST", pattern: new RegExp(`^/api/security/engagements/${ID}/commands$`), handler: async ({ principal, params, body }) =>
+      ok(await runAssessmentCommand(db, principal, params[0]!, (await body()).command, deps.assessments), 201) },
+    { method: "GET", pattern: new RegExp(`^/api/security/engagements/${ID}/activity$`), handler: async ({ principal, params }) =>
+      ok(await listActivity(db, principal, params[0]!)) },
+    { method: "POST", pattern: new RegExp(`^/api/security/engagements/${ID}/findings$`), handler: async ({ principal, params, body }) =>
+      ok(await reportFinding(db, principal, params[0]!, await body()), 201) },
+    { method: "POST", pattern: new RegExp(`^/api/security/engagements/${ID}/findings/${ID}/verification$`), handler: async ({ principal, params, body }) =>
+      ok(await verifyFinding(db, principal, params[0]!, params[1]!, await body())) },
     { method: "GET", pattern: new RegExp(`^/api/agents/${ID}/knowledge/projection$`), handler: async ({ principal, params, query }) =>
       ok(await knowledgeProjection(db, principal, params[0]!, query.get("project"))) },
     { method: "POST", pattern: new RegExp(`^/api/agents/${ID}/knowledge/revisions$`), handler: async ({ principal, params, body }) =>

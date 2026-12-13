@@ -4,7 +4,7 @@ import { appendFile, chmod, mkdir, unlink } from "node:fs/promises";
 import { createServer, request as httpRequest, type IncomingMessage, type Server } from "node:http";
 import { BlockList, connect, isIP, type Socket } from "node:net";
 import { posix } from "node:path";
-import { hostAllowed } from "./policy.ts";
+import { decodeEgressScope, hostAllowed, scopeAllows } from "./policy.ts";
 
 /**
  * Outbound proxy for sandboxes granted network "egress". Sandboxes have no
@@ -26,7 +26,8 @@ export interface EgressConfig {
 }
 
 const SESSION_ID = "([0-9a-f]{24}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})";
-const PROXY_USER = new RegExp(`^${SESSION_ID}(\\.[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})?$`);
+// "<session>", "<session>.<tenant>", or "<session>.<tenant>.<hex engagement scope>"; the HMAC covers all of it.
+const PROXY_USER = new RegExp(`^${SESSION_ID}(\\.[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(\\.(?:[0-9a-f]{2}){1,1500})?)?$`);
 
 const PRIVATE_V4 = ["0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8", "169.254.0.0/16", "172.16.0.0/12",
   "192.0.0.0/24", "192.0.2.0/24", "192.88.99.0/24", "192.168.0.0/16", "198.18.0.0/15", "198.51.100.0/24", "203.0.113.0/24",
@@ -90,7 +91,7 @@ export class EgressProxy {
   }
 
   /** Authenticates the sandbox; the user is "<session>" (pre-v2) or "<session>.<tenant>", both HMAC-bound. */
-  #session(req: IncomingMessage): { session: string; tenant: string | undefined } {
+  #session(req: IncomingMessage): { session: string; tenant: string | undefined; scope?: string[] } {
     const header = req.headers["proxy-authorization"] ?? "";
     const decoded = /^Basic (.+)$/i.exec(header)?.[1];
     const [user, password] = decoded ? Buffer.from(decoded, "base64").toString("utf8").split(":", 2) : [];
@@ -98,13 +99,15 @@ export class EgressProxy {
     const expected = createHmac("sha256", this.#c.key).update("egress:" + user).digest();
     const given = Buffer.from(password, "hex");
     if (given.length !== expected.length || !timingSafeEqual(given, expected)) throw new Refused(407, "proxy authentication failed");
-    const [session, tenant] = user.split(".", 2);
-    return { session: session!, tenant };
+    const [session, tenant, scope] = user.split(".", 3);
+    return { session: session!, tenant, ...(scope ? { scope: decodeEgressScope(scope) } : {}) };
   }
 
-  #checkHost(tenant: string | undefined, host: string) {
+  #checkHost(tenant: string | undefined, host: string, scope?: string[]) {
     const patterns = this.#c.allowedHosts?.(tenant) ?? ["*"];
     if (!hostAllowed(host, patterns)) throw new Refused(403, `${host} is not on this tenant's egress allowlist`);
+    // A session bound to an engagement reaches only its authorized scope, minus exclusions.
+    if (scope && !scopeAllows(host, scope)) throw new Refused(403, `${host} is outside this session's authorized scope`);
   }
 
   /** Resolve and return the allowed addresses, IPv4 first; refuse if there are none. */
@@ -134,10 +137,10 @@ export class EgressProxy {
     const server = createServer((req, res) => {
       // Plain-HTTP forwarding: absolute-form request URI.
       (async () => {
-        const { session, tenant } = this.#session(req);
+        const { session, tenant, scope } = this.#session(req);
         const url = new URL(req.url ?? "");
         if (url.protocol !== "http:") throw new Refused(400, "only http:// is forwarded; use CONNECT for https");
-        this.#checkHost(tenant, url.hostname);
+        this.#checkHost(tenant, url.hostname, scope);
         const port = Number(url.port || 80);
         const ip = await firstReachable(await this.targets(url.hostname, port), port);
         await this.#audit({ session, tenant, method: req.method, host: url.hostname, port, ip, decision: "allow" });
@@ -160,12 +163,12 @@ export class EgressProxy {
     });
     server.on("connect", (req: IncomingMessage, client: Socket, head: Buffer) => {
       (async () => {
-        const { session, tenant } = this.#session(req);
+        const { session, tenant, scope } = this.#session(req);
         const m = /^(\[[^\]]+\]|[^:]+):(\d{1,5})$/.exec(req.url ?? "");
         if (!m) throw new Refused(400, "CONNECT target must be host:port");
         const host = m[1]!;
         const port = Number(m[2]);
-        this.#checkHost(tenant, host);
+        this.#checkHost(tenant, host, scope);
         const candidates = await this.targets(host, port);
         const { socket: upstream, ip } = await connectFirst(candidates, port);
         let bytes = 0;

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { loadMigrations, migrate, schemaIsCurrent } from "../src/db/migrate.ts";
-import { createAgent } from "../src/agents/agents.ts";
+import { createAgent, getAgent } from "../src/agents/agents.ts";
 import { createObjective } from "../src/intelligence/objectives.ts";
 import { recall } from "../src/memory/retrieval.ts";
 import { createCapabilityRegistry } from "../src/operations/capabilities.ts";
@@ -271,13 +271,14 @@ test("021 upgrades a populated 001-020 database with existing vectors: they stay
     await db.query("UPDATE memory_versions SET embedding = '[1,0,0]', embedding_model = 'legacy-model' WHERE id = $1", [memory.id]);
     const before = (await db.query("SELECT to_jsonb(v) AS row FROM memory_versions v WHERE id = $1", [memory.id])).rows[0].row;
     const pending = migrations.slice(last + 1).map(({ version }) => version);
-    assert.deepEqual(pending, ["021_embedding_versions"]);
+    assert.deepEqual(pending, ["021_embedding_versions", "022_model_routing_and_security"]);
     assert.deepEqual(await migrate(db), pending);
     assert.deepEqual(await migrate(db), []);
     assert.equal(await schemaIsCurrent(db), true);
     assert.deepEqual((await db.query("SELECT to_jsonb(v) AS row FROM memory_versions v WHERE id = $1", [memory.id])).rows[0].row, before,
       "the existing vector is untouched and stays the active one");
     assert.equal((await db.query("SELECT count(*)::int AS n FROM embedding_activations")).rows[0].n, 0, "no activation is invented");
+    assert.deepEqual((await getAgent(db, principal, agent.id)).model_fallbacks, [], "existing agents get no fallback models");
     const legacy = { model: "legacy-model", embed: async (t: string[]) => t.map(() => [1, 0, 0]) };
     const found = await recall(db, principal, agent.id, "vector", { validAt: null, knownAt: null }, { embedder: legacy });
     assert.equal(found.mode, "hybrid");

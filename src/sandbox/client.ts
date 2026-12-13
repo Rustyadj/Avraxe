@@ -17,6 +17,7 @@ export interface SandboxSession {
   profile: string;
   network: SandboxNetwork;
   purpose?: "desktop";
+  egressScope?: string[];
   limits: { memoryMb: number; cpus: number; pids: number };
   createdAt: string;
   expiresAt: string;
@@ -146,6 +147,8 @@ export class SandboxClient {
   openSession(request: {
     tenantId: string; agentId: string; workspace?: string; profile?: string; network?: SandboxNetwork;
     memoryMb?: number; cpus?: number; pids?: number; ttlSeconds?: number; reuse?: boolean; purpose?: "desktop";
+    /** Engagement scope bound into the egress credential (network "egress" only). */
+    egressScope?: string[];
   }) {
     return this.#call<SandboxSession>("POST", "/v1/sessions", request, 120_000);
   }

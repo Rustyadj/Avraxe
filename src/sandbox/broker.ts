@@ -3,7 +3,7 @@ import { appendFile, mkdir, readdir, readFile, unlink } from "node:fs/promises";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { posix } from "node:path";
 import { Docker, DockerError, ExecDeadline } from "./docker.ts";
-import { limitsFor, type Limits, type Network, type Policy } from "./policy.ts";
+import { encodeEgressScope, limitsFor, parseEgressScope, type Limits, type Network, type Policy } from "./policy.ts";
 import { tarSingleFile, untarFirstFile } from "./tar.ts";
 
 /**
@@ -38,6 +38,8 @@ interface Session {
   profile: string;
   network: Network;
   purpose?: "desktop";
+  /** Authorized engagement scope bound into the egress credential; absent for ordinary sessions. */
+  egressScope?: string[];
   memoryMb: number;
   cpus: number;
   pids: number;
@@ -171,6 +173,7 @@ export class Broker {
         id: l[`${LABEL}.session`]!, containerId: c.Id, tenantId: l[`${LABEL}.tenant`]!, agentId: l[`${LABEL}.agent`]!,
         workspace: l[`${LABEL}.workspace`]!, volume: l[`${LABEL}.volume`]!, profile: l[`${LABEL}.profile`]!,
         ...(l[`${LABEL}.purpose`] === "desktop" ? { purpose: "desktop" as const } : {}),
+        ...(l[`${LABEL}.egressScope`] ? { egressScope: JSON.parse(l[`${LABEL}.egressScope`]!) as string[] } : {}),
         network: (l[`${LABEL}.network`] as Network) ?? "none", memoryMb: limits.memoryMb ?? 0, cpus: limits.cpus ?? 0, pids: limits.pids ?? 0,
         createdAt: c.Created * 1000, expiresAt, lastUsedAt: now, busy: 0, overQuota: false, recovered: true,
       });
@@ -252,6 +255,11 @@ export class Broker {
       throw denied("Hermes workspace belongs to its model session");
     }
     if (network === "egress" && !(this.#c.egressVolume && this.#c.egressKey)) throw new HttpError(503, "EGRESS_UNAVAILABLE", "The egress proxy is not configured");
+    let egressScope: string[] | undefined;
+    if (body.egressScope !== undefined) {
+      if (network !== "egress") throw bad("egressScope requires network egress");
+      try { egressScope = parseEgressScope(body.egressScope); } catch (error) { throw bad((error as Error).message); }
+    }
     const memoryMb = int(body.memoryMb, "memoryMb", Math.min(512, limits.maxMemoryMb), 64, limits.maxMemoryMb);
     const cpus = num(body.cpus, "cpus", Math.min(1, limits.maxCpus), 0.1, limits.maxCpus);
     const pids = int(body.pids, "pids", Math.min(256, limits.maxPids), 16, limits.maxPids);
@@ -260,7 +268,7 @@ export class Broker {
     const mine = [...this.#sessions.values()].filter((s) => s.tenantId === tenantId);
     if (body.reuse === true) {
       const existing = mine.find((s) => s.agentId === agentId && s.workspace === workspace && s.profile === profile &&
-        s.network === network && s.purpose === purpose && s.expiresAt > Date.now());
+        s.network === network && s.purpose === purpose && JSON.stringify(s.egressScope) === JSON.stringify(egressScope) && s.expiresAt > Date.now());
       if (existing) {
         existing.lastUsedAt = Date.now();
         return this.#view(existing);
@@ -290,7 +298,7 @@ export class Broker {
     const env = ["HOME=/workspace", "LANG=C.UTF-8", `AVRAXE_SESSION=${id}`];
     const mounts: unknown[] = [{ Type: "volume", Source: volume, Target: "/workspace" }];
     if (network === "egress") {
-      const user = `${id}.${tenantId}`;
+      const user = egressScope ? `${id}.${tenantId}.${encodeEgressScope(egressScope)}` : `${id}.${tenantId}`;
       const proxy = `http://${user}:${egressPassword(this.#c.egressKey!, user)}@127.0.0.1:3128`;
       env.push(`HTTP_PROXY=${proxy}`, `HTTPS_PROXY=${proxy}`, `http_proxy=${proxy}`, `https_proxy=${proxy}`, "NO_PROXY=localhost,127.0.0.1");
       mounts.push({ Type: "volume", Source: this.#c.egressVolume, Target: "/run/egress", ReadOnly: true });
@@ -301,6 +309,7 @@ export class Broker {
       [`${LABEL}.network`]: network, [`${LABEL}.expires`]: String(Math.floor(expiresAt / 1000)),
       [`${LABEL}.limits`]: JSON.stringify({ memoryMb, cpus, pids }),
       ...(purpose ? { [`${LABEL}.purpose`]: purpose } : {}),
+      ...(egressScope ? { [`${LABEL}.egressScope`]: JSON.stringify(egressScope) } : {}),
     };
     const spec = {
       Image: image,
@@ -339,11 +348,12 @@ export class Broker {
       throw error;
     }
     const session: Session = {
-      id, containerId: created.Id, tenantId, agentId, workspace, volume, profile, network, purpose, memoryMb, cpus, pids,
+      id, containerId: created.Id, tenantId, agentId, workspace, volume, profile, network, purpose, egressScope, memoryMb, cpus, pids,
       createdAt: now, expiresAt, lastUsedAt: now, busy: 0, overQuota: false, recovered: false,
     };
     this.#sessions.set(id, session);
-    await this.audit({ event: "session.created", session: id, tenant: tenantId, agent: agentId, workspace, profile, network, memoryMb, cpus, pids, ttl });
+    await this.audit({ event: "session.created", session: id, tenant: tenantId, agent: agentId, workspace, profile, network, memoryMb, cpus, pids, ttl,
+      ...(egressScope ? { egressScope } : {}) });
     await this.#recoverProcesses(session, limits).catch((error) =>
       this.#log("process recovery failed", { session: id, error: String(error) }));
     return this.#view(session);
@@ -353,6 +363,7 @@ export class Broker {
     return {
       sessionId: s.id, tenantId: s.tenantId, agentId: s.agentId, workspace: s.workspace, profile: s.profile, network: s.network,
       ...(s.purpose ? { purpose: s.purpose } : {}),
+      ...(s.egressScope ? { egressScope: s.egressScope } : {}),
       limits: { memoryMb: s.memoryMb, cpus: s.cpus, pids: s.pids }, createdAt: new Date(s.createdAt).toISOString(),
       expiresAt: new Date(s.expiresAt).toISOString(), lastUsedAt: new Date(s.lastUsedAt).toISOString(),
       busy: s.busy > 0, overQuota: s.overQuota, recovered: s.recovered,
