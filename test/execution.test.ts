@@ -237,3 +237,33 @@ test("an explicit provider refusal does not become a successful task or get retr
     await new Promise<void>((resolve) => provider.close(() => resolve()));
   }
 });
+
+test("provider-reported token usage is recorded on the task; missing usage stays null", async () => {
+  const { createServer } = await import("node:http");
+  const { openAiCompatibleRuntime } = await import("../src/runtimes/openai-compatible.ts");
+  let report = true;
+  const provider = createServer((_req, res) => {
+    res.setHeader("content-type", "application/json");
+    res.end(JSON.stringify({ model: "fixture-1", choices: [{ finish_reason: "stop", message: { content: "ok" } }],
+      ...(report ? { usage: { prompt_tokens: 120, completion_tokens: 7, total_tokens: 127 } } : {}) }));
+  });
+  await new Promise<void>((done) => provider.listen(0, "127.0.0.1", done));
+  try {
+    const address = provider.address();
+    assert.ok(address && typeof address !== "string");
+    const registry = new RuntimeRegistry().register(openAiCompatibleRuntime({
+      url: `http://127.0.0.1:${address.port}/v1/chat/completions`, apiKey: "fixture", defaultModel: "fixture",
+    }));
+    const { principal, agent } = await setup();
+    const { task } = await enqueueChat(db, registry, principal, agent.id, { message: "count me" });
+    await runAll(registry);
+    const counted = (await db.query("SELECT status, input_tokens, output_tokens FROM tasks WHERE id = $1", [task.id])).rows[0];
+    assert.deepEqual(counted, { status: "succeeded", input_tokens: 120, output_tokens: 7 });
+    report = false;
+    const second = (await enqueueChat(db, registry, principal, agent.id, { message: "no usage" })).task;
+    await runAll(registry);
+    assert.deepEqual((await db.query("SELECT input_tokens, output_tokens FROM tasks WHERE id = $1", [second.id])).rows[0], { input_tokens: null, output_tokens: null });
+  } finally {
+    await new Promise<void>((resolve) => provider.close(() => resolve()));
+  }
+});

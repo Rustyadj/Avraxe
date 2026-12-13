@@ -1,9 +1,12 @@
+import type pg from "pg";
 import { createHash } from "node:crypto";
 import { getAgent } from "../agents/agents.ts";
 import type { Db } from "../db/pool.ts";
 import type { Principal } from "../identity/principals.ts";
 import { rankMemories, tokenize, type RankedMemory, type RankingFactor } from "../lib/knowledge/retrieval-ranking.ts";
 import { classifyTemporalIntent } from "../lib/knowledge/temporal-intent.ts";
+import { eventClauses, relativeWindow } from "../lib/knowledge/event-time.ts";
+import type { Reranker } from "./rerank.ts";
 import { text } from "../validate.ts";
 import { embedQuery, toVectorLiteral, type Embedder } from "./embeddings.ts";
 import { MEMORY_COLUMNS, type MemoryVersion, type TimePoint } from "./memory.ts";
@@ -24,6 +27,18 @@ export interface RecallOptions {
   trackAccess?: boolean;
   /** Use an approximate HNSW index when one exists for the embedding model (default true). */
   approximate?: boolean;
+  /**
+   * Relative-time windows and multi-event decomposition. Off by default: on full LongMemEval it
+   * did not improve temporal evidence recall beyond run-to-run noise (docs/PHASE9_RESULTS.md),
+   * because session dates are not event dates.
+   */
+  eventReasoning?: boolean;
+  /** Second-stage cross-encoder over the top fused candidates. */
+  reranker?: Reranker | null;
+  /** With eventReasoning, expand in-window evidence through the named entities it mentions (default true). */
+  entityExpansion?: boolean;
+  /** How many fused candidates the reranker scores (default 30). */
+  rerankDepth?: number;
 }
 
 export interface RecallResult {
@@ -33,6 +48,10 @@ export interface RecallResult {
   results: RankedMemory<RankableVersion>[];
   temporal: { mode: "current" | "as_of" | "historical"; validAt: Date | null; knownAt: Date | null };
   approximate?: boolean;
+  /** Why the reranker did not contribute, when one was configured. */
+  rerankUnavailable?: string | null;
+  /** The relative-time window applied, and event sub-queries merged, when any. */
+  events?: { window: { from: Date; to: Date; cue: string } | null; clauses: string[]; eventCandidates?: number };
 }
 
 type RankableVersion = MemoryVersion & {
@@ -123,7 +142,13 @@ export async function recall(
        SELECT string_agg(word, ' | ')::tsquery AS any_term,
          CASE WHEN count(*) >= 5 THEN
            string_agg('(' || word || ' & ' || next_word || ' & ' || third_word || ')', ' | ')::tsquery
-         END AS groups
+         END AS groups,
+         -- Minimum-should-match: any two distinct terms. A broad any-term match on common words can
+         -- touch a third of a large store and rank every row; two terms bound that by an order of magnitude.
+         CASE WHEN count(*) >= 3 THEN (
+           SELECT string_agg('(' || a.word || ' & ' || b.word || ')', ' | ')::tsquery
+             FROM (SELECT DISTINCT word FROM terms LIMIT 12) a JOIN (SELECT DISTINCT word FROM terms LIMIT 12) b ON a.word < b.word)
+         END AS pairs
        FROM terms
      ),
      focused AS MATERIALIZED (
@@ -132,16 +157,24 @@ export async function recall(
         WHERE ${visibleWhere} AND search_document @@ groups
         ORDER BY text_rank DESC, recorded_from DESC, id LIMIT ${CANDIDATES}
      ),
+     paired AS MATERIALIZED (
+       SELECT id, ts_rank(search_document, any_term, 32) AS text_rank
+         FROM memory_versions CROSS JOIN words
+        WHERE (SELECT count(*) FROM focused) < 20 AND words.pairs IS NOT NULL
+          AND ${visibleWhere} AND search_document @@ words.pairs
+        ORDER BY text_rank DESC, recorded_from DESC, id LIMIT ${CANDIDATES}
+     ),
      broad AS MATERIALIZED (
        SELECT id, ts_rank(search_document, any_term, 32) AS text_rank
          FROM memory_versions CROSS JOIN words
-        WHERE (SELECT count(*) FROM focused) < 20
+        WHERE (SELECT count(*) FROM focused) + (SELECT count(*) FROM paired) < 20
           AND ${visibleWhere} AND search_document @@ any_term
         ORDER BY text_rank DESC, recorded_from DESC, id LIMIT ${CANDIDATES}
      ),
      lexical AS (
-       SELECT * FROM broad UNION ALL SELECT * FROM focused
-       WHERE NOT EXISTS (SELECT 1 FROM broad WHERE broad.id = focused.id)
+       SELECT DISTINCT ON (id) id, text_rank FROM (
+         SELECT * FROM broad UNION ALL SELECT * FROM paired UNION ALL SELECT * FROM focused) tiers
+       ORDER BY id, text_rank DESC
      ),
      semantic AS MATERIALIZED (${semanticSql}),
      matches AS (
@@ -197,15 +230,71 @@ export async function recall(
     add(r.id, vectorRank, "vector_rank", semanticWeight, `rank ${vectorRank + 1}, cosine distance ${r.distance!.toFixed(3)}`);
   });
 
+  // A relative or named reference ("5 days ago", "last Saturday", "in March") names a window
+  // anchored at the question's instant. Memories whose extracted event time overlaps it are
+  // generated as candidates of their own, ranked by text and vector similarity within the
+  // window: most temporal misses never reach the unrestricted candidate lists, so a boost
+  // inside those lists cannot recover them. Event time, not valid time: a conversation's date
+  // is when something was said, not when it happened.
+  const window = options.eventReasoning !== true ? null : relativeWindow(q, validAt ?? at.knownAt ?? new Date());
+  let eventCandidates = 0;
+  if (window) {
+    const timedSql = `WITH terms AS (
+         SELECT quote_literal(lexeme) AS word FROM unnest(to_tsvector('english', $6)) LIMIT 40),
+       words AS MATERIALIZED (SELECT string_agg(word, ' | ')::tsquery AS any_term FROM terms),
+       timed AS (
+         SELECT version_id, max(confidence) AS event_confidence FROM memory_event_times
+          WHERE tenant_id = $1 AND event_from < $13 AND event_to > $12 GROUP BY version_id)
+       SELECT ${MEMORY_COLUMNS}, timed.event_confidence,
+              CASE WHEN words.any_term IS NOT NULL THEN ts_rank(search_document, words.any_term, 32) END AS text_rank,
+              CASE WHEN $7::vector IS NOT NULL AND embedding_model = $8 AND vector_dims(embedding) = $9 THEN embedding <=> $7::vector END AS distance
+         FROM memory_versions JOIN timed ON timed.version_id = memory_versions.id CROSS JOIN words
+        WHERE ${visibleWhere} AND $10::float8 IS NOT NULL
+        LIMIT 2000`;
+    const timed = (await db.query<RecallRow & { event_confidence: number }>(timedSql, [...params.slice(0, 6), vector, options.embedder?.model ?? null,
+      dimensions, options.maxVectorDistance ?? 0.35, options.kinds ?? null, window.from, window.to])).rows;
+    const byText = [...timed].filter((r) => r.text_rank).sort((a, b) => b.text_rank! - a.text_rank! || a.id.localeCompare(b.id));
+    const byVector = [...timed].filter((r) => r.distance !== null).sort((a, b) => a.distance! - b.distance! || a.id.localeCompare(b.id));
+    const within = new Map<string, number>();
+    byText.forEach((r, i) => within.set(r.id, (within.get(r.id) ?? 0) + 1 / (RRF_K + i + 1)));
+    byVector.forEach((r, i) => within.set(r.id, (within.get(r.id) ?? 0) + 1 / (RRF_K + i + 1)));
+    const confidence = new Map(timed.map((r) => [r.id, r.event_confidence]));
+    const ranked = [...within].map(([id, score]) => [id, score * (0.5 + 0.5 * confidence.get(id)!)] as const)
+      .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0])).slice(0, CANDIDATES);
+    for (const { text_rank: _t, distance: _d, event_confidence: _c, ...memory } of timed) if (!byId.has(memory.id)) byId.set(memory.id, rankable(memory));
+    ranked.forEach(([id], i) => add(id, i, "event_time", 1, `event time overlaps ${window.cue}`));
+    eventCandidates = ranked.length;
+  }
+
   const logicalIds = new Set<string>();
-  const results: RecallResult["results"] = [];
+  let results: RecallResult["results"] = [];
+  const depth = options.reranker ? Math.max(limit, options.rerankDepth ?? 30) : limit;
   for (const [id, { score, factors }] of [...fused].sort((a, b) => b[1].score - a[1].score || a[0].localeCompare(b[0]))) {
     const memory = byId.get(id)!;
     if (mode !== "historical" && logicalIds.has(memory.logical_id)) continue;
     logicalIds.add(memory.logical_id);
     results.push({ memory, score, factors });
-    if (results.length >= limit) break;
+    if (results.length >= depth) break;
   }
+  // The cross-encoder reads query and memory together, which first-stage ranking cannot.
+  // Fused rank stays as a small prior so the reranker reorders rather than replaces evidence.
+  let rerankUnavailable: string | null = null;
+  if (options.reranker && results.length > 1) {
+    try {
+      const scores = await options.reranker.score(q, results.map((r) => r.memory.content.slice(0, 4000)));
+      const order = scores.map((s, i) => ({ s, i })).sort((a, b) => b.s - a.s || a.i - b.i);
+      const rerankRank = new Map(order.map(({ i }, rank) => [i, rank]));
+      results = results.map((r, i) => {
+        const contribution = 2 / (RRF_K + rerankRank.get(i)! + 1) + 0.5 / (RRF_K + i + 1);
+        return { ...r, score: contribution, factors: [...r.factors, { name: "rerank", weight: 2, score: contribution,
+          detail: `rank ${rerankRank.get(i)! + 1}, ${options.reranker!.model} score ${scores[i]!.toFixed(3)}` }] };
+      }).sort((a, b) => b.score - a.score || a.memory.id.localeCompare(b.memory.id));
+    } catch (error) {
+      const status = error instanceof Error ? /\bHTTP [45]\d{2}\b/.exec(error.message)?.[0] : undefined;
+      rerankUnavailable = status ? `rerank failed (${status})` : "rerank failed";
+    }
+  }
+  results = results.slice(0, limit);
   if (options.trackAccess && results.length) {
     await db.query(
       `UPDATE memory_state SET access_count = access_count + 1, last_accessed_at = clock_timestamp()
@@ -213,7 +302,48 @@ export async function recall(
       [principal.tenantId, results.map((r) => r.memory.logical_id)],
     ).catch(() => undefined);
   }
-  return { mode: semantic.length ? "hybrid" : "lexical", vectorUnavailable, results: results.slice(0, limit), temporal, approximate: usedApproximate };
+  // A question relating several events needs evidence for each. Each event is retrieved on
+  // its own and the rankings are interleaved, so no event is crowded out of the top results.
+  const clauses = options.eventReasoning !== true ? [] : eventClauses(q).slice(0, 4);
+  let merged = results.slice(0, limit);
+  const sub = { ...options, eventReasoning: false, trackAccess: false };
+  const extra: { label: string; results: RecallResult["results"] }[] = [];
+  for (const clause of clauses) extra.push({ label: clause, results: (await recall(db, principal, agentId, clause, at, sub)).results });
+  // Entity-linked evidence expansion: an event found inside the window often depends on an earlier
+  // or later mention outside it ("which book did I finish a week ago" needs the session where the
+  // book was started). Named things in the leading in-window results seed one more lexical lookup each.
+  if (window && options.entityExpansion !== false) {
+    const seeds = results.filter((r) => r.factors.some((f) => f.name === "event_time")).slice(0, 3);
+    const entities = [...new Set(seeds.flatMap((r) => namedEntities(r.memory.content)))]
+      .filter((e) => !q.toLowerCase().includes(e.toLowerCase())).slice(0, 3);
+    for (const entity of entities) {
+      const found = (await recall(db, principal, agentId, entity, at, { ...sub, embedder: null, limit: 5 })).results
+        .filter((r) => r.memory.content.includes(entity));
+      if (found.length) extra.push({ label: `entity ${entity}`, results: found });
+    }
+  }
+  if (extra.length) {
+    const lists = [merged, ...extra.map((e) => e.results)];
+    const seen = new Set<string>();
+    merged = [];
+    for (let i = 0; merged.length < limit && lists.some((list) => i < list.length); i++) {
+      for (const [n, list] of lists.entries()) {
+        const entry = list[i];
+        if (!entry || seen.has(entry.memory.logical_id) || merged.length >= limit) continue;
+        seen.add(entry.memory.logical_id);
+        merged.push(n === 0 ? entry : { ...entry, factors: [...entry.factors, { name: "event_clause", weight: 1, score: 0, detail: extra[n - 1]!.label }] });
+      }
+    }
+  }
+  return { mode: semantic.length ? "hybrid" : "lexical", vectorUnavailable, results: merged, temporal, approximate: usedApproximate,
+    rerankUnavailable: options.reranker ? rerankUnavailable : undefined, events: { window, clauses, eventCandidates } };
+}
+
+/** Quoted titles and multi-word capitalised names, the strongest cross-session links in conversation text. */
+export function namedEntities(content: string): string[] {
+  const quoted = [...content.matchAll(/["\u201c']([A-Z][^"\u201d'\n]{2,60})["\u201d']/g)].map((m) => m[1]!.trim());
+  const names = [...content.matchAll(/(?<![.!?]\s|^)\b([A-Z][a-z]+(?:\s+(?:of|the|and|de|&)?\s*[A-Z][a-z]+)+)\b/gm)].map((m) => m[1]!.trim());
+  return [...new Set([...quoted, ...names])].filter((e) => e.split(/\s+/).length <= 8);
 }
 
 type RecallRow = MemoryVersion & { text_rank: number | null; distance: number | null };
@@ -262,13 +392,34 @@ async function vectorIndex(db: Queryable, model: string, dimensions: number): Pr
  * needed because the column holds vectors of several models and dimensions.
  * Runs CONCURRENTLY, so writes continue; call it from operations, not requests.
  */
-export async function ensureVectorIndex(db: Queryable, model: string, dimensions: number, options: { m?: number; efConstruction?: number } = {}) {
+export async function ensureVectorIndex(db: Queryable | pg.Pool, model: string, dimensions: number,
+  options: { m?: number; efConstruction?: number; maintenanceWorkMem?: string } = {}) {
   if (!Number.isSafeInteger(dimensions) || dimensions < 1 || dimensions > 2000) throw new Error("HNSW supports 1 to 2000 dimensions");
   const name = vectorIndexName(model, dimensions);
-  await db.query(
-    `CREATE INDEX CONCURRENTLY IF NOT EXISTS ${name} ON memory_versions
-       USING hnsw ((embedding::vector(${dimensions})) vector_cosine_ops) WITH (m = ${options.m ?? 16}, ef_construction = ${options.efConstruction ?? 64})
-       WHERE embedding_model = ${literal(model)} AND embedding IS NOT NULL`);
+  const memory = options.maintenanceWorkMem ?? "512MB";
+  if (!/^\d{1,5}(kB|MB|GB)$/.test(memory)) throw new Error("Invalid maintenance_work_mem");
+  // A build at production scale outlasts the pool's interactive statement timeout, so it runs on
+  // its own session with the timeout lifted. CONCURRENTLY cannot run inside a transaction block.
+  const client = "connect" in db && typeof db.connect === "function" ? await (db as pg.Pool).connect() : null;
+  const q: Queryable = client ?? db;
+  try {
+    await q.query(`SET statement_timeout = 0; SET maintenance_work_mem = '${memory}'`);
+    // A failed concurrent build leaves an INVALID index that IF NOT EXISTS would keep forever.
+    const invalid = (await q.query<{ ok: boolean }>(
+      "SELECT NOT i.indisvalid AS ok FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid WHERE c.relname = $1", [name])).rows[0]?.ok;
+    if (invalid) await q.query(`DROP INDEX CONCURRENTLY IF EXISTS ${name}`);
+    await q.query(
+      `CREATE INDEX CONCURRENTLY IF NOT EXISTS ${name} ON memory_versions
+         USING hnsw ((embedding::vector(${dimensions})) vector_cosine_ops) WITH (m = ${options.m ?? 16}, ef_construction = ${options.efConstruction ?? 64})
+         WHERE embedding_model = ${literal(model)} AND embedding IS NOT NULL`);
+  } finally {
+    if (client) {
+      await client.query("RESET statement_timeout; RESET maintenance_work_mem").catch(() => undefined);
+      client.release();
+    } else {
+      await q.query("RESET statement_timeout; RESET maintenance_work_mem").catch(() => undefined);
+    }
+  }
   indexCache.delete(name);
   return name;
 }

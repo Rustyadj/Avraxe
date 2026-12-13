@@ -1,0 +1,12 @@
+== RRF_K=20 CANDIDATES=80
+{"profile":"balanced","index":"hnsw","efSearch":200,"indexBuildMs":4250,"memories":25000,"semanticQueries":297,"recallAt5":0.61,"recallAt10":0.6631666666666667,"mrr":0.5160198412698411,"p50ms":44.284396000002744,"p95ms":70.13429100000212}
+{"profile":"semantic-first","index":"hnsw","efSearch":200,"indexBuildMs":4250,"memories":25000,"semanticQueries":297,"recallAt5":0.6083333333333333,"recallAt10":0.6666666666666666,"mrr":0.4987513227513227,"p50ms":38.506343000000925,"p95ms":57.688092000000324}
+== RRF_K=60 CANDIDATES=80
+{"profile":"balanced","index":"hnsw","efSearch":200,"indexBuildMs":3451,"memories":25000,"semanticQueries":297,"recallAt5":0.6022222222222222,"recallAt10":0.6605,"mrr":0.5069060846560847,"p50ms":40.8980530000008,"p95ms":66.59358900000007}
+{"profile":"semantic-first","index":"hnsw","efSearch":200,"indexBuildMs":3451,"memories":25000,"semanticQueries":297,"recallAt5":0.585,"recallAt10":0.6638333333333334,"mrr":0.496941798941799,"p50ms":40.94267300000138,"p95ms":67.354295000001}
+== RRF_K=20 CANDIDATES=120
+{"profile":"balanced","index":"hnsw","efSearch":200,"indexBuildMs":3260,"memories":25000,"semanticQueries":297,"recallAt5":0.6175,"recallAt10":0.6598333333333334,"mrr":0.5176878306878305,"p50ms":59.78219099999842,"p95ms":109.1244829999996}
+{"profile":"semantic-first","index":"hnsw","efSearch":200,"indexBuildMs":3260,"memories":25000,"semanticQueries":297,"recallAt5":0.6083333333333333,"recallAt10":0.6666666666666666,"mrr":0.4999179894179894,"p50ms":63.3787940000002,"p95ms":166.17443899999853}
+== RRF_K=40 CANDIDATES=120
+{"profile":"balanced","index":"hnsw","efSearch":200,"indexBuildMs":3287,"memories":25000,"semanticQueries":297,"recallAt5":0.6078888888888889,"recallAt10":0.6531666666666667,"mrr":0.5070767195767195,"p50ms":51.67848099999901,"p95ms":85.60995799999728}
+{"profile":"semantic-first","index":"hnsw","efSearch":200,"indexBuildMs":3287,"memories":25000,"semanticQueries":297,"recallAt5":0.5916666666666667,"recallAt10":0.6606666666666667,"mrr":0.4943822751322751,"p50ms":48.099459000000934,"p95ms":78.61568099999931}

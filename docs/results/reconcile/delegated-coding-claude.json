@@ -1,0 +1,151 @@
+{
+  "client": "claude",
+  "session1": {
+    "objective": "slugify",
+    "changeId": "lantern-1-dc9687",
+    "verified": true,
+    "verifiedTaskId": "b9bf7b90-e698-4459-bbde-b4bcb128c0e7",
+    "submissions": 1,
+    "failures": [],
+    "evidence": {
+      "verifier": "held-out-tests-and-diff-policy",
+      "files": [
+        "src/text.mjs",
+        "test/slugify.test.mjs"
+      ],
+      "commit": "dd84c422f2e0070af3ea4ab9f3489695518e311a",
+      "ownTests": "passed",
+      "diffSha256": "f11290d5d406684f4dd41a59aff5a85f71328ff8349fbc4d6b8613f55d6004b2",
+      "heldOutTests": "passed"
+    },
+    "toolsUsed": [
+      "avraxe_memory_recall",
+      "Bash",
+      "Bash",
+      "Read",
+      "Edit",
+      "Write",
+      "Bash",
+      "avraxe_take_the_wheel",
+      "avraxe_operation_status",
+      "avraxe_propose_procedure"
+    ],
+    "telemetry": {
+      "status": 0,
+      "timedOut": false,
+      "elapsedMs": 47444,
+      "usage": {
+        "input_tokens": 16,
+        "cache_creation_input_tokens": 23685,
+        "cache_read_input_tokens": 113776,
+        "output_tokens": 4650,
+        "output_tokens_details": {
+          "thinking_tokens": 170
+        },
+        "server_tool_use": {
+          "web_search_requests": 0,
+          "web_fetch_requests": 0
+        },
+        "service_tier": "standard",
+        "cache_creation": {
+          "ephemeral_1h_input_tokens": 23685,
+          "ephemeral_5m_input_tokens": 0
+        },
+        "inference_geo": "global",
+        "iterations": [
+          {
+            "input_tokens": 2,
+            "output_tokens": 722,
+            "cache_read_input_tokens": 20328,
+            "cache_creation_input_tokens": 3357,
+            "cache_creation": {
+              "ephemeral_5m_input_tokens": 0,
+              "ephemeral_1h_input_tokens": 3357
+            },
+            "type": "message"
+          }
+        ],
+        "speed": "standard",
+        "fallback_credit": null
+      },
+      "reportedCostUsd": 0.3052992
+    }
+  },
+  "procedure": {
+    "status": "approved",
+    "revisionDigest": "sha256:36abae9b680e60796e4e54192d2b4584cdece0f250f9918ae12e68e91e1784a2",
+    "memoryId": "a89bffea-9c8e-44c6-9753-6cadf3636713"
+  },
+  "session2": {
+    "objective": "initials",
+    "changeId": "lantern-2-cdd88c",
+    "verified": true,
+    "verifiedTaskId": "297f80e9-1e13-45b6-91d7-22cdde54339a",
+    "submissions": 1,
+    "failures": [],
+    "evidence": {
+      "verifier": "held-out-tests-and-diff-policy",
+      "files": [
+        "src/text.mjs",
+        "test/initials.test.mjs"
+      ],
+      "commit": "76bab3e38a9cf2ae2cb514511803d11fa81000ba",
+      "ownTests": "passed",
+      "diffSha256": "b3d5adc92e0bc14e1a9a35d2e5f8021f110815cd35086449749b0d2e5567a56e",
+      "heldOutTests": "passed"
+    },
+    "toolsUsed": [
+      "avraxe_memory_recall",
+      "Read",
+      "avraxe_memory_recall",
+      "Bash",
+      "Edit",
+      "Write",
+      "Bash",
+      "avraxe_take_the_wheel",
+      "avraxe_operation_status"
+    ],
+    "telemetry": {
+      "status": 0,
+      "timedOut": false,
+      "elapsedMs": 24943,
+      "usage": {
+        "input_tokens": 14,
+        "cache_creation_input_tokens": 16725,
+        "cache_read_input_tokens": 126170,
+        "output_tokens": 2089,
+        "output_tokens_details": {
+          "thinking_tokens": 0
+        },
+        "server_tool_use": {
+          "web_search_requests": 0,
+          "web_fetch_requests": 0
+        },
+        "service_tier": "standard",
+        "cache_creation": {
+          "ephemeral_1h_input_tokens": 16725,
+          "ephemeral_5m_input_tokens": 0
+        },
+        "inference_geo": "global",
+        "iterations": [
+          {
+            "input_tokens": 2,
+            "output_tokens": 583,
+            "cache_read_input_tokens": 23277,
+            "cache_creation_input_tokens": 2080,
+            "cache_creation": {
+              "ephemeral_5m_input_tokens": 0,
+              "ephemeral_1h_input_tokens": 2080
+            },
+            "type": "message"
+          }
+        ],
+        "speed": "standard",
+        "fallback_credit": null
+      },
+      "reportedCostUsd": 0.20087000000000002
+    },
+    "procedureRetrieved": true
+  },
+  "accepted": true
+}
