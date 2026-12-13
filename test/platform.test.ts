@@ -7,7 +7,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { once } from "node:events";
 import { createHash, generateKeyPairSync, sign } from "node:crypto";
 import type { Db } from "../src/db/pool.ts";
-import { createAgent } from "../src/agents/agents.ts";
+import { configureAgent, createAgent } from "../src/agents/agents.ts";
 import { createPrincipal } from "../src/identity/principals.ts";
 import { RuntimeRegistry } from "../src/runtimes/runtime.ts";
 import { createApp } from "../src/http/app.ts";
@@ -23,8 +23,8 @@ let drop: () => Promise<void>;
 before(async () => ({ db, drop } = await testDatabase()));
 after(async () => drop());
 
-async function fixture(workstations?: WorkstationProvider, telnyx?: ReturnType<typeof telnyxFromEnv>) {
-  const app = createApp({ db, registry: new RuntimeRegistry(), workstations, telnyx, embedder: null, vectorMaxDistance: .35, chatWaitMs: 100, log() {} });
+async function fixture(workstations?: WorkstationProvider, telnyx?: ReturnType<typeof telnyxFromEnv>, voice?: import("../src/communications/voice.ts").VoiceProvider) {
+  const app = createApp({ db, registry: new RuntimeRegistry(), workstations, telnyx, voice, embedder: null, vectorMaxDistance: .35, chatWaitMs: 100, log() {} });
   app.listen(0, "127.0.0.1");
   await once(app, "listening");
   const address = app.address();
@@ -194,5 +194,42 @@ test("Telnyx verifies raw bytes, rejects stale signatures, deduplicates delivery
     assert.equal(status.events.length, 1);
     assert.equal(status.events[0].content, "Fixture SMS");
     assert.equal(status.outboundConfigured, false);
+  } finally { await server.close(); }
+});
+
+test("voice routes use agent preferences and only synthesize scoped completed replies", async () => {
+  const owner = await tenant(db), other = await tenant(db);
+  const agent = await createAgent(db, owner.principal, { name: "Voice fixture", role: "Operator" });
+  const sibling = await createAgent(db, owner.principal, { name: "Sibling voice fixture", role: "Operator" });
+  await configureAgent(db, owner.principal, agent.id, { communications: { channel: "voice", voice: "fixture" } });
+  const taskFor = async (id: string) => (await db.query<{ id: string }>(
+    `INSERT INTO tasks (tenant_id,agent_id,kind,status,input,output,idempotency_key,runtime,requested_model,requested_by,finished_at,at_most_once)
+     VALUES ($1,$2,'chat','succeeded','{}','{"answer":"Stored reply"}',gen_random_uuid()::text,'echo','echo',$3,now(),false) RETURNING id`,
+    [owner.principal.tenantId,id,owner.principal.principalId])).rows[0]!.id;
+  const server = await fixture(undefined, undefined, {
+    async transcribe(audio, mime) {
+      assert.equal(mime, "audio/webm");
+      assert.equal(audio.toString(), "fixture");
+      return "Transcript";
+    },
+    async speak(reply, voice) {
+      assert.equal(reply, "Stored reply");
+      assert.equal(voice, "fixture");
+      return Buffer.from("fixture mp3");
+    },
+  });
+  const path = "agents/" + agent.id + "/voice/";
+  try {
+    const audio = await fetch(server.origin + "/api/" + path + "transcribe", {
+      method: "POST", headers: { authorization: "Bearer " + owner.token, "content-type": "audio/webm" }, body: "fixture",
+    });
+    assert.deepEqual(await audio.json(), { text: "Transcript" });
+    const taskId = await taskFor(agent.id);
+    assert.equal((await server.call(path + "speech", other.token, "POST", { taskId })).status, 404);
+    assert.equal((await server.call(path + "speech", owner.token, "POST", { taskId: await taskFor(sibling.id) })).status, 404);
+    const spoken = await server.call(path + "speech", owner.token, "POST", { taskId });
+    assert.equal(spoken.status, 200);
+    assert.equal(spoken.headers.get("content-type"), "audio/mpeg");
+    assert.equal(await spoken.text(), "fixture mp3");
   } finally { await server.close(); }
 });

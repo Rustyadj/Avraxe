@@ -47,13 +47,16 @@ x-app: &app
     AVRAXE_HERMES_AGENT_GRANTS: ${AVRAXE_HERMES_AGENT_GRANTS:-}
     AVRAXE_TELNYX_ROUTES: ${AVRAXE_TELNYX_ROUTES:-}
     AVRAXE_TELNYX_PUBLIC_KEY: ${AVRAXE_TELNYX_PUBLIC_KEY:-}
+    AVRAXE_VOICE_TRANSCRIPTION_MODEL: ${AVRAXE_VOICE_TRANSCRIPTION_MODEL:-}
+    AVRAXE_VOICE_SYNTHESIS_MODEL: ${AVRAXE_VOICE_SYNTHESIS_MODEL:-}
+    AVRAXE_VOICE_KEY_FILE: /run/secrets/voice_key
     AVRAXE_TELNYX_API_KEY_FILE: /run/secrets/telnyx_key
     AVRAXE_HERMES_MODEL: ${AVRAXE_HERMES_MODEL:-}
     # workspace.file.verify grants (docs/PHASE4_RESULTS.md); empty disables the capability.
     AVRAXE_WORKSPACE_READ_GRANTS: ${AVRAXE_WORKSPACE_READ_GRANTS:-}
     # http.health targets (docs/OPERATOR_KERNEL.md); empty disables the capability.
     AVRAXE_HEALTH_TARGETS: ${AVRAXE_HEALTH_TARGETS:-}
-  secrets: [database_url, model_key, embedding_key, sandbox_token, telnyx_key]
+  secrets: [database_url, model_key, embedding_key, sandbox_token, telnyx_key, voice_key]
   volumes:
     - ./config:/etc/avraxe:ro
     - ./secrets/providers:/run/secrets/providers:ro
@@ -304,6 +307,7 @@ secrets:
   database_url: { file: ./secrets/database_url }
   model_key: { file: ./secrets/model_key }
   embedding_key: { file: ./secrets/embedding_key }
+  voice_key: { file: ./secrets/voice_key }
   telnyx_key: { file: ./secrets/telnyx_key }
   sandbox_token: { file: ./secrets/sandbox_token }
   egress_key: { file: ./secrets/egress_key }

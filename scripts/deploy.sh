@@ -108,11 +108,11 @@ gen() { [[ -s "secrets/$1" ]] || { openssl rand -hex 32 > "secrets/$1"; log "gen
 gen postgres_password; gen sandbox_token; gen egress_key
 printf 'postgresql://avraxe:%s@postgres:5432/avraxe' "$(cat secrets/postgres_password)" > secrets/.database_url.tmp
 mv secrets/.database_url.tmp secrets/database_url
-for optional in model_key embedding_key telnyx_key; do [[ -e "secrets/$optional" ]] || : > "secrets/$optional"; done
+for optional in model_key embedding_key telnyx_key voice_key; do [[ -e "secrets/$optional" ]] || : > "secrets/$optional"; done
 # postgres_password is read by the postgres entrypoint and the backup service, both as root.
 chown 0:0 secrets/postgres_password
 # Everything else is read by Avraxe processes as APP_UID; tool credentials only by the broker.
-chown "$APP_UID:$APP_GID" secrets/database_url secrets/model_key secrets/embedding_key secrets/telnyx_key secrets/sandbox_token secrets/egress_key
+chown "$APP_UID:$APP_GID" secrets/database_url secrets/model_key secrets/embedding_key secrets/telnyx_key secrets/voice_key secrets/sandbox_token secrets/egress_key
 find secrets -maxdepth 1 -type f -exec chmod 0400 {} +
 chown -R "$APP_UID:$APP_GID" secrets/tools && chmod 0500 secrets/tools
 find secrets/tools -type f -exec chmod 0400 {} +

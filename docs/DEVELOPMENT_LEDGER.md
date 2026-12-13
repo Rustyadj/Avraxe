@@ -117,3 +117,30 @@ genuinely blocked. Update it with every release. Newest entries first.
 - **Benchmarks**: see `docs/results/embeddings/` and the section below.
 - **Resources**: Kali image ~630 MB (built only on request); TEI image ~940 MB and model
   ~130 MB (only when enabled); TEI uses ~280 MB RAM and ≤1 CPU.
+
+### Voice transport continuation
+
+Production inspection confirmed `d1a6e2f` on both ready replicas, migrations
+021–022, and an active native operator. Main includes the documentation merge
+`0a1e445`. The healthy BGE-small server used 264.7 MiB with a one-CPU limit.
+The application reports semantic-first retrieval. The retained BEIR benchmark
+reports 52.97% lexical Recall@10 and 62.33% BGE semantic-first Recall@10 at 250k,
+with 234 ms p95 for the latter. These are benchmark measurements.
+
+| Capability | Classification | Evidence or dependency |
+|---|---|---|
+| Speech transcription and synthesis | Implemented and tested, awaiting configuration | Agent-scoped HTTP endpoints and mocked provider acceptance |
+| WebRTC, streaming conversation, and telephone call media | Not implemented | Separate media transport work remains |
+| Telephone number assignment and SMS | Partially implemented | Existing signed event routing and SMS adapter require valid Telnyx credentials and public ingress |
+| Provider catalog and fallback | Operational in production for configured runtimes | Owner-managed encrypted provider credentials and full provider health coverage remain implementation work |
+| Shared CSP stores and remote Git automation | Partially implemented | Reference CSP file-store exchange and reviewed Git import/export are available |
+| Hardware-accelerated VM workstations | Blocked by external infrastructure | VPS lacks KVM |
+| Isolated security workspace | Operational in production for scoped use | Kali image present. This release leaves security assessment automation and Sentinel operations outside its changes |
+
+Enable speech with an OpenAI credential in `secrets/voice_key` and explicitly
+selected `AVRAXE_VOICE_TRANSCRIPTION_MODEL` and `AVRAXE_VOICE_SYNTHESIS_MODEL`.
+Set the agent's communication channel to `voice` and assign a supported synthesis
+voice. POST supported audio to `/api/agents/AGENT_UUID/voice/transcribe`. Submit
+the transcript to the existing chat endpoint with the desired thread key.
+POST the completed chat task ID to `/api/agents/AGENT_UUID/voice/speech`
+to obtain MP3. Audio bytes are bounded and processed in memory.
