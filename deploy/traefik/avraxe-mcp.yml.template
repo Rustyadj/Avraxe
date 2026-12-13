@@ -8,7 +8,7 @@ http:
       entryPoints: [__TRAEFIK_ENTRYPOINT__]
       tls:
         certResolver: __TRAEFIK_CERT_RESOLVER__
-      middlewares: [avraxe-headers, avraxe-ratelimit, avraxe-inflight, avraxe-body, avraxe-retry]
+      middlewares: [avraxe-headers, avraxe-ratelimit, avraxe-inflight, avraxe-retry]
       service: avraxe
 
   middlewares:
@@ -28,9 +28,8 @@ http:
     avraxe-inflight:
       inFlightReq:
         amount: 20
-    avraxe-body:
-      buffering:
-        maxRequestBodyBytes: 65536
+    # No buffering middleware: it turns the MCP 202 (empty chunked) reply into a 500.
+    # The application rejects bodies over its MAX_BODY with 413.
     # Only connection failures are retried (a replica being replaced); tool calls are idempotent.
     avraxe-retry:
       retry:

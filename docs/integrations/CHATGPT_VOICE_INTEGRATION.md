@@ -32,7 +32,7 @@ plugin cannot change ChatGPT's speaking voice per agent. The relay says which ag
 iPhone ChatGPT (GPT-Live) ──plugin──▶ ChatGPT Site "avraxe-os-voice-relay"   (holds the gateway token as a Site secret)
                                          │ HTTPS POST /mcp, Authorization: Bearer <gateway token>
                                          ▼
-                 Traefik  avraxe.srv1427612.hstgr.cloud   (only POST /mcp routed; TLS, rate limit, 64 KB body cap)
+                 Traefik  avraxe.srv1427612.hstgr.cloud   (only POST /mcp routed; TLS, rate limit)
                                          ▼
           Avraxe API replicas :3100/:3101  /mcp  (src/integrations/voice-gateway.ts, stateless Streamable HTTP)
             authenticate → tenant-wide principal check → per-principal rate limit → strict argument validation
@@ -91,7 +91,7 @@ deliberately not a tool).
 - **Authorization**: viewer, agent-bound and unknown tokens get 401. Admin tools need the owner role.
   Tenant isolation comes from the kernel's existing tenant-scoped queries.
 - **Abuse limits**: Traefik 5 req/s (burst 30) and 20 in flight; gateway 90 calls/min and 30 writes/min per
-  principal; bridge concurrency 2 per runtime; request bodies ≤64 KB.
+  principal; bridge concurrency 2 per runtime; oversized request bodies get 413 from the application.
 - **Replay and duplicates**: every write has an idempotency key; identical chat within 10 minutes returns the
   existing task unless `repeat: true`.
 - **Audit**: `voice_audit` records principal, tool, a digest of the arguments, outcome, error code and latency.
