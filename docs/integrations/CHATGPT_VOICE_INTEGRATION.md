@@ -114,7 +114,7 @@ cat > /etc/avraxe-native-bridge.env <<'ENV'                              # once
 AVRAXE_NATIVE_BRIDGE_HOST=172.16.4.1
 AVRAXE_NATIVE_BRIDGE_PORT=8790
 AVRAXE_NATIVE_BRIDGE_PROGRAMS=claude,codex
-AVRAXE_NATIVE_BRIDGE_HERMES=[{"name":"nathan2","url":"http://127.0.0.1:8643/v1/chat/completions","envFile":"/docker/hermes-nathan2/.env"}]
+AVRAXE_NATIVE_BRIDGE_HERMES=[{"name":"nathan2","url":"http://127.0.0.1:8643/v1/chat/completions","envFile":"/docker/hermes-nathan2/data/.env"}]
 ENV
 systemctl daemon-reload && systemctl enable --now avraxe-native-bridge
 AVRAXE_DOMAIN=avraxe.srv1427612.hstgr.cloud AVRAXE_ROUTE_SCOPE=mcp scripts/deploy.sh

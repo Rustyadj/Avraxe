@@ -135,7 +135,14 @@ function parseCodex(stdout: string) {
   }
   const messages = events.filter((e) => e.type === "item.completed" && e.item?.type === "agent_message" && typeof e.item.text === "string");
   const answer = messages.at(-1)?.item.text as string | undefined;
-  if (!answer?.trim()) throw new BridgeFailure(503, "Codex did not complete");
+  if (!answer?.trim()) {
+    const failure = events.findLast((e) => e.type === "turn.failed")?.error?.message;
+    // A model the account cannot use will not start working on retry.
+    if (typeof failure === "string" && /not supported|does not exist|unknown model|invalid model/i.test(failure)) {
+      throw new BridgeFailure(400, `Codex refused the request: ${failure.slice(0, 200)}`);
+    }
+    throw new BridgeFailure(503, typeof failure === "string" ? `Codex did not complete: ${failure.slice(0, 200)}` : "Codex did not complete");
+  }
   const usage = events.findLast((e) => e.type === "turn.completed")?.usage ?? {};
   return { text: answer, model: null, usage: { prompt_tokens: Number(usage.input_tokens) || 0, completion_tokens: Number(usage.output_tokens) || 0 } };
 }
