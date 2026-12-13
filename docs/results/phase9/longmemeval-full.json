@@ -1,0 +1,102 @@
+{
+  "dataset": "LongMemEval-S, answerable cases in published order",
+  "perTypeLimit": null,
+  "candidatePassages": 80,
+  "casesPerType": {
+    "single-session-user": 64,
+    "multi-session": 121,
+    "single-session-preference": 30,
+    "temporal-reasoning": 127,
+    "knowledge-update": 72,
+    "single-session-assistant": 56
+  },
+  "cases": 470,
+  "documents": 140640,
+  "model": "minishlab/potion-base-8M",
+  "results": [
+    {
+      "profile": "lexical:baseline",
+      "recallAt10": 0.8933333333333333,
+      "mrr": 0.8491354272205336,
+      "p95ms": 60.22992899999372,
+      "perTypeRecallAt10": {
+        "single-session-user": 1,
+        "multi-session": 0.9289256198347107,
+        "single-session-preference": 0.9,
+        "temporal-reasoning": 0.7044619422572178,
+        "knowledge-update": 0.9861111111111112,
+        "single-session-assistant": 1
+      }
+    },
+    {
+      "profile": "lexical",
+      "recallAt10": 0.8925886524822695,
+      "mrr": 0.8560950692333671,
+      "p95ms": 70.6724089999916,
+      "perTypeRecallAt10": {
+        "single-session-user": 1,
+        "multi-session": 0.9289256198347107,
+        "single-session-preference": 0.9,
+        "temporal-reasoning": 0.7017060367454069,
+        "knowledge-update": 0.9861111111111112,
+        "single-session-assistant": 1
+      }
+    },
+    {
+      "profile": "balanced:baseline",
+      "recallAt10": 0.9080141843971632,
+      "mrr": 0.8639623438027693,
+      "p95ms": 67.591121999998,
+      "perTypeRecallAt10": {
+        "single-session-user": 1,
+        "multi-session": 0.965289256198347,
+        "single-session-preference": 0.9333333333333333,
+        "temporal-reasoning": 0.7162729658792651,
+        "knowledge-update": 0.9861111111111112,
+        "single-session-assistant": 1
+      }
+    },
+    {
+      "profile": "balanced",
+      "recallAt10": 0.9101418439716313,
+      "mrr": 0.8674172576832151,
+      "p95ms": 81.00147899999865,
+      "perTypeRecallAt10": {
+        "single-session-user": 1,
+        "multi-session": 0.965289256198347,
+        "single-session-preference": 0.9333333333333333,
+        "temporal-reasoning": 0.7241469816272966,
+        "knowledge-update": 0.9861111111111112,
+        "single-session-assistant": 1
+      }
+    },
+    {
+      "profile": "dense:baseline",
+      "recallAt10": 0.900177304964539,
+      "mrr": 0.812321850726106,
+      "p95ms": 15.897236999997403,
+      "perTypeRecallAt10": {
+        "single-session-user": 0.96875,
+        "multi-session": 0.9724517906336088,
+        "single-session-preference": 0.8666666666666667,
+        "temporal-reasoning": 0.7198162729658792,
+        "knowledge-update": 0.9722222222222222,
+        "single-session-assistant": 1
+      }
+    },
+    {
+      "profile": "dense",
+      "recallAt10": 0.8990425531914893,
+      "mrr": 0.8204483282674774,
+      "p95ms": 22.78705600000103,
+      "perTypeRecallAt10": {
+        "single-session-user": 0.96875,
+        "multi-session": 0.9724517906336088,
+        "single-session-preference": 0.8666666666666667,
+        "temporal-reasoning": 0.7156167979002624,
+        "knowledge-update": 0.9722222222222222,
+        "single-session-assistant": 1
+      }
+    }
+  ]
+}

@@ -39,7 +39,7 @@ Design: [COGNITIVE_MEMORY.md](COGNITIVE_MEMORY.md). Measurements: [PHASE9_RESULT
 | 5 | Portable agent memory interfaces | VERIFIED WORKING | `avraxe-memory-v1` export. Import re-enters records as external claims through ingestion |
 | 6 | MCP-based knowledge access | VERIFIED WORKING | `avraxe operator-mcp`: recall, awareness, ingest, archive, provenance, propose_procedure. Real stdio client test |
 | 7 | AGENTS.md interoperability | PARTIAL | Export (redacted) is verified. AGENTS.md import is not built |
-| 8 | Governed cross-runtime knowledge sharing | PARTIAL | Shown with real stdio MCP sessions on one agent identity, plus org-scope memory. No live Claude Code, Codex or Hermes model turn used the new tools in this phase |
+| 8 | Governed cross-runtime knowledge sharing | VERIFIED WORKING (Claude Code, Codex) | Live authenticated runs in both directions. One client records through MCP, the other recalls a marker it never saw, and the database checks principals and authority. Hermes not exercised |
 | 9 | Provenance-aware memory erasure | VERIFIED WORKING | See above |
 
 ## ADAPT
@@ -66,11 +66,12 @@ Design: [COGNITIVE_MEMORY.md](COGNITIVE_MEMORY.md). Measurements: [PHASE9_RESULT
 | Requirement | Status | Evidence |
 |---|---|---|
 | Awareness projection survives crashes, restarts, context resets, provider changes, handoffs | VERIFIED WORKING | Rebuilt from the durable log. Deterministic reconstruction test. Not described as consciousness |
-| ≥90% Recall@10 at 250k (BEIR SciFact) | MISSING | See PHASE9_RESULTS: HNSW does not raise the recall ceiling set by the embedding model |
-| <500 ms p95 at 250k | See PHASE9_RESULTS | HNSW with iterative scan, matched against exact search |
-| Temporal retrieval (71.63% baseline) | See PHASE9_RESULTS | Event-time windows and event decomposition |
+| ≥90% Recall@10 at 250k (BEIR SciFact) | MISSING | Best measured: 56.33% at 250k (HNSW) and 73.69% at 25k with cross-encoder rerank. HNSW matches exact search, so the ceiling is the embedding model and first-stage ranking |
+| <500 ms p95 at 250k | PARTIAL | HNSW: balanced 528 ms and semantic-first 599 ms (exact: 2,524 and 3,978 ms). Dense 40 ms. The remaining tail is the lexical stage (621 ms alone) |
+| Temporal retrieval (71.63% baseline) | MISSING | Reproduced at 71.63%. Window boost, event decomposition and windowed candidates gave no gain beyond noise. Cause measured: session dates are not event dates, and 71 of 84 misses never reach the candidate pool. Next step: ingestion-time event dating |
+| No tenant or temporal regressions | VERIFIED WORKING | Scoping tests on the HNSW path. Bitemporal tests unchanged. LongMemEval non-temporal types unchanged |
 | Answer correctness measured separately | MISSING | Needs a model judge and spending approval |
-| Hermes, Claude Code, Codex unified (identity, sessions, auth, shared memory, objectives, streaming, cancellation, usage, artifacts, recovery, verification) | PARTIAL | Identity, auth, shared memory, objectives, cancellation, recovery and verification exist. Usage accounting was added for model calls. Hermes planning is #16/#21 (Codex). A delegated coding task with independent semantic verification has not been shown |
+| Hermes, Claude Code, Codex unified (identity, sessions, auth, shared memory, objectives, streaming, cancellation, usage, artifacts, recovery, verification) | PARTIAL | Claude Code and Codex share governed memory live under one agent identity (verified). Identity, auth, objectives, cancellation, recovery and verification exist. Token usage is now recorded for model calls. Hermes planning is Codex's #16/#21 work. A delegated coding task with independent semantic verification has not been shown |
 
 ## P1
 

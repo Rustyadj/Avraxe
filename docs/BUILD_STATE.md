@@ -349,3 +349,13 @@ reserved by Codex's draft #16; migrations apply by version, so order of merge do
 - `npm test` passed 88 tests on disposable PostgreSQL 16 with pgvector. The recovery evaluation investigated three routes, recovered with the third, verified independent proof, consolidated one private procedural memory, and took one attempt in the following matching run. It also checked credential revocation, explicit provider refusals, verified partial completion, and cross-tenant access.
 - The live `scripts/evaluate-native-mcp.ts --objective-handoff codex claude` fixture moved from `MEMORY_NOT_FOUND` to `VERIFIED_COMPLETE` in revision two. The independent verifier was `authoritative-version-read`, and the procedure was persisted.
 - Hermes Agent 0.19.0 connected through its real stdio transport and discovered the recovery tools in the shipped agents image. The authenticated reporting path was exercised against the Avraxe HTTP API with a disposable Hermes-scoped agent token. A credentialed Hermes model turn was outside this verification.
+
+## Phase 9: cognitive memory engine (2026-12-13)
+
+Branch `claude/phase9-cognitive-engine` on `ebc371b`. Migration **016** (`016_cognitive_memory.sql`; 015 is #21). Design: [COGNITIVE_MEMORY.md](COGNITIVE_MEMORY.md). Status matrix: [AVRAXE-MASTER-IMPLEMENTATION.md](AVRAXE-MASTER-IMPLEMENTATION.md). Measurements: [PHASE9_RESULTS.md](PHASE9_RESULTS.md). Audit: [audits/AVRAXE-PHASE9-AUDIT.md](audits/AVRAXE-PHASE9-AUDIT.md).
+
+- `npm test`: 105/105 (88 main + 17 new). `npm run typecheck` is clean.
+- Live: Claude Code ↔ Codex governed memory sharing verified in both directions (`scripts/evaluate-cross-runtime-memory.ts`).
+- BEIR at 250k with HNSW: balanced 54.75% / 528 ms p95 (exact 2,524 ms), semantic-first 56.33% / 599 ms. Neither the 90% recall target nor the 500 ms target is met.
+- LongMemEval full: temporal 71.63% reproduced. Three temporal approaches gave no gain, so event reasoning is off by default.
+- Not deployed. The production deployment is unchanged by this branch.
