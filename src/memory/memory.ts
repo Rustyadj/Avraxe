@@ -7,8 +7,12 @@ import type { Principal } from "../identity/principals.ts";
 import { requirePermission } from "../identity/principals.ts";
 import { getAgent } from "../agents/agents.ts";
 import { instant, object, optionalText, text } from "../validate.ts";
+import { assertNotErased, ensureState, trustOfRole } from "../cognition/store.ts";
 
-const KINDS = ["episodic", "semantic", "procedural", "working"] as const;
+/** Epistemic statuses a client may assert. Verified facts come only from verified executions. */
+const CLIENT_EPISTEMIC = ["observation", "claim", "belief", "hypothesis", "experience", "instruction"];
+
+const KINDS = ["episodic", "semantic", "procedural", "working", "preference", "failure"] as const;
 type MemoryKind = typeof KINDS[number];
 type MemoryScope = "agent" | "organization";
 
@@ -89,8 +93,15 @@ export async function observe(
     ? "relation:" + createHash("sha256").update(JSON.stringify([subject, predicate])).digest("hex")
     : suppliedFactKey;
   const requestKey = optionalText(body.idempotencyKey, "idempotencyKey", 200);
+  const originTrust = trustOfRole(principal.role, Boolean(principal.agentId));
+  const epistemic = body.epistemic === undefined ? (experienceId ? "experience" : "observation") : body.epistemic;
+  if (typeof epistemic !== "string" || !CLIENT_EPISTEMIC.includes(epistemic)) throw badRequest("Invalid epistemic status");
+  if (epistemic === "instruction" && originTrust !== "owner") throw forbidden();
+  const projectKey = optionalText(body.projectKey, "projectKey", 200);
+  if (projectKey !== null && !/^[a-z0-9][a-z0-9._/:-]{0,199}$/.test(projectKey)) throw badRequest("Invalid projectKey");
   const fingerprint = createHash("sha256").update(JSON.stringify([
     content, source, validFrom, validTo, kind, scope, confidence, importance, factKey, target, experienceId,
+    ...(epistemic !== "observation" && epistemic !== "experience" ? [epistemic] : []), ...(projectKey ? [projectKey] : []),
   ])).digest("hex");
   const { tenantId, principalId } = principal;
 
@@ -114,6 +125,7 @@ export async function observe(
       }
     }
 
+    await assertNotErased(tx, tenantId, content, factKey);
     const namespace = scope === "organization" ? tenantId : agentId;
     if (factKey) await lockMemoryKey(tx, ["fact", tenantId, namespace, factKey]);
     const stamp = (await tx.query<{ stamp: Date }>(`SELECT ${NOW_MS} AS stamp`)).rows[0]!.stamp;
@@ -150,11 +162,14 @@ export async function observe(
       const id = crypto.randomUUID();
       row = (await tx.query<MemoryVersion>(
         `INSERT INTO memory_versions (id, logical_id, tenant_id, agent_id, content, source, reason, valid_from, valid_to,
-          recorded_from, recorded_by, kind, scope, confidence, importance, fact_key, relation_subject, relation_predicate, relation_object, experience_id)
-         VALUES ($1, $1, $2, $3, $4, $5, 'Observation', $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)
+          recorded_from, recorded_by, kind, scope, confidence, importance, fact_key, relation_subject, relation_predicate, relation_object, experience_id,
+          epistemic, origin_trust, project_key)
+         VALUES ($1, $1, $2, $3, $4, $5, 'Observation', $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21)
          RETURNING ${MEMORY_COLUMNS}`,
-        [id, tenantId, agentId, content, source, from, to, stamp, principalId, kind, scope, confidence, importance, factKey, subject, predicate, target, experienceId],
+        [id, tenantId, agentId, content, source, from, to, stamp, principalId, kind, scope, confidence, importance, factKey, subject, predicate, target, experienceId,
+          epistemic, originTrust, projectKey],
       )).rows[0]!;
+      await ensureState(tx, tenantId, agentId, row.logical_id, importance);
       await emit(tx, tenantId, "memory.observed", row.id, { agentId, logicalId: row.logical_id, by: principalId, scope, kind, factKey, experienceId });
     } else if (row.recorded_by !== principalId || row.source !== source || row.confidence !== confidence || (experienceId !== null && row.experience_id !== experienceId)) {
       // Corroboration remains distinct evidence even when the fact itself is consolidated.
@@ -191,6 +206,7 @@ export async function correct(
   const effective = instant(body.validFrom, "validFrom");
   return withTransaction(db, async (tx) => {
     await getAgent(tx, principal, agentId);
+    await assertNotErased(tx, principal.tenantId, content);
     const scope = (await tx.query<{ fact_key: string | null; fact_namespace: string }>(
       "SELECT fact_key, fact_namespace FROM memory_versions WHERE id = $1 AND tenant_id = $2 AND agent_id = $3",
       [memoryId, principal.tenantId, agentId],
@@ -220,13 +236,24 @@ export async function correct(
       recordedBy: string | null, confidence: number | null, importance: number | null, target: string | null) =>
       tx.query<MemoryVersion>(
         `INSERT INTO memory_versions (logical_id, tenant_id, agent_id, content, source, reason, valid_from, valid_to, recorded_from, predecessor_id,
-          recorded_by, kind, scope, confidence, importance, fact_key, relation_subject, relation_predicate, relation_object, experience_id)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20)
+          recorded_by, kind, scope, confidence, importance, fact_key, relation_subject, relation_predicate, relation_object, experience_id,
+          epistemic, origin_trust, derivation, project_key, verified_task_id)
+         SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20,
+           $21, $22, derivation, project_key, $23 FROM memory_versions WHERE id = $10
          RETURNING ${MEMORY_COLUMNS}`,
         [old.logical_id, principal.tenantId, agentId, content, source, reason, validFrom, validTo, old.stamp,
-          old.id, recordedBy, old.kind, old.scope, confidence, importance, old.fact_key, old.relation_subject, old.relation_predicate, target, old.experience_id],
+          old.id, recordedBy, old.kind, old.scope, confidence, importance, old.fact_key, old.relation_subject, old.relation_predicate, target, old.experience_id,
+          ...cognitive],
       );
+    const prior = (await tx.query<{ epistemic: string; origin_trust: string; verified_task_id: string | null }>(
+      "SELECT epistemic, origin_trust, verified_task_id FROM memory_versions WHERE id = $1", [old.id])).rows[0]!;
+    let cognitive: (string | null)[] = [prior.epistemic, prior.origin_trust, prior.verified_task_id];
     if (from > old.valid_from) await insert(old.content, old.source, old.reason, old.valid_from, from, old.recorded_by, old.confidence, old.importance, old.relation_object);
+    // The successor is a new claim by the corrector: earlier evidence and authority do not carry over to new content.
+    const trust = trustOfRole(principal.role, Boolean(principal.agentId));
+    const kept = prior.epistemic === "instruction" ? (trust === "owner" ? "instruction" : "claim")
+      : prior.epistemic === "verified_fact" ? "claim" : prior.epistemic;
+    cognitive = [kept, trust, null];
     const next = (await insert(content, source, reason, from, old.valid_to, principal.principalId, confidence, importance, target)).rows[0]!;
     await emit(tx, principal.tenantId, "memory.corrected", next.id, { agentId, logicalId: old.logical_id, predecessorId: old.id, by: principal.principalId });
     return next;
@@ -246,7 +273,7 @@ export async function snapshot(
   await getAgent(q, principal, agentId);
   const { rows } = await q.query<MemoryVersion>(
     `SELECT ${MEMORY_COLUMNS} FROM memory_versions, (SELECT coalesce($3, clock_timestamp()) AS v, coalesce($4, clock_timestamp()) AS k) t
-      WHERE tenant_id = $1 AND (agent_id = $2 OR scope = 'organization')
+      WHERE tenant_id = $1 AND (agent_id = $2 OR scope = 'organization') AND erased_at IS NULL
         AND valid_from <= t.v AND (
           (NOT $5::boolean AND (valid_to IS NULL OR valid_to > t.v))
           OR ($5::boolean AND valid_to <= t.v AND kind <> 'working')
@@ -267,7 +294,7 @@ export const HISTORY_LIMIT = 1000;
 export async function history(q: Queryable, principal: Principal, agentId: string): Promise<MemoryVersion[]> {
   await getAgent(q, principal, agentId);
   const { rows } = await q.query<MemoryVersion>(
-    `SELECT ${MEMORY_COLUMNS} FROM memory_versions WHERE tenant_id = $1 AND (agent_id = $2 OR scope = 'organization')
+    `SELECT ${MEMORY_COLUMNS} FROM memory_versions WHERE tenant_id = $1 AND (agent_id = $2 OR scope = 'organization') AND erased_at IS NULL
       ORDER BY recorded_from DESC, id LIMIT ${HISTORY_LIMIT}`,
     [principal.tenantId, agentId],
   );
