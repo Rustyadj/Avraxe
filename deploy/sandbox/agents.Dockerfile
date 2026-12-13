@@ -7,7 +7,7 @@
 #             extras mcp + acp for `hermes mcp serve` and `hermes acp` (both stdio JSON-RPC)
 # Versions are pinned; Dependabot does not track npm/pip pins inside a Dockerfile, so
 # bump them deliberately (docs/EXECUTION_INFRA_API.md, "Agent runtimes").
-FROM node:22-bookworm-slim@sha256:be979e5523c76fa4d5ca4ebd3099078f220aa47ec39c48ad5b5df9314debd6eb
+FROM node:26-bookworm-slim@sha256:4a5807762790d6e489c993634938788d597859e636be4c5219f4f3690119ba2f
 ARG CLAUDE_CODE_VERSION=2.1.337
 ARG CODEX_VERSION=0.174.0
 ARG HERMES_VERSION=0.19.0
