@@ -4,6 +4,8 @@ import type { Db } from "../db/pool.ts";
 import type { Principal } from "../identity/principals.ts";
 import { rankMemories, tokenize, type RankedMemory, type RankingFactor } from "../lib/knowledge/retrieval-ranking.ts";
 import { classifyTemporalIntent } from "../lib/knowledge/temporal-intent.ts";
+import { eventClauses, relativeWindow } from "../lib/knowledge/event-time.ts";
+import type { Reranker } from "./rerank.ts";
 import { text } from "../validate.ts";
 import { embedQuery, toVectorLiteral, type Embedder } from "./embeddings.ts";
 import { MEMORY_COLUMNS, type MemoryVersion, type TimePoint } from "./memory.ts";
@@ -24,6 +26,12 @@ export interface RecallOptions {
   trackAccess?: boolean;
   /** Use an approximate HNSW index when one exists for the embedding model (default true). */
   approximate?: boolean;
+  /** Relative-time windows and multi-event decomposition (default true). */
+  eventReasoning?: boolean;
+  /** Second-stage cross-encoder over the top fused candidates. */
+  reranker?: Reranker | null;
+  /** How many fused candidates the reranker scores (default 30). */
+  rerankDepth?: number;
 }
 
 export interface RecallResult {
@@ -33,6 +41,10 @@ export interface RecallResult {
   results: RankedMemory<RankableVersion>[];
   temporal: { mode: "current" | "as_of" | "historical"; validAt: Date | null; knownAt: Date | null };
   approximate?: boolean;
+  /** Why the reranker did not contribute, when one was configured. */
+  rerankUnavailable?: string | null;
+  /** The relative-time window applied, and event sub-queries merged, when any. */
+  events?: { window: { from: Date; to: Date; cue: string } | null; clauses: string[] };
 }
 
 type RankableVersion = MemoryVersion & {
@@ -197,15 +209,46 @@ export async function recall(
     add(r.id, vectorRank, "vector_rank", semanticWeight, `rank ${vectorRank + 1}, cosine distance ${r.distance!.toFixed(3)}`);
   });
 
+  // A relative reference ("5 days ago", "last Saturday") names a window of valid time
+  // anchored at the question's instant. Candidates inside it gain one ranked signal.
+  const window = options.eventReasoning === false ? null : relativeWindow(q, validAt ?? at.knownAt ?? new Date());
+  if (window) {
+    const inside = [...fused].filter(([id]) => {
+      const from = new Date(byId.get(id)!.valid_from).getTime();
+      return from >= window.from.getTime() && from < window.to.getTime();
+    }).sort((a, b) => b[1].score - a[1].score || a[0].localeCompare(b[0]));
+    inside.forEach(([id], i) => add(id, i, "event_time", 1, `valid from inside ${window.cue}`));
+  }
+
   const logicalIds = new Set<string>();
-  const results: RecallResult["results"] = [];
+  let results: RecallResult["results"] = [];
+  const depth = options.reranker ? Math.max(limit, options.rerankDepth ?? 30) : limit;
   for (const [id, { score, factors }] of [...fused].sort((a, b) => b[1].score - a[1].score || a[0].localeCompare(b[0]))) {
     const memory = byId.get(id)!;
     if (mode !== "historical" && logicalIds.has(memory.logical_id)) continue;
     logicalIds.add(memory.logical_id);
     results.push({ memory, score, factors });
-    if (results.length >= limit) break;
+    if (results.length >= depth) break;
   }
+  // The cross-encoder reads query and memory together, which first-stage ranking cannot.
+  // Fused rank stays as a small prior so the reranker reorders rather than replaces evidence.
+  let rerankUnavailable: string | null = null;
+  if (options.reranker && results.length > 1) {
+    try {
+      const scores = await options.reranker.score(q, results.map((r) => r.memory.content.slice(0, 4000)));
+      const order = scores.map((s, i) => ({ s, i })).sort((a, b) => b.s - a.s || a.i - b.i);
+      const rerankRank = new Map(order.map(({ i }, rank) => [i, rank]));
+      results = results.map((r, i) => {
+        const contribution = 2 / (RRF_K + rerankRank.get(i)! + 1) + 0.5 / (RRF_K + i + 1);
+        return { ...r, score: contribution, factors: [...r.factors, { name: "rerank", weight: 2, score: contribution,
+          detail: `rank ${rerankRank.get(i)! + 1}, ${options.reranker!.model} score ${scores[i]!.toFixed(3)}` }] };
+      }).sort((a, b) => b.score - a.score || a.memory.id.localeCompare(b.memory.id));
+    } catch (error) {
+      const status = error instanceof Error ? /\bHTTP [45]\d{2}\b/.exec(error.message)?.[0] : undefined;
+      rerankUnavailable = status ? `rerank failed (${status})` : "rerank failed";
+    }
+  }
+  results = results.slice(0, limit);
   if (options.trackAccess && results.length) {
     await db.query(
       `UPDATE memory_state SET access_count = access_count + 1, last_accessed_at = clock_timestamp()
@@ -213,7 +256,28 @@ export async function recall(
       [principal.tenantId, results.map((r) => r.memory.logical_id)],
     ).catch(() => undefined);
   }
-  return { mode: semantic.length ? "hybrid" : "lexical", vectorUnavailable, results: results.slice(0, limit), temporal, approximate: usedApproximate };
+  // A question relating several events needs evidence for each. Each event is retrieved on
+  // its own and the rankings are interleaved, so no event is crowded out of the top results.
+  const clauses = options.eventReasoning === false ? [] : eventClauses(q).slice(0, 4);
+  let merged = results.slice(0, limit);
+  if (clauses.length) {
+    const lists = [merged];
+    for (const clause of clauses) {
+      lists.push((await recall(db, principal, agentId, clause, at, { ...options, eventReasoning: false, trackAccess: false })).results);
+    }
+    const seen = new Set<string>();
+    merged = [];
+    for (let i = 0; merged.length < limit && lists.some((list) => i < list.length); i++) {
+      for (const [n, list] of lists.entries()) {
+        const entry = list[i];
+        if (!entry || seen.has(entry.memory.logical_id) || merged.length >= limit) continue;
+        seen.add(entry.memory.logical_id);
+        merged.push(n === 0 ? entry : { ...entry, factors: [...entry.factors, { name: "event_clause", weight: 1, score: 0, detail: clauses[n - 1]! }] });
+      }
+    }
+  }
+  return { mode: semantic.length ? "hybrid" : "lexical", vectorUnavailable, results: merged, temporal, approximate: usedApproximate,
+    rerankUnavailable: options.reranker ? rerankUnavailable : undefined, events: { window, clauses } };
 }
 
 type RecallRow = MemoryVersion & { text_rank: number | null; distance: number | null };

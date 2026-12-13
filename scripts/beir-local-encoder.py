@@ -51,11 +51,39 @@ def write_batch(infer, batch, target):
                                 separators=(",", ":")) + "\n")
 
 
-def serve(name, infer, port):
+def serve(name, infer, port, reranker=None):
     inference = Lock()
+
+    def rerank(body):
+        # Cohere/Jina/TEI-style rerank request: {model, query, documents, top_n?}.
+        rerank_name, score = reranker
+        documents = body.get("documents")
+        if body.get("model") != rerank_name or not isinstance(body.get("query"), str) or not isinstance(documents, list):
+            raise ValueError("invalid rerank input")
+        if not 0 < len(documents) <= 200 or any(not isinstance(d, str) or len(d) > 8000 for d in documents):
+            raise ValueError("invalid rerank batch")
+        with inference:
+            scores = [float(value) for value in score(body["query"], documents)]
+        order = sorted(range(len(documents)), key=lambda i: -scores[i])[: int(body.get("top_n") or len(documents))]
+        return {"model": rerank_name, "results": [{"index": i, "relevance_score": scores[i]} for i in order]}
 
     class Handler(BaseHTTPRequestHandler):
         def do_POST(self):
+            if self.path == "/v1/rerank" and reranker:
+                try:
+                    length = int(self.headers.get("Content-Length", "0"))
+                    if not 0 < length <= 2_000_000:
+                        raise ValueError("request too large")
+                    payload = json.dumps(rerank(json.loads(self.rfile.read(length)))).encode()
+                except (ValueError, TypeError) as error:
+                    self.send_error(400, str(error))
+                    return
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+                return
             if self.path != "/v1/embeddings":
                 self.send_error(404)
                 return
@@ -91,6 +119,7 @@ def main():
     parser.add_argument("--backend", choices=["bge", "potion"], default="bge")
     parser.add_argument("--threads", type=int, default=3)
     parser.add_argument("--max-tokens", type=int, default=96)
+    parser.add_argument("--rerank-model", help="also serve /v1/rerank with this fastembed cross-encoder")
     subcommands = parser.add_subparsers(dest="command", required=True)
     batch = subcommands.add_parser("encode")
     batch.add_argument("directory", type=Path)
@@ -122,7 +151,15 @@ def main():
     if args.command == "encode":
         encode(infer, args.directory, args.count, args.output)
     else:
-        serve(name, infer, args.port)
+        reranker = None
+        if args.rerank_model:
+            from fastembed.rerank.cross_encoder import TextCrossEncoder
+            cross = TextCrossEncoder(model_name=args.rerank_model, cache_dir=args.cache_dir, threads=args.threads)
+
+            def score(query, documents):
+                return cross.rerank(query, documents, batch_size=32)
+            reranker = (args.rerank_model, score)
+        serve(name, infer, args.port, reranker)
 
 
 if __name__ == "__main__":
