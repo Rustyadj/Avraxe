@@ -1,4 +1,4 @@
--- Phase 9 reconciliation. 016 is deployed and immutable; these are additive.
+-- Phase 9 reconciliation. 016-018 are deployed and immutable; these are additive.
 
 -- Usage accounting: provider-reported tokens and cost per model call. NULL when the
 -- provider does not report usage; existing rows stay NULL rather than being guessed.

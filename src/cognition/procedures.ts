@@ -129,7 +129,7 @@ export async function decideProcedure(db: Db, principal: Principal, procedureId:
       return rows[0];
     }
     // The owner approves one exact revision. A stored row that no longer matches its digest is refused.
-    // Revisions proposed before migration 018 have no stored digest: pin the current content now.
+    // Revisions proposed before migration 019 have no stored digest: pin the current content now.
     if (p.revision_digest === null) {
       p.revision_digest = revisionDigest(p);
       await tx.query("UPDATE procedures SET revision_digest = $2 WHERE id = $1", [p.id, p.revision_digest]);
