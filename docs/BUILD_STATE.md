@@ -344,7 +344,7 @@ reserved by Codex's draft #16; migrations apply by version, so order of merge do
 
 ## Active Refusal Prevention
 
-- Base inspected: `6c6213d`. Migration 015 adds scoped runtime failure history, a planning-client identifier, and recovery consolidation state.
+- Base inspected: `6c6213d`. Migration 016 adds scoped runtime failure history, a planning-client identifier, and recovery consolidation state.
 - `npm run typecheck`, `git diff --check`, and `npm audit --omit=dev` passed. The dependency audit reported zero vulnerabilities.
 - `npm test` passed 88 tests on disposable PostgreSQL 16 with pgvector. The recovery evaluation investigated three routes, recovered with the third, verified independent proof, consolidated one private procedural memory, and took one attempt in the following matching run. It also checked credential revocation, explicit provider refusals, verified partial completion, and cross-tenant access.
 - The live `scripts/evaluate-native-mcp.ts --objective-handoff codex claude` fixture moved from `MEMORY_NOT_FOUND` to `VERIFIED_COMPLETE` in revision two. The independent verifier was `authoritative-version-read`, and the procedure was persisted.

@@ -1,6 +1,6 @@
 # Cognitive memory engine
 
-The cognitive memory engine (Phase 9) builds on Sentinel's bitemporal memory graph. It does not replace it. Each memory remains an immutable version in `memory_versions`, with valid time and recorded time. Migration `015_cognitive_memory.sql` adds governance columns to those versions. It also adds mutable state tables beside the versions. Code is in `src/cognition/`.
+The cognitive memory engine (Phase 9) builds on Sentinel's bitemporal memory graph. It does not replace it. Each memory remains an immutable version in `memory_versions`, with valid time and recorded time. Migration `016_cognitive_memory.sql` adds governance columns to those versions. It also adds mutable state tables beside the versions. Code is in `src/cognition/`.
 
 ## Memory model
 

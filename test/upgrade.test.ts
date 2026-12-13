@@ -27,14 +27,6 @@ async function legacyMemory(db: Db, principal: Principal, agentId: string, conte
   return { id, content, source };
 }
 
-async function legacyVerified(db: Db, taskId: string, memoryId: string) {
-  await db.query("UPDATE tasks SET status = 'running', operation_stage = 'EXECUTING', lease_owner = 'legacy', lease_token = gen_random_uuid(), lease_expires_at = now() + interval '1 hour' WHERE id = $1", [taskId]);
-  const evidence = (await db.query<{ id: string }>(
-    "INSERT INTO operation_evidence(task_id, approach, verifier, facts) VALUES ($1, 'exact-snapshot', 'authoritative-version-read', $2) RETURNING id",
-    [taskId, JSON.stringify({ versionId: memoryId })])).rows[0]!;
-  await db.query(`UPDATE tasks SET status = 'succeeded', operation_stage = 'VERIFIED_COMPLETE', verified_evidence_id = $2,
-    output = '{}', finished_at = now(), lease_owner = NULL, lease_token = NULL, lease_expires_at = NULL WHERE id = $1`, [taskId, evidence.id]);
-}
 
 
 test("additive migrations preserve the original tenant, memory, outcome and running execution", async () => {
@@ -195,7 +187,7 @@ test("Phase 9 cognitive migration preserves a populated database through 014 and
       clock_timestamp(), clock_timestamp(), $3) RETURNING id`, [principal.tenantId, agent.id, principal.principalId])).rows[0]!;
     await db.query("UPDATE memory_versions SET logical_id = id WHERE id = $1", [memory.id]);
     const pending = migrations.slice(last + 1).map(({ version }) => version);
-    assert.ok(pending.includes("015_cognitive_memory"));
+    assert.ok(pending.includes("016_cognitive_memory"));
     assert.deepEqual(await migrate(db), pending);
     assert.equal(await schemaIsCurrent(db), true);
     const row = (await db.query("SELECT content, epistemic, origin_trust, derivation, erased_at FROM memory_versions WHERE id = $1", [memory.id])).rows[0];
