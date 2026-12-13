@@ -416,3 +416,14 @@ runs. Verified strategy reuse reduced artifact attempts from two to one.
 The final Phase 11 release, `6c69a0c`, verified the terminal lease fix and ran
 a third production objective through the supervised Codex launcher. The host
 is ready on both Avraxe loopback ports and the populated backup restored.
+
+## Phase 9 reconciliation
+
+Branch `claude/reconcile-phase9` ports the rest of Phase 9 onto Phase 11 main. It adds additive migration
+`019_usage_and_event_times` (016–018 are deployed and unchanged), evidence-linked event times, and a bounded lexical tier.
+See [the reconciliation report](PHASE9_RECONCILIATION.md).
+
+- `AVRAXE_TEST_DATABASE_URL=postgres://…@127.0.0.1:55432/postgres npm test`: 113/113 pass; `npm run typecheck` clean.
+- Upgrade from a populated 001–018 database applies only 019, is idempotent, keeps NULL usage, backfills event times, and refuses edited migrations.
+- BEIR at 250,000 memories, HNSW: balanced 54.75% Recall@10 at 190 ms p95 (was 528 ms), semantic-first 56.33% at 179 ms (was 599 ms). No recall regression at 25k, 100k or 250k.
+- LongMemEval-S (470 cases), balanced with event-time candidates: temporal Recall@10 71.23% → 74.02%; still opt-in.
