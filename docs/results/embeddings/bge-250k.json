@@ -1,0 +1,102 @@
+{
+  "revision": "cb74e1c",
+  "workload": "BEIR SciFact test judgments; distractors in corpus order from TREC-COVID, SciDocs and FiQA",
+  "embeddingModel": "BAAI/bge-small-en-v1.5",
+  "queries": 300,
+  "concurrency": 4,
+  "node": "v22.23.5",
+  "versions": {
+    "postgres": "PostgreSQL 16.10 (Debian 16.10-1.pgdg12+1) on x86_64-pc-linux-gnu, compiled by gcc (Debian 12.2.0-14+deb12u1) 12.2.0, 64-bit",
+    "vector": "0.8.0"
+  },
+  "host": {
+    "cpu": "AMD EPYC 9354P 32-Core Processor",
+    "logicalCpus": 4,
+    "memoryBytes": 16769011712
+  },
+  "results": [
+    {
+      "profile": "lexical",
+      "index": "exact",
+      "memories": 250000,
+      "semanticQueries": 0,
+      "recallAt5": 0.4852777777777778,
+      "recallAt10": 0.5297222222222223,
+      "mrr": 0.43043783068783076,
+      "p50ms": 35.57614900000044,
+      "p95ms": 157.67485700000543
+    },
+    {
+      "profile": "balanced",
+      "index": "exact",
+      "memories": 250000,
+      "semanticQueries": 297,
+      "recallAt5": 0.5252777777777778,
+      "recallAt10": 0.5725,
+      "mrr": 0.48189153439153454,
+      "p50ms": 3113.4407680000295,
+      "p95ms": 4198.820868000039
+    },
+    {
+      "profile": "semantic-first",
+      "index": "exact",
+      "memories": 250000,
+      "semanticQueries": 297,
+      "recallAt5": 0.5586111111111112,
+      "recallAt10": 0.63,
+      "mrr": 0.5010185185185185,
+      "p50ms": 3071.8600549999974,
+      "p95ms": 3978.0259409999708
+    },
+    {
+      "profile": "dense",
+      "index": "exact",
+      "memories": 250000,
+      "semanticQueries": 297,
+      "recallAt5": 0.5946111111111111,
+      "recallAt10": 0.6615555555555556,
+      "mrr": 0.5057671957671958,
+      "p50ms": 2995.8165840000147,
+      "p95ms": 4025.6475779999746
+    },
+    {
+      "profile": "balanced",
+      "index": "hnsw",
+      "efSearch": 200,
+      "indexBuildMs": 62067,
+      "memories": 250000,
+      "semanticQueries": 297,
+      "recallAt5": 0.5252777777777778,
+      "recallAt10": 0.5725,
+      "mrr": 0.48189153439153454,
+      "p50ms": 123.30535200005397,
+      "p95ms": 243.22809200000484
+    },
+    {
+      "profile": "semantic-first",
+      "index": "hnsw",
+      "efSearch": 200,
+      "indexBuildMs": 62067,
+      "memories": 250000,
+      "semanticQueries": 297,
+      "recallAt5": 0.5552777777777778,
+      "recallAt10": 0.6233333333333333,
+      "mrr": 0.4960925925925927,
+      "p50ms": 119.19990200002212,
+      "p95ms": 233.5041500000516
+    },
+    {
+      "profile": "dense",
+      "index": "hnsw",
+      "efSearch": 200,
+      "indexBuildMs": 62067,
+      "memories": 250000,
+      "semanticQueries": 297,
+      "recallAt5": 0.5946111111111111,
+      "recallAt10": 0.6582222222222223,
+      "mrr": 0.50359126984127,
+      "p50ms": 85.50199100002646,
+      "p95ms": 138.20633700001054
+    }
+  ]
+}

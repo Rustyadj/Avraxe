@@ -34,7 +34,7 @@ genuinely blocked. Update it with every release. Newest entries first.
 | Owner dashboard | Live | `public/` served by the API |
 | Agent model configuration and routing | **Live in #31** | per-agent model plus ≤3 fallbacks, named providers, catalog discovery, owner pricing |
 | Versioned embeddings, migration, rollback | **Live in #31** | migration 021, `avraxe embeddings status/activate/rollback` |
-| CPU embedding server | **Code in #31; enable after benchmark** | `AVRAXE_EMBEDDINGS=1` (TEI CPU, BGE-small) |
+| CPU embedding server | Benchmarked; enabled with the rollout PR | `AVRAXE_EMBEDDINGS=1` (TEI CPU, BGE-small), `AVRAXE_RETRIEVAL_PROFILE=semantic-first`, `AVRAXE_VECTOR_MAX_DISTANCE=0.8`; results in `docs/results/embeddings/README.md` |
 | Red-team agent | **Live in #31** | authorized engagements, scoped Kali workstation (docs/SECURITY_ASSESSMENTS.md). Kali image built on request (`AVRAXE_SANDBOX_KALI=1`); HTTP(S) only by design |
 | Execution resilience | Live (+ model fallback in #31) | failure taxonomy (`src/recovery/policy.ts`), alternative approaches per capability, decomposition into dependent steps, strategy reuse, partial vs blocked outcomes, unnecessary-abandonment detection, resume on authorization restore (#30), metrics (`src/recovery/metrics.ts`). Model fallback is recorded in task output, `task.model_fallback` events and `recoveryMetrics.tasksServedByFallbackModel` |
 
@@ -55,6 +55,27 @@ genuinely blocked. Update it with every release. Newest entries first.
    namespaces. This is an owner decision because the host is shared.
 
 ## Entries
+
+### 2026-12-13: embedding benchmark and rollout (Claude)
+
+- **Benchmark**: BEIR SciFact plus distractors at 25k, 100k and 250k, on CPU only
+  (`docs/results/embeddings/README.md`). Recall@10 with BGE-small and semantic-first:
+  - 25k: 72.41 (potion 67.00)
+  - 100k: 65.86 (potion 60.17)
+  - 250k: 62.33 (potion 56.33; lexical-only production 52.97)
+
+  Dense-only BGE reaches 65.82 at 250k but stays a benchmark profile.
+- **Cost**:
+  - HNSW p95 is 234 ms at 250k on a contended host.
+  - The 250k encode ran at ~36 passages/s with a 293 MB peak RSS.
+  - The TEI server uses ~280 MB with a 1-CPU limit.
+  - At 250k, the HNSW index is 482 MB and the `memory_versions` total is 1.6 GB.
+- **Change**:
+  - `AVRAXE_VECTOR_MAX_DISTANCE` now reaches the containers, so production uses the
+    cutoff (0.8) that was benchmarked.
+  - `recoveryMetrics.tasksServedByFallbackModel` is added.
+- **Decision**: enable BGE-small with semantic-first. Rollback: unset the two settings, and
+  `AVRAXE_EMBEDDINGS=0 scripts/deploy.sh`.
 
 ### 2026-12-13: PR #31 (Claude, after Codex handover)
 
