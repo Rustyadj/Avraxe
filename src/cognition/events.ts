@@ -127,7 +127,7 @@ async function enrich(q: Queryable, e: OutboxRow): Promise<{ events: EnrichedEve
       payload: { experienceId: e.aggregate_id }, dedupeKey: `experience:${e.aggregate_id}`, submittedBy: typeof p.by === "string" ? p.by : null });
     return { events, ingest };
   }
-  if (e.topic === "agent.model_changed" || e.topic === "agent.created") {
+  if ((e.topic === "agent.model_changed" || e.topic === "agent.configured") || e.topic === "agent.created") {
     const { rows } = await q.query<{ runtime: string; model: string | null }>("SELECT runtime, model FROM agents WHERE tenant_id = $1 AND id = $2", [e.tenant_id, e.aggregate_id]);
     if (rows[0]) events.push({ agentId: e.aggregate_id, payload: { runtime: rows[0].runtime, model: p.model ?? rows[0].model } });
     return { events, ingest };

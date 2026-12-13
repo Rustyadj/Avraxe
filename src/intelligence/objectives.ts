@@ -116,12 +116,13 @@ async function readObjective(q: Queryable, principal: Principal, id: string, loc
   if (!rows[0]) throw notFound("Objective");
   return rows[0];
 }
-export async function objectiveInbox(q: Queryable, principal: Principal) {
+export async function objectiveInbox(q: Queryable, principal: Principal, includeDone = false) {
   requirePermission(principal, "read");
   return (await q.query<Objective>(
     `SELECT * FROM agent_objectives WHERE tenant_id=$1 AND ($2::uuid IS NULL OR planner_id=$2)
-       AND stage NOT IN ('VERIFIED_COMPLETE','BLOCKED') ORDER BY deadline NULLS LAST, created_at, id LIMIT 50`,
-    [principal.tenantId, principal.agentId ?? null],
+       AND ($3::boolean OR stage NOT IN ('VERIFIED_COMPLETE','BLOCKED'))
+       ORDER BY CASE WHEN $3::boolean THEN created_at END DESC, deadline NULLS LAST, created_at, id LIMIT 50`,
+    [principal.tenantId, principal.agentId ?? null, includeDone],
   )).rows.map((row) => publicObjective(row, Boolean(principal.agentId)));
 }
 
@@ -174,6 +175,8 @@ export async function claimObjective(db: Db, principal: Principal, id: string, c
   return withTransaction(db, async (tx) => {
     const prior = await readObjective(tx, principal, id, true);
     if (prior.planner_mode !== "external" || !(await sponsorActive(tx, prior))) throw forbidden();
+    const agent = await getAgent(tx, principal, prior.planner_id);
+    if (!agent.enabled || ((agent.runtime === "codex" || agent.runtime === "claude") && agent.runtime !== client)) throw forbidden();
     const row = (await tx.query<Objective>(
       `UPDATE agent_objectives SET stage='PLANNING', claims=claims+1, lease_token=gen_random_uuid(),
           lease_until=clock_timestamp()+make_interval(secs=>$3), lease_principal_id=$2, planning_client=$6, ${awake}

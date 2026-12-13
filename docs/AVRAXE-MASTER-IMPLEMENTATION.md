@@ -17,3 +17,17 @@ PostgreSQL and pgvector are canonical. Agent identity, authority and evidence re
 | Hermes | Explicit broker provider/model grants and managed objective planning use the same identity, recall and acceptance kernel. Native process protocols are evaluated separately from the guarded planner. |
 | Jev | Kept out of the dispatch path. See the Phase 10 results for the historical hosted estimate and new local baselines. |
 | Owner-directed runtime infrastructure | Existing agent sandboxes, connector grants, terminal/browser execution and evidence contracts remain available. Complete remote graphical desktop and OS interface, voice, and Telnyx calls/SMS remain open. |
+
+## Phase 11 continuation
+
+| Requirement | Implemented coverage | Open coverage |
+|---|---|---|
+| Owner onboarding | Persistent identity, runtime and explicit native model, permissions, communication settings, owner console and native launcher | Hosted runtime supervision and production provider grants beyond the exercised runtime |
+| Workstations | Broker-backed persistent container workspaces, scoped lease, owner terminal stream and cancellation | VM provider, graphical desktop, takeover and connector capability grants |
+| Git-backed knowledge | Secret-scanned AGENTS.md projection and canonical digest receipt for a local Git commit | Governed two-way synchronization, conflict review, deletion propagation and full project/skill projections |
+| Native CSP | Asset-free CSP 0.19.0 procedure document and revision digests, integrity validation and external-claim ingestion | Store interoperability, revision lifecycle, assets and an application signature layer |
+| Communications | Agent routing preferences, signed Telnyx events and authorized SMS submission | Public ingress, live credentialed acceptance, voice media and consent controls |
+| Cognitive retrieval | Scoped exact fallback when the approximate index misses the requested slice entirely | Representative retrieval and answer-quality benchmarks, and broader live cognitive evaluations |
+
+See [Phase 11 results](PHASE11_RESULTS.md) and the
+[production audit](audits/AVRAXE-PHASE11-AUDIT.md).

@@ -4,7 +4,7 @@ import { badRequest, notFound } from "../errors.ts";
 import { emit } from "../events/outbox.ts";
 import type { Principal } from "../identity/principals.ts";
 import { requirePermission, requireTenantWide } from "../identity/principals.ts";
-import { optionalText, text } from "../validate.ts";
+import { object, optionalText, text } from "../validate.ts";
 
 export interface Agent {
   id: string;
@@ -15,10 +15,24 @@ export interface Agent {
   runtime: string;
   model: string | null;
   enabled: boolean;
+  communications: { channel: string; voice: string | null; recording: false };
   created_at: Date;
 }
 
-const COLUMNS = "id, tenant_id, name, role, personality, runtime, model, enabled, created_at";
+const RUNTIMES = new Set(["openai-compatible", "hermes", "codex", "claude"]);
+function runtimeName(input: unknown) {
+  if (typeof input !== "string" || !RUNTIMES.has(input)) throw badRequest("Unsupported agent runtime");
+  return input;
+}
+
+function communications(input: unknown) {
+  const settings = object(input);
+  if (settings.channel !== "text" && settings.channel !== "voice" && settings.channel !== "sms") throw badRequest("Unsupported communication preference");
+  if (settings.recording !== undefined && settings.recording !== false) throw badRequest("Recording requires a configured consent workflow");
+  return { channel: settings.channel, voice: optionalText(settings.voice, "Voice", 100), recording: false };
+}
+
+const COLUMNS = `id, tenant_id, name, role, personality, runtime, model, enabled, created_at, coalesce(to_jsonb(agents)->'communications', '{"channel":"text","recording":false}'::jsonb) AS communications`;
 
 /** Tenant-scoped lookup. An agent in another tenant is indistinguishable from a missing one. */
 export async function getAgent(q: Queryable, principal: Principal, agentId: string): Promise<Agent> {
@@ -49,13 +63,19 @@ export async function createAgent(db: Db, principal: Principal, body: Record<str
   const personality = text(body.personality ?? "Resourceful, accurate, independent", "Personality", 2000);
   // Identity is model-independent: the model is a replaceable setting, never part of who the agent is.
   const model = optionalText(body.model, "Model", 200);
+  if (body.runtime !== undefined || body.communications !== undefined) requirePermission(principal, "admin");
+  const runtime = runtimeName(body.runtime ?? "openai-compatible");
+  const messaging = communications(body.communications ?? { channel: "text" });
+  if ((runtime === "codex" || runtime === "claude") && !model) throw badRequest("Specify the native runtime model");
   return withTransaction(db, async (tx) => {
     const { rows } = await tx.query<Agent>(
-      `INSERT INTO agents (tenant_id, name, role, personality, model) VALUES ($1, $2, $3, $4, $5) RETURNING ${COLUMNS}`,
-      [principal.tenantId, name, role, personality, model],
+      body.communications === undefined
+        ? `INSERT INTO agents (tenant_id,name,role,personality,model,runtime) VALUES ($1,$2,$3,$4,$5,$6) RETURNING ${COLUMNS}`
+        : `INSERT INTO agents (tenant_id,name,role,personality,model,runtime,communications) VALUES ($1,$2,$3,$4,$5,$6,$7) RETURNING ${COLUMNS}`,
+      [principal.tenantId,name,role,personality,model,runtime,...(body.communications === undefined ? [] : [messaging])],
     );
     const agent = rows[0]!;
-    await emit(tx, principal.tenantId, "agent.created", agent.id, { by: principal.principalId });
+    await emit(tx, principal.tenantId, "agent.created", agent.id, { by: principal.principalId, runtime, model });
     return agent;
   });
 }
@@ -72,6 +92,7 @@ export async function changeAgentModel(db: Db, principal: Principal, agentId: st
     );
     const prior = rows[0];
     if (!prior) throw notFound("Agent");
+    if ((prior.runtime === "codex" || prior.runtime === "claude") && !model) throw badRequest("Specify the native runtime model");
     if (prior.model === model) return prior;
     const saved = (await tx.query<Agent>(
       `UPDATE agents SET model = $3 WHERE tenant_id = $1 AND id = $2 RETURNING ${COLUMNS}`,
@@ -79,5 +100,29 @@ export async function changeAgentModel(db: Db, principal: Principal, agentId: st
     )).rows[0]!;
     await emit(tx, principal.tenantId, "agent.model_changed", agentId, { by: principal.principalId, previousModel: prior.model, model });
     return saved;
+  });
+}
+
+/** Keep the agent ID, memory and existing task bindings across a configuration change. */
+export async function configureAgent(db: Db, principal: Principal, agentId: string, body: Record<string, unknown>) {
+  requirePermission(principal, "admin");
+  requireTenantWide(principal);
+  return withTransaction(db, async (tx) => {
+    const prior = (await tx.query<Agent>(`SELECT ${COLUMNS} FROM agents WHERE tenant_id=$1 AND id=$2 FOR UPDATE`,
+      [principal.tenantId, agentId])).rows[0];
+    if (!prior) throw notFound("Agent");
+    const runtime = body.runtime === undefined ? prior.runtime : runtimeName(body.runtime);
+    if (runtime !== prior.runtime && body.model === undefined) throw badRequest("Choose a model explicitly for the new runtime");
+    const model = body.model === undefined ? prior.model : optionalText(body.model, "Model", 200);
+    if ((runtime === "codex" || runtime === "claude") && !model) throw badRequest("Specify the native runtime model");
+    if (body.enabled !== undefined && typeof body.enabled !== "boolean") throw badRequest("enabled must be boolean");
+    const result = await tx.query<Agent>(`UPDATE agents SET name=$3, role=$4, personality=$5, runtime=$6, model=$7,
+      enabled=$8, communications=$9 WHERE tenant_id=$1 AND id=$2 RETURNING ${COLUMNS}`, [
+      principal.tenantId, agentId, text(body.name ?? prior.name, "Name", 100), text(body.role ?? prior.role, "Role", 200),
+      text(body.personality ?? prior.personality, "Personality", 2000), runtime, model,
+      body.enabled ?? prior.enabled, body.communications === undefined ? prior.communications : communications(body.communications),
+    ]);
+    await emit(tx, principal.tenantId, "agent.configured", agentId, { by: principal.principalId, runtime, model, enabled: result.rows[0]!.enabled });
+    return result.rows[0]!;
   });
 }

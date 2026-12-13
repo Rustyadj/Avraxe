@@ -4,7 +4,7 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-export async function invokeNative(client: string, token: string, names: string[], prompt: string, writes: string[], origin: string, cli: string) {
+export async function invokeNative(client: string, token: string, names: string[], prompt: string, writes: string[], origin: string, cli: string, model?: string | null) {
   if (client !== "codex" && client !== "claude") throw new Error("Unsupported native planner provider");
   const fixtures = await mkdtemp(join(tmpdir(), "avraxe-native-agent-"));
   try {
@@ -15,10 +15,11 @@ export async function invokeNative(client: string, token: string, names: string[
         command: process.execPath, args: ["--experimental-strip-types", cli, "operator-mcp"], env: vars,
       } } }), { mode: 0o600 });
     }
+    const modelArgs = model ? ["--model", model] : [];
     const args = client === "claude" ? [
       "--print", "--no-session-persistence", "--setting-sources", "", "--strict-mcp-config", "--mcp-config", configPath,
       "--tools", "", "--permission-mode", "dontAsk", "--allowedTools", names.map((name) => "mcp__avraxe__" + name).join(","),
-      "--output-format", "json", "--max-turns", "8", "--", prompt,
+      "--output-format", "json", "--max-turns", "8", ...modelArgs, "--", prompt,
     ] : [
       "exec", "--ignore-user-config", "--ephemeral", "--skip-git-repo-check", "--sandbox", "read-only", "--json",
       "-c", "features.shell_tool=false", "-c", 'web_search="disabled"',
@@ -27,7 +28,7 @@ export async function invokeNative(client: string, token: string, names: string[
       "-c", `mcp_servers.avraxe.env_vars=${JSON.stringify(Object.keys(vars))}`,
       "-c", `mcp_servers.avraxe.enabled_tools=${JSON.stringify(names)}`,
       ...writes.flatMap((tool) => ["-c", `mcp_servers.avraxe.tools.${tool}.approval_mode="approve"`]),
-      "-c", "mcp_servers.avraxe.required=true", prompt,
+      "-c", "mcp_servers.avraxe.required=true", ...modelArgs, "--", prompt,
     ];
     const start = performance.now();
     const child = spawn(client, args, { cwd: fixtures, env: { ...process.env, ...vars }, stdio: ["ignore", "pipe", "pipe"] });
@@ -79,7 +80,7 @@ export async function invokeNative(client: string, token: string, names: string[
         }
       }
     } catch { /* The kernel state is authoritative even if the native client emitted malformed telemetry. */ }
-    return { client, status, elapsedMs: Math.round(performance.now() - start), usage, reportedCostUsd: costUsd,
+    return { client, requestedModel: model ?? null, status, elapsedMs: Math.round(performance.now() - start), usage, reportedCostUsd: costUsd,
       toolsObserved, toolErrors,
       blocker: providerDeclined ? "PROVIDER_REFUSAL" : launchError === "ENOENT" ? "CLIENT_UNAVAILABLE" :
         timedOut ? "CLIENT_TIMEOUT" : status === 0 ? null : /auth|login|oauth/i.test(stderr) ? "CLIENT_AUTH_FAILURE" :

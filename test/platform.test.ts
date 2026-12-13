@@ -1,0 +1,125 @@
+import assert from "node:assert/strict";
+import { after, before, test } from "node:test";
+import { once } from "node:events";
+import { generateKeyPairSync, sign } from "node:crypto";
+import type { Db } from "../src/db/pool.ts";
+import { createAgent } from "../src/agents/agents.ts";
+import { createPrincipal } from "../src/identity/principals.ts";
+import { RuntimeRegistry } from "../src/runtimes/runtime.ts";
+import { createApp } from "../src/http/app.ts";
+import { observe } from "../src/memory/memory.ts";
+import { telnyxFromEnv } from "../src/communications/telnyx.ts";
+import { tenant, testDatabase } from "./helpers.ts";
+import type { WorkstationProvider } from "../src/workstations/workstations.ts";
+
+let db: Db;
+let drop: () => Promise<void>;
+before(async () => ({ db, drop } = await testDatabase()));
+after(async () => drop());
+
+async function fixture(workstations?: WorkstationProvider, telnyx?: ReturnType<typeof telnyxFromEnv>) {
+  const app = createApp({ db, registry: new RuntimeRegistry(), workstations, telnyx, embedder: null, vectorMaxDistance: .35, chatWaitMs: 100, log() {} });
+  app.listen(0, "127.0.0.1");
+  await once(app, "listening");
+  const address = app.address();
+  assert.ok(address && typeof address !== "string");
+  const origin = "http://127.0.0.1:" + address.port;
+  return {
+    origin, close: () => new Promise<void>((r) => app.close(() => r())),
+    call(path: string, token: string, method = "GET", body?: object, signal?: AbortSignal) {
+      return fetch(origin + "/api/" + path, { method, signal, headers: { authorization: "Bearer " + token, "content-type": "application/json" },
+        body: body === undefined ? undefined : JSON.stringify(body) });
+    },
+  };
+}
+
+test("owner provisions an agent, witnesses a workstation, streams and cancels under tenant scope", async () => {
+  const owner = await tenant(db), other = await tenant(db);
+  let closed = 0;
+  let aborted = false;
+  const provider: WorkstationProvider = {
+    id: "container",
+    async open(scope) {
+      return { ...scope, sessionId: crypto.randomUUID(), network: "none", expiresAt: "", lastUsedAt: "", createdAt: "",
+        limits: { memoryMb: 512, cpus: 1, pids: 128 }, recovered: false, overQuota: false, busy: false };
+    },
+    async probe() {},
+    async close() { closed++; },
+    async run(_scope, _id, _command, output, signal) {
+      output({ type: "output", stream: "stdout", data: "fixture started" });
+      await new Promise<void>((resolve) => signal.addEventListener("abort", () => { aborted = true; resolve(); }, { once: true }));
+      return { exitCode: null };
+    },
+  };
+  const server = await fixture(provider);
+  try {
+    const created = await server.call("agents", owner.token, "POST", { name: "Atlas", role: "Operator", runtime: "codex", model: "pinned-native-model" });
+    assert.equal(created.status, 201);
+    const agent = await created.json();
+    const path = "agents/" + agent.id;
+    assert.equal((await server.call(path, other.token)).status, 404);
+    const token = await createPrincipal(db, owner.principal, { name: "Operator", role: "operator", agentId: agent.id });
+    assert.equal((await server.call(path + "/workstation", token.token, "POST", {})).status, 403);
+    assert.equal((await server.call(path + "/workstation", owner.token, "POST", { provider: "vm" })).status, 503);
+    const workstation = await server.call(path + "/workstation", owner.token, "POST", { profile: "shell" });
+    assert.equal(workstation.status, 201);
+    assert.equal((await workstation.json()).workspace, "agent-" + agent.id.replaceAll("-", ""));
+    assert.equal((await server.call(path + "/workstation/terminal", token.token, "POST", { command: "pwd" })).status, 403);
+    const controller = new AbortController();
+    const stream = await server.call(path + "/workstation/terminal", owner.token, "POST", { command: "pwd" }, controller.signal);
+    assert.match(Buffer.from((await stream.body!.getReader().read()).value!).toString(), /fixture started/);
+    assert.equal((await server.call(path + "/workstation/terminal", owner.token, "POST", { command: "pwd" })).status, 409);
+    controller.abort();
+    for (let i = 0; i < 40 && closed !== 2; i++) await new Promise((r) => setTimeout(r, 20));
+    assert.equal(aborted, true);
+    assert.equal(closed, 2);
+    assert.equal((await server.call(path, owner.token, "PATCH", { runtime: "claude" })).status, 400);
+    const updated = await server.call(path, owner.token, "PATCH", { personality: "Precise", communications: { channel: "sms" } });
+    assert.equal((await updated.json()).personality, "Precise");
+  } finally { await server.close(); }
+});
+
+test("Git records only the current canonical projection and keeps tenant scope", async () => {
+  const owner = await tenant(db), outsider = await tenant(db);
+  const agent = await createAgent(db, owner.principal, { name: "Knowledge", role: "Operator" });
+  const path = "agents/" + agent.id + "/knowledge";
+  const server = await fixture();
+  try {
+    assert.equal((await server.call(path + "/projection?project=guide", outsider.token)).status, 404);
+    const projection = await (await server.call(path + "/projection?project=guide", owner.token)).json();
+    const body = { project: "guide", revision: "a".repeat(40), digest: projection.digest, file: { path: "AGENTS.md", content: projection.content } };
+    assert.equal((await server.call(path + "/revisions", owner.token, "POST", { ...body, digest: "incorrect" })).status, 400);
+    assert.equal((await server.call(path + "/revisions", owner.token, "POST", body)).status, 201);
+    assert.equal((await (await server.call(path + "/revisions", owner.token)).json()).length, 1);
+    await observe(db, owner.principal, agent.id, { content: "Project fact", source: "fixture" });
+    assert.equal((await server.call(path + "/revisions", outsider.token)).status, 404);
+  } finally { await server.close(); }
+});
+
+test("Telnyx verifies raw bytes, rejects stale signatures, deduplicates delivery and scopes history", async () => {
+  const owner = await tenant(db), other = await tenant(db);
+  const agent = await createAgent(db, owner.principal, { name: "Messages", role: "Operator" });
+  const { privateKey, publicKey } = generateKeyPairSync("ed25519");
+  const number = "+12025550118";
+  const telnyx = telnyxFromEnv({ AVRAXE_TELNYX_PUBLIC_KEY: publicKey.export({ type: "spki", format: "der" }).subarray(-32).toString("base64"),
+    AVRAXE_TELNYX_ROUTES: JSON.stringify([{ tenantId: owner.principal.tenantId, agentId: agent.id, number, rememberInbound: true }]) });
+  const server = await fixture(undefined, telnyx);
+  const payload = JSON.stringify({ data: { id: crypto.randomUUID(), event_type: "message.received",
+    payload: { from: { phone_number: "+12025550119" }, to: [{ phone_number: number }], text: "Fixture SMS" } } });
+  const post = (timestamp: string, signed: string, raw = payload) => fetch(server.origin + "/api/telephony/telnyx",
+    { method: "POST", headers: { "telnyx-timestamp": timestamp, "telnyx-signature-ed25519": signed }, body: raw });
+  const now = String(Math.floor(Date.now() / 1000));
+  const stamp = (time: string) => sign(null, Buffer.from(time + "|" + payload), privateKey).toString("base64");
+  try {
+    assert.equal((await post(now, stamp(now), payload + " ")).status, 403);
+    const stale = String(Number(now) - 301);
+    assert.equal((await post(stale, stamp(stale))).status, 403);
+    assert.equal((await post(now, stamp(now))).status, 200);
+    assert.equal((await post(now, stamp(now))).status, 200);
+    assert.equal((await server.call("agents/" + agent.id + "/communications", other.token)).status, 404);
+    const status = await (await server.call("agents/" + agent.id + "/communications", owner.token)).json();
+    assert.equal(status.events.length, 1);
+    assert.equal(status.events[0].content, "Fixture SMS");
+    assert.equal(status.outboundConfigured, false);
+  } finally { await server.close(); }
+});

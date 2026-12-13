@@ -99,22 +99,19 @@ export async function recall(
   const identifiers = new Set(tokens.filter((token) => /[a-z]/.test(token) && /[._:-]|[0-9]/.test(token)));
   const runLexical = tokens.length > 0 && (profile !== "dense" || !vector);
   const index = vector && options.approximate !== false ? await vectorIndex(db, options.embedder!.model, dimensions) : null;
-  const semanticSql = index
-    // Approximate path: the ORDER BY matches the partial HNSW expression index so the planner can use it;
-    // iterative scanning keeps searching when tenant and temporal filters reject index candidates.
-    ? `SELECT id, distance FROM (
-         SELECT id, (embedding::vector(${dimensions})) <=> $7::vector(${dimensions}) AS distance
-           FROM memory_versions
-          WHERE ${visibleWhere} AND $7::vector IS NOT NULL AND ${index.predicate} AND $8::text IS NOT NULL AND $9::int > 0
-          ORDER BY (embedding::vector(${dimensions})) <=> $7::vector(${dimensions}) LIMIT ${CANDIDATES}
-       ) nearest WHERE distance <= $10`
-    : `SELECT id, distance FROM (
+  const exactSemantic = `SELECT id, distance FROM (
          SELECT id, CASE WHEN vector_dims(embedding) = $9 THEN embedding <=> $7::vector END AS distance
          FROM memory_versions
          WHERE ${visibleWhere} AND $7::vector IS NOT NULL AND embedding IS NOT NULL AND embedding_model = $8
        ) scored
        WHERE distance <= $10 ORDER BY distance, id LIMIT ${CANDIDATES}`;
-  const sql =
+  const indexedSemantic = index ? `SELECT id, distance FROM (
+         SELECT id, (embedding::vector(${dimensions})) <=> $7::vector(${dimensions}) AS distance
+           FROM memory_versions
+          WHERE ${visibleWhere} AND $7::vector IS NOT NULL AND ${index.predicate} AND $8::text IS NOT NULL AND $9::int > 0
+          ORDER BY (embedding::vector(${dimensions})) <=> $7::vector(${dimensions}) LIMIT ${CANDIDATES}
+       ) nearest WHERE distance <= $10` : exactSemantic;
+  const candidateSql = (semanticSql: string) =>
     `WITH terms AS (
        SELECT quote_literal(lexeme) AS word,
               lead(quote_literal(lexeme)) OVER (ORDER BY positions[1]) AS next_word,
@@ -155,7 +152,15 @@ export async function recall(
   const params = [principal.tenantId, agentId, validAt, temporal.knownAt, mode === "historical",
     // Keep original forms for PostgreSQL's stemmer. The normalized tokens only detect empty queries.
     runLexical ? q : "", vector, options.embedder?.model ?? null, dimensions, options.maxVectorDistance ?? 0.35, options.kinds ?? null];
-  const rows = index ? await withIterativeScan(db, sql, params) : (await db.query<RecallRow>(sql, params)).rows;
+  let usedApproximate = Boolean(index);
+  let rows = index ? await withIterativeScan(db, candidateSql(indexedSemantic), params)
+    : (await db.query<RecallRow>(candidateSql(exactSemantic), params)).rows;
+  // A shared approximate index can miss a tenant or historical slice entirely.
+  // Use the authoritative scoped scan before declaring zero semantic matches.
+  if (index && !rows.some(({ distance }) => distance !== null)) {
+    rows = (await db.query<RecallRow>(candidateSql(exactSemantic), params)).rows;
+    usedApproximate = false;
+  }
 
   const byId = new Map<string, RankableVersion>();
   for (const { text_rank: _textRank, distance: _distance, ...memory } of rows) byId.set(memory.id, rankable(memory));
@@ -208,7 +213,7 @@ export async function recall(
       [principal.tenantId, results.map((r) => r.memory.logical_id)],
     ).catch(() => undefined);
   }
-  return { mode: semantic.length ? "hybrid" : "lexical", vectorUnavailable, results: results.slice(0, limit), temporal, approximate: Boolean(index) };
+  return { mode: semantic.length ? "hybrid" : "lexical", vectorUnavailable, results: results.slice(0, limit), temporal, approximate: usedApproximate };
 }
 
 type RecallRow = MemoryVersion & { text_rank: number | null; distance: number | null };

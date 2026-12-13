@@ -13,6 +13,7 @@ import { enqueueOperation, operationDetails } from "../src/operations/kernel.ts"
 import { CapabilityRegistry, OperationFailure } from "../src/operations/registry.ts";
 import { RuntimeRegistry } from "../src/runtimes/runtime.ts";
 import { emptyAwareness, getAwareness, reconstruct, reduce, canonical } from "../src/cognition/awareness.ts";
+import { exportCraft, importCraft } from "../src/cognition/craft.ts";
 import { decayAgent } from "../src/cognition/decay.ts";
 import { pumpEvents } from "../src/cognition/events.ts";
 import { archiveMemory, eraseMemory, restoreMemory } from "../src/cognition/forgetting.ts";
@@ -372,6 +373,12 @@ test("procedures require original verified execution traces, owner approval, and
   assert.match(portable.revision, /^sha256:[a-f0-9]{64}$/);
   assert.equal(JSON.parse(portable.content).evidence.length, 1);
   assert.deepEqual(await exportProcedure(db, runtime, agent.id, approved.id), portable);
+  const craft = await exportCraft(db, owner.principal, agent.id, approved.id);
+  assert.equal(craft.manifest.csp_spec, "0.19.0");
+  await assert.rejects(importCraft(db, owner.principal, agent.id, { ...craft, document: craft.document + "tampered" }),
+    (e: unknown) => e instanceof AppError && e.status === 400);
+  const imported = await importCraft(db, owner.principal, agent.id, craft);
+  assert.equal(imported.digest, craft.digest);
   const memory = (await memories(agent.id, `m.id = '${approved.memory_id}'`))[0];
   assert.equal(memory.kind, "procedural");
   assert.equal(memory.epistemic, "verified_fact");

@@ -1,3 +1,4 @@
+import { communicationsStatus, receiveTelnyx, sendSms, type TelnyxConfig } from "../communications/telnyx.ts";
 import { claimObjective, createObjective, objectiveDetails, objectiveInbox, reportObjectiveFailure, reportObjectiveProgress, submitObjectivePlan } from "../intelligence/objectives.ts";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { readFile } from "node:fs/promises";
@@ -7,7 +8,7 @@ import { schemaIsCurrent } from "../db/migrate.ts";
 import { recoveryMetrics } from "../recovery/metrics.ts";
 import { AppError, badRequest, notFound } from "../errors.ts";
 import { authenticate, createPrincipal, revokePrincipalTokens, requirePermission, requireTenantWide, type Principal } from "../identity/principals.ts";
-import { changeAgentModel, createAgent, getAgent, listAgents } from "../agents/agents.ts";
+import { configureAgent, changeAgentModel, createAgent, getAgent, listAgents } from "../agents/agents.ts";
 import { proseContradictions } from "../memory/contradictions.ts";
 import { correct, entityKey, experienceCalibration, history, listExperiences, observe, promoteExperience, recordExperience, snapshot } from "../memory/memory.ts";
 import { recall, type RetrievalProfile } from "../memory/retrieval.ts";
@@ -22,12 +23,16 @@ import type { CapabilityRegistry } from "../operations/registry.ts";
 import type { RuntimeRegistry } from "../runtimes/runtime.ts";
 import { instant, object, text, uuid } from "../validate.ts";
 import { deviceRoutes, handleDeviceLink } from "../devices/http.ts";
+import { getWorkstation, provisionWorkstation, streamTerminal, type WorkstationProvider } from "../workstations/workstations.ts";
+import { knowledgeProjection, recordKnowledgeRevision, knowledgeRevisions } from "../cognition/git-knowledge.ts";
 import { cognitionRoutes } from "../cognition/http.ts";
 
 export interface AppDeps {
   db: Db;
   registry: RuntimeRegistry;
   capabilities?: CapabilityRegistry;
+  workstations?: WorkstationProvider;
+  telnyx?: TelnyxConfig;
   embedder: Embedder | null;
   vectorMaxDistance: number;
   retrievalProfile?: RetrievalProfile;
@@ -120,9 +125,33 @@ export function createApp(deps: AppDeps): Server {
   const routes: Route[] = [
     ...(deviceRoutes(db) as Route[]),
     ...(cognitionRoutes(db) as Route[]),
+    { method: "GET", pattern: new RegExp(`^/api/agents/${ID}/communications$`), handler: async ({ principal,params }) =>
+      ok(await communicationsStatus(db,principal,params[0]!,deps.telnyx)) },
+    { method: "POST", pattern: new RegExp(`^/api/agents/${ID}/communications/sms$`), handler: async ({ principal,params,body }) =>
+      ok(await sendSms(db,principal,params[0]!,await body(),deps.telnyx),202) },
     { method: "GET", pattern: /^\/api\/me$/, handler: async ({ principal }) => ok(principal) },
     { method: "GET", pattern: /^\/api\/agents$/, handler: async ({ principal }) => ok(await listAgents(db, principal)) },
     { method: "POST", pattern: /^\/api\/agents$/, handler: async ({ principal, body }) => ok(await createAgent(db, principal, await body()), 201) },
+    { method: "PATCH", pattern: new RegExp(`^/api/agents/${ID}$`), handler: async ({ principal, params, body }) =>
+      ok(await configureAgent(db, principal, params[0]!, await body())) },
+    { method: "GET", pattern: new RegExp(`^/api/agents/${ID}/workstation$`), handler: async ({ principal, params }) =>
+      ok({ configured: Boolean(deps.workstations), workstation: await getWorkstation(db, principal, params[0]!) }) },
+    { method: "POST", pattern: new RegExp(`^/api/agents/${ID}/workstation$`), handler: async ({ principal, params, body }) =>
+      ok(await provisionWorkstation(db, principal, params[0]!, await body(), deps.workstations), 201) },
+    { method: "GET", pattern: new RegExp(`^/api/agents/${ID}/knowledge/projection$`), handler: async ({ principal, params, query }) =>
+      ok(await knowledgeProjection(db, principal, params[0]!, query.get("project"))) },
+    { method: "POST", pattern: new RegExp(`^/api/agents/${ID}/knowledge/revisions$`), handler: async ({ principal, params, body }) =>
+      ok(await recordKnowledgeRevision(db, principal, params[0]!, await body()), 201) },
+    { method: "GET", pattern: new RegExp(`^/api/agents/${ID}/knowledge/revisions$`), handler: async ({ principal, params }) =>
+      ok(await knowledgeRevisions(db, principal, params[0]!)) },
+    { method: "GET", pattern: new RegExp(`^/api/agents/${ID}/principals$`), handler: async ({ principal, params }) => {
+      requirePermission(principal, "admin");
+      requireTenantWide(principal);
+      await getAgent(db, principal, params[0]!);
+      return ok((await db.query(`SELECT p.id,p.name,p.role,p.enabled, EXISTS(SELECT 1 FROM api_tokens t WHERE t.principal_id=p.id
+        AND t.revoked_at IS NULL AND (t.expires_at IS NULL OR t.expires_at>clock_timestamp())) AS credential_active
+        FROM principals p WHERE p.tenant_id=$1 AND p.agent_id=$2 ORDER BY p.created_at`, [principal.tenantId,params[0]])).rows);
+    } },
     { method: "GET", pattern: new RegExp(`^/api/agents/${ID}$`), handler: async ({ principal, params }) => ok(await getAgent(db, principal, params[0]!)) },
     {
       method: "GET",
@@ -206,8 +235,8 @@ export function createApp(deps: AppDeps): Server {
       ok(await pauseOperationSchedule(db, principal, params[0]!)) },
     { method: "POST", pattern: new RegExp(`^/api/agents/${ID}/objectives$`), handler: async ({ principal, params, body }) =>
       ok(await createObjective(db, capabilities, principal, params[0]!, await body()), 201) },
-    { method: "GET", pattern: /^\/api\/objectives$/, handler: async ({ principal }) =>
-      ok(await objectiveInbox(db, principal)) },
+    { method: "GET", pattern: /^\/api\/objectives$/, handler: async ({ principal, query }) =>
+      ok(await objectiveInbox(db, principal, query.get("history") === "1")) },
     { method: "GET", pattern: new RegExp(`^/api/objectives/${ID}$`), handler: async ({ principal, params }) =>
       ok(await objectiveDetails(db, principal, params[0]!)) },
     { method: "POST", pattern: new RegExp(`^/api/objectives/${ID}/claim$`), handler: async ({ principal, params, body, hasBody }) =>
@@ -304,6 +333,20 @@ export function createApp(deps: AppDeps): Server {
     // Desktop connectors authenticate by device signature, not bearer token.
     const linked = await handleDeviceLink(db, req, url.pathname, method, () => res.destroyed || req.socket.destroyed);
     if (linked) return send(res, linked.status, linked.body, requestId);
+
+    if (url.pathname === "/api/telephony/telnyx") {
+      if (method !== "POST") throw new AppError(405, "METHOD_NOT_ALLOWED", "Method not allowed");
+      if (!deps.telnyx) throw notFound("Route");
+      return send(res, 200, await receiveTelnyx(db, deps.telnyx, req), requestId);
+    }
+
+    const terminal = new RegExp(`^/api/agents/${ID}/workstation/terminal$`).exec(url.pathname);
+    if (terminal) {
+      if (method !== "POST") throw new AppError(405, "METHOD_NOT_ALLOWED", "Method not allowed");
+      const principal = await authenticate(db, req.headers.authorization);
+      const input = await readJson(req);
+      return streamTerminal(db, principal, uuid(terminal[1], "agent"), input.command, res, deps.workstations);
+    }
 
     const candidates = routes.filter((r) => r.pattern.test(url.pathname));
     const route = candidates.find((r) => r.method === method);

@@ -118,7 +118,7 @@ export function reduce(prev: AwarenessState, e: AgentEvent): AwarenessState {
       s.openQuestions = cap([...s.openQuestions, { ref: String(p.logicalId ?? p.memoryId), detail: `Contradiction ${p.contradictionId}: memory ${p.memoryId} vs ${p.otherMemoryId}` }], 30);
       break;
     }
-    case "agent.created": case "agent.model_changed":
+    case "agent.created": case "agent.model_changed": case "agent.configured":
       s.environment = { runtime: p.runtime ?? s.environment.runtime, model: p.model ?? null };
       break;
     case "experience.recorded":
