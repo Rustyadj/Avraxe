@@ -26,6 +26,7 @@ import { deviceRoutes, handleDeviceLink } from "../devices/http.ts";
 import { getWorkstation, operateDesktop, provisionWorkstation, streamTerminal, type WorkstationProvider } from "../workstations/workstations.ts";
 import { importKnowledgeRevision, knowledgeImports, knowledgeProjection, recordKnowledgeRevision, knowledgeRevisions } from "../cognition/git-knowledge.ts";
 import { cognitionRoutes } from "../cognition/http.ts";
+import { listProviderModels, type ProviderConfig } from "../runtimes/providers.ts";
 
 export interface AppDeps {
   db: Db;
@@ -34,6 +35,8 @@ export interface AppDeps {
   workstations?: WorkstationProvider;
   telnyx?: TelnyxConfig;
   embedder: Embedder | null;
+  /** Named model providers (AVRAXE_MODEL_PROVIDERS_FILE), for the owner's model catalog. */
+  modelProviders?: ProviderConfig[];
   vectorMaxDistance: number;
   retrievalProfile?: RetrievalProfile;
   chatWaitMs: number;
@@ -168,6 +171,11 @@ export function createApp(deps: AppDeps): Server {
       pattern: new RegExp(`^/api/agents/${ID}/memory$`),
       handler: async ({ principal, params, query }) => ok(await snapshot(db, principal, params[0]!, timePoint(query.get("validAt"), query.get("knownAt")))),
     },
+    // Models each configured provider reports, and which have owner-configured prices. Never a built-in list.
+    { method: "GET", pattern: /^\/api\/model-providers$/, handler: async ({ principal }) => {
+      requirePermission(principal, "admin");
+      return ok({ providers: await Promise.all((deps.modelProviders ?? []).map((p) => listProviderModels(p))) });
+    } },
     { method: "PATCH", pattern: new RegExp(`^/api/agents/${ID}/model$`),
       handler: async ({ principal, params, body }) => ok(await changeAgentModel(db, principal, params[0]!, await body())) },
     { method: "POST", pattern: new RegExp(`^/api/agents/${ID}/memory/contradictions$`),

@@ -14,6 +14,7 @@ export type Topic =
   | "task.started"
   | "task.succeeded"
   | "task.retrying"
+  | "task.model_fallback"
   | "task.failed"
   | "task.needs_review"
   | "task.cancelled"

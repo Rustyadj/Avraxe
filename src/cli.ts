@@ -13,6 +13,7 @@ import { openAiCompatibleRuntime } from "./runtimes/openai-compatible.ts";
 import { createCapabilityRegistry } from "./operations/capabilities.ts";
 import { workspaceOptions } from "./operations/workspace.ts";
 import { openAiCompatibleEmbedder } from "./memory/embeddings.ts";
+import { providerRuntime, providersFromEnv } from "./runtimes/providers.ts";
 import { ModelSwitchingEmbedder, activateEmbeddingModel, embeddingCoverage, embeddingStorage, rollbackEmbeddingModel } from "./memory/embedding-versions.ts";
 import { ensureVectorIndex } from "./memory/retrieval.ts";
 
@@ -69,7 +70,11 @@ async function main(argv: string[]) {
   const config = loadConfig();
   const db = createPool(config.databaseUrl);
   const registry = new RuntimeRegistry();
-  if (config.model) registry.register(openAiCompatibleRuntime(config.model));
+  // Named providers (AVRAXE_MODEL_PROVIDERS_FILE) route "<provider>/<model>"; other models keep using AVRAXE_MODEL_URL.
+  const modelProviders = providersFromEnv(process.env);
+  const legacyRuntime = config.model ? openAiCompatibleRuntime(config.model) : null;
+  if (modelProviders) registry.register(providerRuntime(modelProviders, legacyRuntime, process.env.AVRAXE_MODEL?.trim() || null));
+  else if (legacyRuntime) registry.register(legacyRuntime);
   if (command === "worker" || command === "serve") {
     const hermes = hermesRuntimeFromEnv(process.env);
     if (hermes) registry.register(hermes);
@@ -142,7 +147,7 @@ async function main(argv: string[]) {
     case "serve": {
       let draining = false;
       const broker = sandboxClientFromEnv();
-      const server = createApp({ db, registry, capabilities, embedder, workstations: broker ? containerWorkstations(broker) : undefined, telnyx: telnyxFromEnv(process.env), vectorMaxDistance: config.vectorMaxDistance,
+      const server = createApp({ db, registry, capabilities, embedder, modelProviders: modelProviders ?? undefined, workstations: broker ? containerWorkstations(broker) : undefined, telnyx: telnyxFromEnv(process.env), vectorMaxDistance: config.vectorMaxDistance,
         retrievalProfile: config.retrievalProfile, chatWaitMs: config.chatWaitMs, log: log("info"), isDraining: () => draining });
       server.headersTimeout = 30_000;
       server.requestTimeout = config.chatWaitMs + 30_000;
@@ -150,7 +155,7 @@ async function main(argv: string[]) {
         const refresh = setInterval(() => void embedder.refresh(db).catch((e) => log("warn")("embedding model refresh failed", { error: String(e) })), 10_000);
         refresh.unref();
       }
-      server.listen(config.port, config.host, () => log("info")("listening", { host: config.host, port: config.port, runtimes: config.model ? ["openai-compatible"] : [], semanticRecall: Boolean(embedder) }));
+      server.listen(config.port, config.host, () => log("info")("listening", { host: config.host, port: config.port, runtimes: registry.get("openai-compatible") ? ["openai-compatible"] : [], modelProviders: modelProviders?.map((p) => p.id) ?? [], semanticRecall: Boolean(embedder) }));
       onShutdown(async () => {
         // Report not-ready and keep serving for AVRAXE_DRAIN_MS, so a load balancer's health
         // check takes this replica out of rotation before it stops accepting connections.

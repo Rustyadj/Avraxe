@@ -16,7 +16,8 @@ import { dispatchDueOperation, runOperation } from "../operations/kernel.ts";
 import { classifyFailure, type CapabilityRegistry } from "../operations/registry.ts";
 import { RESOURCEFULNESS_DIRECTIVE } from "../recovery/policy.ts";
 import { consolidateRecoveries } from "../recovery/memory.ts";
-import type { RuntimeRegistry } from "../runtimes/runtime.ts";
+import { RuntimeDeclined, RuntimeError, type RuntimeRegistry, type RuntimeRequest, type RuntimeResult } from "../runtimes/runtime.ts";
+import { emit } from "../events/outbox.ts";
 import {
   claimNext,
   completeTask,
@@ -306,7 +307,7 @@ export class Worker {
           WHERE tenant_id=$1 AND agent_id=$2 AND kind='chat' AND status='succeeded'
             AND input->>'threadKey'=$3 AND created_at<$4 ORDER BY created_at DESC,id DESC LIMIT 4`,
         [task.tenant_id, task.agent_id, task.input.threadKey, task.created_at])).rows.reverse() : [];
-      const result = await runtime.execute(
+      const request: RuntimeRequest =
         {
           model,
           identity: { tenantId: task.tenant_id, agentId: task.agent_id },
@@ -318,11 +319,30 @@ export class Worker {
             ]),
             { role: "user", content: context.text ? `${context.text}\n\n---\n\nRequest:\n${task.input.message}` : task.input.message },
           ],
-        },
-        abort.signal,
-      );
+        };
+      // Owner-configured fallback models are tried, in order, only after a technical failure of the
+      // primary model on a runtime that is safe to re-dispatch. A refusal is binding and never rerouted.
+      const attempts: { model: string; error: string }[] = [];
+      let result: RuntimeResult | undefined;
+      const candidates = [model, ...(runtime.atMostOnce ? [] : agent.model_fallbacks.filter((m) => m !== model))];
+      for (const candidate of candidates) {
+        try {
+          result = await runtime.execute({ ...request, model: candidate }, abort.signal);
+          if (attempts.length) {
+            await emit(db, task.tenant_id, "task.model_fallback", task.id, { from: model, to: candidate, attempts });
+            log("model fallback served the task", { taskId: task.id, from: model, to: candidate });
+          }
+          break;
+        } catch (error) {
+          if (abort.signal.aborted || error instanceof RuntimeDeclined || !(error instanceof RuntimeError)) throw error;
+          attempts.push({ model: candidate, error: error.message });
+          if (candidate === candidates.at(-1)) throw error;
+        }
+      }
+      if (!result) throw new RuntimeError("No model produced a result", false);
       abort.signal.throwIfAborted();
-      await completeTask(db, task, workerId, { answer: result.text, injected: [...injected], retrieval: retrieved.mode }, result.actualModel, result.usage ?? null);
+      await completeTask(db, task, workerId, { answer: result.text, injected: [...injected], retrieval: retrieved.mode,
+        ...(attempts.length ? { modelFallback: { requested: model, attempts } } : {}) }, result.actualModel, result.usage ?? null);
       log("task succeeded", { taskId: task.id, attempt: task.attempts });
     } catch (error) {
       await this.#settleFailure(task, error, abort.signal.reason, dispatched);
