@@ -19,6 +19,8 @@ Test DB: `AVRAXE_TEST_DATABASE_URL=postgres://postgres:avraxe_test@127.0.0.1:554
 - [x] Docs research (voice, plugins, Sites, custom MCP, auth, Sites secrets + cost: relay without storage = 0 base credits)
 - [x] native-bridge.ts, voice-gateway.ts (24 tools), migration 023, app/cli wiring
 - [x] test/voice-gateway.test.ts 8/8 pass
-- [ ] full regression suite
-- [ ] compose/env/systemd/Traefik wiring; Site relay project + plugin instructions
-- [ ] PR, merge, deploy, live verification, owner steps
+- [x] full regression suite 136/136; CI green on #35 and #36
+- [x] compose/env/systemd/Traefik wiring; Site relay project + plugin instructions
+- [x] merged (#35, #36), deployed 6bb7951, live acceptance 1–15 verified (see CHATGPT_VOICE_INTEGRATION.md)
+- [ ] owner: build the Site, add the secret, install the plugin, run tests 16–18 on iPhone
+- [ ] owner decision: connect Hermes Lisa (Andrea's agent)?
