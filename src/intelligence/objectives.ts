@@ -20,6 +20,7 @@ const MAX_STEPS = 12;
 const LEASE_SECONDS = 120;
 const ACCEPTANCE_CAPABILITIES = new Set(["memory.verify", "http.health", "workspace.file.verify", "web.browser.quote", "workspace.shell.inspect", "workspace.browser.inspect"]);
 const KEY = /^[a-z][a-z0-9_-]{0,39}$/;
+const RECHECKABLE_AUTHORIZATION = ["sponsor_authority_expired", "acceptance_agent_disabled", "acceptance_grant_unavailable"];
 
 type Objective = {
   id: string; tenant_id: string; planner_id: string; planner_mode: "external" | "model" | "hermes"; owner_id: string; goal: string; deadline: Date | null;
@@ -280,7 +281,8 @@ export async function submitObjectivePlan(db: Db, registry: CapabilityRegistry, 
       recorded.set(key, taskId);
       await tx.query("INSERT INTO objective_steps VALUES ($1,$2,$3,$4,$5)", [row.tenant_id, id, revision, key, taskId]);
     }
-    await tx.query(`UPDATE agent_objectives SET stage='EXECUTING', revision=$2, ${leaseClear}, ${awake} WHERE id=$1`, [id, revision]);
+    await tx.query(`UPDATE agent_objectives SET stage='EXECUTING', revision=$2, acceptance_task_id=NULL,
+      ${leaseClear}, ${awake} WHERE id=$1`, [id, revision]);
     await log(tx, row, "plan_accepted", { revision, rationale, reused, steps: Object.fromEntries(recorded),
       ...(hypothesis ? { hypothesis } : {}) });
     return { revision, steps: Object.fromEntries(recorded) };
@@ -333,23 +335,49 @@ async function holdQueuedSteps(q: Queryable, row: Objective, reason = "OBJECTIVE
 export async function advanceObjective(db: Db, registry: CapabilityRegistry) {
   return withTransaction(db, async (tx) => {
     const { rows } = await tx.query<Objective>(
-      `SELECT * FROM agent_objectives WHERE next_check<=statement_timestamp()
-       AND stage IN ('RECEIVED','PLANNING','EXECUTING','REPLANNING','VERIFYING')
-       ORDER BY next_check,id FOR UPDATE SKIP LOCKED LIMIT 1`,
+      `SELECT * FROM agent_objectives o WHERE next_check<=statement_timestamp() AND (
+         stage IN ('RECEIVED','PLANNING','EXECUTING','REPLANNING','VERIFYING')
+         OR (stage='AWAITING_AUTHORIZATION' AND (SELECT e.event FROM objective_events e
+           WHERE e.tenant_id=o.tenant_id AND e.objective_id=o.id ORDER BY e.id DESC LIMIT 1)=ANY($1::text[]))
+       ) ORDER BY next_check,id FOR UPDATE SKIP LOCKED LIMIT 1`, [RECHECKABLE_AUTHORIZATION],
     );
     const row = rows[0];
     if (!row) return;
     const now = Date.now();
-    await tx.query("UPDATE agent_objectives SET next_check=clock_timestamp()+interval '5 seconds' WHERE id=$1", [row.id]);
-    if (!(await sponsorActive(tx, row))) {
-      return move(tx, row, "AWAITING_AUTHORIZATION", "sponsor_authority_expired", {});
-    }
+    const waitingForAuthority = row.stage === "AWAITING_AUTHORIZATION";
+    await tx.query("UPDATE agent_objectives SET next_check=clock_timestamp()+make_interval(secs=>$2) WHERE id=$1",
+      [row.id, waitingForAuthority ? 30 : 5]);
     if (row.deadline && row.deadline.getTime() <= now) {
       await holdQueuedSteps(tx, row, "DEADLINE_EXPIRED");
       return move(tx, row, "BLOCKED", "objective_deadline_expired", {
         failure: describeFailure({ cause: "technical", classification: "genuine_impossibility",
           code: "DEADLINE_EXPIRED", message: "The objective deadline has passed" }),
       });
+    }
+    if (!(await sponsorActive(tx, row))) {
+      if (waitingForAuthority) return;
+      await move(tx, row, "AWAITING_AUTHORIZATION", "sponsor_authority_expired", { priorStage: row.stage });
+      return;
+    }
+    if (waitingForAuthority) {
+      const hold = (await tx.query<{ event: string; prior_stage: string | null }>(
+        `SELECT event, detail->>'priorStage' AS prior_stage FROM objective_events
+           WHERE tenant_id=$1 AND objective_id=$2 ORDER BY id DESC LIMIT 1`, [row.tenant_id, row.id],
+      )).rows[0];
+      if (!hold) return;
+      if (hold.event === "sponsor_authority_expired") {
+        const prior = hold.prior_stage === "PLANNING" ? "REPLANNING" : hold.prior_stage;
+        if (prior && ["RECEIVED", "REPLANNING", "EXECUTING", "VERIFYING"].includes(prior)) {
+          await move(tx, row, prior, "sponsor_authority_restored", { resumedStage: prior });
+        }
+        return;
+      }
+      const sponsor = ownerFor(row);
+      if (!registry.get(String(row.acceptance.capability)) || !(await getAgent(tx, sponsor, row.acceptance_agent_id)).enabled) return;
+      const acceptance = operation(registry, row.acceptance);
+      if (acceptance.capability.eligible && !acceptance.capability.eligible(acceptance.parameters, { ...sponsor, agentId: row.acceptance_agent_id })) return;
+      await move(tx, row, "EXECUTING", "acceptance_authority_restored", { revision: row.revision });
+      return;
     }
     if (row.deadline && !row.deadline_warned && row.deadline.getTime() - now <= 300_000) {
       await tx.query("UPDATE agent_objectives SET deadline_warned=true WHERE id=$1", [row.id]);
