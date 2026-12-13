@@ -1,0 +1,8 @@
+{
+  "name": "avraxe-os-voice-relay",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "main": "src/index.js",
+  "description": "Private ChatGPT Site that hosts the Avraxe OS MCP relay for the Avraxe OS plugin."
+}

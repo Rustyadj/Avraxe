@@ -271,7 +271,7 @@ test("021 upgrades a populated 001-020 database with existing vectors: they stay
     await db.query("UPDATE memory_versions SET embedding = '[1,0,0]', embedding_model = 'legacy-model' WHERE id = $1", [memory.id]);
     const before = (await db.query("SELECT to_jsonb(v) AS row FROM memory_versions v WHERE id = $1", [memory.id])).rows[0].row;
     const pending = migrations.slice(last + 1).map(({ version }) => version);
-    assert.deepEqual(pending, ["021_embedding_versions", "022_model_routing_and_security"]);
+    assert.deepEqual(pending, ["021_embedding_versions", "022_model_routing_and_security", "023_chatgpt_voice_gateway"]);
     assert.deepEqual(await migrate(db), pending);
     assert.deepEqual(await migrate(db), []);
     assert.equal(await schemaIsCurrent(db), true);

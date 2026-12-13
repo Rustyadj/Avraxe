@@ -1,3 +1,4 @@
+import { nativeBridgeFromEnv } from "./runtimes/native-bridge.ts";
 import { voiceFromEnv } from "./communications/voice.ts";
 import { telnyxFromEnv } from "./communications/telnyx.ts";
 import { loadConfig } from "./config.ts";
@@ -28,7 +29,8 @@ const USAGE = `Usage: avraxe <command>
   serve                                     run the HTTP API and console
   worker                                    run the durable task worker
   operator-mcp                              serve the agent-bound operator tools over stdio
-  operator-agent --provider <codex|claude>  launch assigned objective planners over agent-bound MCP`;
+  operator-agent --provider <codex|claude>  launch assigned objective planners over agent-bound MCP
+  native-bridge                             (host) run Claude Code, Codex and Hermes agents for the kernel`;
 
 function flag(args: string[], name: string): string {
   const i = args.indexOf(`--${name}`);
@@ -65,6 +67,10 @@ async function main(argv: string[]) {
     const { serveOperatorMcp } = await import("./integrations/operator-mcp.ts");
     return serveOperatorMcp();
   }
+  if (command === "native-bridge") {
+    const { serveNativeBridge } = await import("./runtimes/native-bridge.ts");
+    return serveNativeBridge();
+  }
   if (command === "operator-agent") {
     const { serveNativeAgent } = await import("./integrations/native-command.ts");
     return serveNativeAgent(flag(args, "provider"), args.includes("--once"));
@@ -78,6 +84,8 @@ async function main(argv: string[]) {
   if (modelProviders) registry.register(providerRuntime(modelProviders, legacyRuntime, process.env.AVRAXE_MODEL?.trim() || null));
   else if (legacyRuntime) registry.register(legacyRuntime);
   if (command === "worker" || command === "serve") {
+    // Host programs (Claude Code, Codex, Hermes agents) reached through the native bridge.
+    for (const native of nativeBridgeFromEnv(process.env)) registry.register(native);
     const hermes = hermesRuntimeFromEnv(process.env);
     if (hermes) registry.register(hermes);
   }
@@ -150,7 +158,8 @@ async function main(argv: string[]) {
       let draining = false;
       const broker = sandboxClientFromEnv();
       const server = createApp({ db, registry, capabilities, embedder, modelProviders: modelProviders ?? undefined, workstations: broker ? containerWorkstations(broker) : undefined, assessments: broker ? kaliAssessments(broker) : undefined, telnyx: telnyxFromEnv(process.env), voice: voiceFromEnv(process.env), vectorMaxDistance: config.vectorMaxDistance,
-        retrievalProfile: config.retrievalProfile, chatWaitMs: config.chatWaitMs, log: log("info"), isDraining: () => draining });
+        retrievalProfile: config.retrievalProfile, chatWaitMs: config.chatWaitMs, log: log("info"), isDraining: () => draining,
+        bridgeHealthUrl: process.env.AVRAXE_NATIVE_BRIDGE_URL ? new URL("/healthz", process.env.AVRAXE_NATIVE_BRIDGE_URL).toString() : null });
       server.headersTimeout = 30_000;
       server.requestTimeout = config.chatWaitMs + 30_000;
       if (embedder instanceof ModelSwitchingEmbedder) {

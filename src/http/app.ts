@@ -27,6 +27,7 @@ import { deviceRoutes, handleDeviceLink } from "../devices/http.ts";
 import { getWorkstation, operateDesktop, provisionWorkstation, streamTerminal, type WorkstationProvider } from "../workstations/workstations.ts";
 import { importKnowledgeRevision, knowledgeImports, knowledgeProjection, recordKnowledgeRevision, knowledgeRevisions } from "../cognition/git-knowledge.ts";
 import { cognitionRoutes } from "../cognition/http.ts";
+import { createVoiceGateway } from "../integrations/voice-gateway.ts";
 import { listProviderModels, type ProviderConfig } from "../runtimes/providers.ts";
 import { closeEngagement, createEngagement, engagementReport, listActivity, listEngagements, reportFinding, runAssessmentCommand, verifyFinding, type AssessmentRunner } from "../security/engagements.ts";
 
@@ -46,6 +47,8 @@ export interface AppDeps {
   retrievalProfile?: RetrievalProfile;
   chatWaitMs: number;
   log?: (message: string, fields?: Record<string, unknown>) => void;
+  /** Native runtime bridge health URL, reported by the voice gateway's system status. */
+  bridgeHealthUrl?: string | null;
   /** True once shutdown has begun: /readyz reports 503 so load balancers stop routing here. */
   isDraining?: () => boolean;
 }
@@ -119,6 +122,9 @@ export function createApp(deps: AppDeps): Server {
   const capabilities = deps.capabilities ?? createCapabilityRegistry();
   const log = deps.log ?? ((message, fields) => console.log(JSON.stringify({ level: "info", message, ...fields })));
   const retrievalOptions = { embedder: deps.embedder, maxVectorDistance: deps.vectorMaxDistance, profile: deps.retrievalProfile ?? "balanced" };
+
+  const handleMcp = createVoiceGateway({ db, registry, capabilities, embedder: deps.embedder, vectorMaxDistance: deps.vectorMaxDistance,
+    retrievalProfile: deps.retrievalProfile ?? "balanced", bridgeHealthUrl: deps.bridgeHealthUrl ?? null, log });
 
   async function awaitTask(principal: Principal, task: Task, waitMs: number): Promise<Task> {
     const deadline = Date.now() + waitMs;
@@ -368,6 +374,14 @@ export function createApp(deps: AppDeps): Server {
       res.writeHead(200, { ...SECURITY_HEADERS, "Content-Type": download.type, "Content-Disposition": `attachment; filename="${download.file}"` });
       return res.end(await readFile(new URL(`../../connector/${download.file}`, import.meta.url)));
     }
+    // ChatGPT voice gateway: stateless Streamable HTTP MCP (src/integrations/voice-gateway.ts).
+    if (url.pathname === "/mcp") {
+      if (method !== "POST") {
+        res.writeHead(405, { ...SECURITY_HEADERS, Allow: "POST", "Content-Type": "application/json", "X-Request-Id": requestId });
+        return res.end(JSON.stringify({ jsonrpc: "2.0", error: { code: -32000, message: "Method not allowed" }, id: null }));
+      }
+      return handleMcp(req, res, await readJson(req));
+    }
     if (!url.pathname.startsWith("/api/")) throw notFound("Route");
     // Desktop connectors authenticate by device signature, not bearer token.
     const linked = await handleDeviceLink(db, req, url.pathname, method, () => res.destroyed || req.socket.destroyed);
@@ -438,7 +452,7 @@ export function createApp(deps: AppDeps): Server {
         send(res, 500, { error: "Internal error", requestId }, requestId);
       })
       .finally(() => {
-        if (req.url?.startsWith("/api/")) {
+        if (req.url?.startsWith("/api/") || req.url === "/mcp") {
           log("request", { requestId, method: req.method, path: req.url.split("?")[0], status: res.statusCode, ms: Math.round(performance.now() - started) });
         }
       });

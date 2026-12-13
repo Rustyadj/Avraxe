@@ -108,11 +108,11 @@ gen() { [[ -s "secrets/$1" ]] || { openssl rand -hex 32 > "secrets/$1"; log "gen
 gen postgres_password; gen sandbox_token; gen egress_key
 printf 'postgresql://avraxe:%s@postgres:5432/avraxe' "$(cat secrets/postgres_password)" > secrets/.database_url.tmp
 mv secrets/.database_url.tmp secrets/database_url
-for optional in model_key embedding_key telnyx_key voice_key; do [[ -e "secrets/$optional" ]] || : > "secrets/$optional"; done
+for optional in model_key embedding_key telnyx_key voice_key native_bridge_key; do [[ -e "secrets/$optional" ]] || : > "secrets/$optional"; done
 # postgres_password is read by the postgres entrypoint and the backup service, both as root.
 chown 0:0 secrets/postgres_password
 # Everything else is read by Avraxe processes as APP_UID; tool credentials only by the broker.
-chown "$APP_UID:$APP_GID" secrets/database_url secrets/model_key secrets/embedding_key secrets/telnyx_key secrets/voice_key secrets/sandbox_token secrets/egress_key
+chown "$APP_UID:$APP_GID" secrets/database_url secrets/model_key secrets/embedding_key secrets/telnyx_key secrets/voice_key secrets/native_bridge_key secrets/sandbox_token secrets/egress_key
 find secrets -maxdepth 1 -type f -exec chmod 0400 {} +
 chown -R "$APP_UID:$APP_GID" secrets/tools && chmod 0500 secrets/tools
 find secrets/tools -type f -exec chmod 0400 {} +
@@ -212,17 +212,25 @@ if [[ -z "$DOMAIN" ]]; then
 fi
 
 # 10. Route. Render, validate, then rename into place so Traefik never reads a partial file.
+# AVRAXE_ROUTE_SCOPE=mcp publishes only POST /mcp (ChatGPT voice gateway); the choice persists.
+ROUTE_SCOPE="${AVRAXE_ROUTE_SCOPE:-$(cat "$STATE_DIR/route_scope" 2>/dev/null || echo full)}"
+case "$ROUTE_SCOPE" in
+  mcp) TEMPLATE=deploy/traefik/avraxe-mcp.yml.template ;;
+  full) TEMPLATE=deploy/traefik/avraxe.yml.template ;;
+  *) die "AVRAXE_ROUTE_SCOPE must be full or mcp" ;;
+esac
 UPSTREAM_HOST="${TRAEFIK_UPSTREAM_HOST:-127.0.0.1}"
 rendered="$(mktemp)"
 trap 'rm -f "$rendered"' EXIT
 sed -e "s/__AVRAXE_DOMAIN__/$DOMAIN/g" -e "s/__AVRAXE_HOST_PORT__/$HOST_PORT/g" -e "s/__AVRAXE_HOST_PORT_B__/$HOST_PORT_B/g" \
     -e "s/__AVRAXE_UPSTREAM_HOST__/$UPSTREAM_HOST/g" -e "s/__TRAEFIK_ENTRYPOINT__/$TRAEFIK_ENTRYPOINT/g" \
-    -e "s/__TRAEFIK_CERT_RESOLVER__/$TRAEFIK_CERT_RESOLVER/g" deploy/traefik/avraxe.yml.template > "$rendered"
+    -e "s/__TRAEFIK_CERT_RESOLVER__/$TRAEFIK_CERT_RESOLVER/g" "$TEMPLATE" > "$rendered"
 if grep -q '__[A-Z_]*__' "$rendered"; then die "template not fully rendered"; fi
 if command -v python3 >/dev/null && python3 -c 'import yaml' 2>/dev/null; then python3 -c 'import sys,yaml; yaml.safe_load(open(sys.argv[1]))' "$rendered"; fi
 install -m 0644 "$rendered" "$TRAEFIK_DIR/.avraxe.yml.tmp"
 mv "$TRAEFIK_DIR/.avraxe.yml.tmp" "$TRAEFIK_DIR/avraxe.yml"
-log "route installed for https://$DOMAIN in $TRAEFIK_DIR/avraxe.yml — DNS for $DOMAIN must point at this host"
+printf '%s\n' "$ROUTE_SCOPE" > "$STATE_DIR/route_scope"
+log "route ($ROUTE_SCOPE) installed for https://$DOMAIN in $TRAEFIK_DIR/avraxe.yml — DNS for $DOMAIN must point at this host"
 
 cat <<MSG
 [avraxe-deploy] Next, once only:
