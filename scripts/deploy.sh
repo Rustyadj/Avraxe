@@ -116,6 +116,42 @@ chown "$APP_UID:$APP_GID" secrets/database_url secrets/model_key secrets/embeddi
 find secrets -maxdepth 1 -type f -exec chmod 0400 {} +
 chown -R "$APP_UID:$APP_GID" secrets/tools && chmod 0500 secrets/tools
 find secrets/tools -type f -exec chmod 0400 {} +
+# Model provider keys (keyFile entries of AVRAXE_MODEL_PROVIDERS_FILE), read by the API and worker only.
+mkdir -p secrets/providers && chown -R "$APP_UID:$APP_GID" secrets/providers && chmod 0500 secrets/providers
+find secrets/providers -type f -exec chmod 0400 {} +
+
+# Optional CPU embedding server (docker-compose.yml service "embeddings"). AVRAXE_EMBEDDINGS=1
+# enables it and is remembered; AVRAXE_EMBEDDINGS=0 disables it (recall falls back to lexical).
+LOCAL_EMBEDDING_URL=http://embeddings:8080/v1/embeddings
+if [[ "${AVRAXE_EMBEDDINGS:-}" == 0 && -f "$STATE_DIR/embeddings.env" ]]; then
+  compose rm -sf embeddings >/dev/null 2>&1 || true
+  rm -f "$STATE_DIR/embeddings.env"
+  unset COMPOSE_PROFILES AVRAXE_EMBEDDING_URL AVRAXE_EMBEDDING_MODEL AVRAXE_EMBEDDING_REVISION AVRAXE_EMBEDDING_QUERY_PREFIX
+  kept=(); for svc in "${SUPPORT_SERVICES[@]}"; do [[ "$svc" == embeddings ]] || kept+=("$svc"); done; SUPPORT_SERVICES=("${kept[@]}")
+  log "embedding server disabled; recall is lexical until another embedder is configured"
+elif [[ "${AVRAXE_EMBEDDINGS:-}" == 1 || -f "$STATE_DIR/embeddings.env" ]]; then
+  [[ -z "${AVRAXE_EMBEDDING_URL:-}" || "$AVRAXE_EMBEDDING_URL" == "$LOCAL_EMBEDDING_URL" ]] ||
+    die "AVRAXE_EMBEDDINGS=1 serves embeddings locally; unset AVRAXE_EMBEDDING_URL ($AVRAXE_EMBEDDING_URL) first"
+  if [[ ! -s secrets/embedding_key ]]; then
+    chmod 0600 secrets/embedding_key && openssl rand -hex 32 > secrets/embedding_key && chmod 0400 secrets/embedding_key
+    log "generated embedding_key"
+  fi
+  tei_model="${AVRAXE_TEI_MODEL:-BAAI/bge-small-en-v1.5}"
+  tei_revision="${AVRAXE_TEI_REVISION:-5c38ec7c405ec4b44b94cc5a9bb96e735b38267a}"
+  export COMPOSE_PROFILES=embeddings
+  prefetch_embedding_model "$tei_model" "$tei_revision" || die "could not fetch $tei_model@$tei_revision; nothing changed"
+  # Every ops script (lib.sh) loads this, so a rollback or restart keeps the same embedder.
+  mkdir -p "$STATE_DIR"
+  {
+    printf 'export COMPOSE_PROFILES=embeddings AVRAXE_APP_UID=%q AVRAXE_APP_GID=%q\n' "$APP_UID" "$APP_GID"
+    printf 'export AVRAXE_TEI_MODEL=%q AVRAXE_TEI_REVISION=%q\n' "$tei_model" "$tei_revision"
+    printf 'export AVRAXE_EMBEDDING_URL=%q AVRAXE_EMBEDDING_MODEL=%q AVRAXE_EMBEDDING_REVISION=%q\n' "$LOCAL_EMBEDDING_URL" "$tei_model" "$tei_revision"
+    # BGE v1.5 retrieval instruction for queries; passages are embedded as-is.
+    printf 'export AVRAXE_EMBEDDING_QUERY_PREFIX=%q\n' "${AVRAXE_EMBEDDING_QUERY_PREFIX-Represent this sentence for searching relevant passages: }"
+  } > "$STATE_DIR/embeddings.env.tmp" && mv "$STATE_DIR/embeddings.env.tmp" "$STATE_DIR/embeddings.env"
+  load_embedding_state
+  log "embedding server: $tei_model@$tei_revision (CPU)"
+fi
 
 # The egress proxy must never reach this host: deny all of its addresses.
 AVRAXE_EGRESS_DENY="$(hostname -I 2>/dev/null | tr -s ' ' '\n' | grep -v '^$' | paste -sd, -)"
@@ -149,6 +185,7 @@ rollback() {
 # 7. Supporting services (recreated only when their configuration changed).
 compose up -d --no-deps "${SUPPORT_SERVICES[@]}" || rollback
 wait_healthy 60 postgres sandbox-egress sandbox-broker || rollback
+if [[ " ${SUPPORT_SERVICES[*]} " == *" embeddings "* ]]; then wait_healthy 60 embeddings || rollback; fi
 
 # 8. Migrations, once, before any new code serves.
 compose run --rm --no-deps -T migrate || rollback

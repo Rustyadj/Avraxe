@@ -127,6 +127,18 @@ jobs:
         run: |
           sudo docker compose -p "$AVRAXE_PROJECT" exec -T backup bash -c \
             'ADMIN_URL="postgresql://avraxe:$(cat /run/secrets/postgres_password)@postgres:5432/postgres" BACKUP_DIR=/backups /scripts/restore-drill.sh'
+      - name: CPU embedding server (opt-in), authenticated, offline, used by the API
+        run: |
+          sudo --preserve-env=AVRAXE_PROJECT,AVRAXE_HOST_PORT,AVRAXE_IMAGE_TAG AVRAXE_BACKUP_DIR="$RUNNER_TEMP/backups" AVRAXE_EMBEDDINGS=1 scripts/deploy.sh
+          sudo docker compose -p "$AVRAXE_PROJECT" --profile embeddings exec -T app node --input-type=module -e "
+            import { readFileSync } from 'node:fs';
+            const url = 'http://embeddings:8080/v1/embeddings', body = JSON.stringify({ input: ['hello'] });
+            const key = readFileSync('/run/secrets/embedding_key', 'utf8').trim();
+            const anon = await fetch(url, { method: 'POST', headers: { 'content-type': 'application/json' }, body });
+            if (anon.status !== 401) throw new Error('embedding server accepted an unauthenticated request: ' + anon.status);
+            const r = await (await fetch(url, { method: 'POST', headers: { 'content-type': 'application/json', authorization: 'Bearer ' + key }, body })).json();
+            if (r.data[0].embedding.length !== 384) throw new Error('unexpected dimensions');"
+          sudo docker compose -p "$AVRAXE_PROJECT" logs app | grep -F '"semanticRecall":true'
       - name: Execution sandbox isolation, policy and persistence
         run: sudo docker compose -p "$AVRAXE_PROJECT" exec -T app node --experimental-strip-types --input-type=module - < test/e2e/sandbox-smoke.mjs
       - name: Encrypted off-site copy comes back, decrypts and restores

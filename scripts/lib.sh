@@ -24,6 +24,42 @@ API_SERVICES=(app app-b)
 # shellcheck disable=SC2034  # used by the scripts that source this file
 SUPPORT_SERVICES=(postgres backup sandbox-egress sandbox-broker)
 
+# The optional embedding server, as deploy.sh last configured it (.deploy/embeddings.env).
+load_embedding_state() {
+  [[ -f "$STATE_DIR/embeddings.env" ]] || return 0
+  # shellcheck disable=SC1091
+  . "$STATE_DIR/embeddings.env"
+  [[ " ${SUPPORT_SERVICES[*]} " == *" embeddings "* ]] || SUPPORT_SERVICES+=(embeddings)
+}
+load_embedding_state
+
+# prefetch_embedding_model <model> <revision>: put the pinned model into the embedding_models
+# volume, once. The serving container runs offline on an internal network, so the download
+# happens here, in a throwaway container of the same image with ordinary outbound access.
+prefetch_embedding_model() {
+  local image volume="${PROJECT}_embedding_models" name="${PROJECT}-embedding-fetch" snapshot
+  image="$(compose --profile embeddings config --images embeddings)" || return 1
+  snapshot="/data/models--${1//\//--}/snapshots/$2"
+  docker volume create "$volume" >/dev/null
+  if docker run --rm --network none -v "$volume:/data:ro" --entrypoint sh "$image" -c "test -f '$snapshot/config.json'"; then
+    return 0
+  fi
+  log "fetching embedding model $1@$2"
+  docker rm -f "$name" >/dev/null 2>&1 || true
+  docker run -d --name "$name" --cap-drop ALL --security-opt no-new-privileges -v "$volume:/data" \
+    -e HUGGINGFACE_HUB_CACHE=/data "$image" --model-id "$1" --revision "$2" --port 8080 >/dev/null || return 1
+  local ready=1
+  for _ in $(seq 1 150); do
+    if docker logs "$name" 2>&1 | grep -q 'Ready'; then ready=0; break; fi
+    [[ "$(docker inspect -f '{{.State.Running}}' "$name" 2>/dev/null)" == true ]] || break
+    sleep 2
+  done
+  docker logs --tail 5 "$name" 2>&1 | sed 's/^/  /' >&2 || true
+  docker rm -f "$name" >/dev/null 2>&1 || true
+  # Files are written by root inside the fetcher; the server reads them as the app uid.
+  [[ "$ready" == 0 ]] && docker run --rm --network none -v "$volume:/data" --entrypoint sh "$image" -c "chmod -R a+rX /data"
+}
+
 # Image tag of the running app container, or nothing.
 running_tag() {
   local id
