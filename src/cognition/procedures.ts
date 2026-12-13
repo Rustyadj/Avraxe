@@ -45,6 +45,25 @@ export async function verifyTraces(q: Queryable, tenantId: string, taskIds: stri
   return rows;
 }
 
+/**
+ * Content address of a procedure revision. Adapted from the Craft Sharing
+ * Protocol's pinned revisions: the digest covers every field that defines
+ * the procedure, so an approval or an injection names one exact revision.
+ */
+export function revisionDigest(p: {
+  procedure_key: string; version: number; objective: string; preconditions: unknown; applicability: unknown; strategy: string;
+  evidence_task_ids: string[]; failure_modes: unknown; verification_method: string; dependencies: unknown;
+}): string {
+  const canonical = (value: unknown): string => Array.isArray(value) ? `[${value.map(canonical).join(",")}]`
+    : value && typeof value === "object" ? `{${Object.keys(value).sort().map((k) => `${JSON.stringify(k)}:${canonical((value as Record<string, unknown>)[k])}`).join(",")}}`
+    : JSON.stringify(value);
+  return "sha256:" + sha256(canonical({
+    procedure_key: p.procedure_key, version: p.version, objective: p.objective, preconditions: p.preconditions, applicability: p.applicability,
+    strategy: p.strategy, evidence_task_ids: [...p.evidence_task_ids].sort(), failure_modes: p.failure_modes,
+    verification_method: p.verification_method, dependencies: p.dependencies,
+  }));
+}
+
 export async function proposeProcedure(db: Db, principal: Principal, agentId: string, body: Record<string, unknown>) {
   requirePermission(principal, "write");
   if (principal.agentId && principal.agentId !== agentId) throw forbidden();
@@ -75,13 +94,17 @@ export async function proposeProcedure(db: Db, principal: Principal, agentId: st
     const prior = (await tx.query<{ id: string; version: number }>(
       "SELECT id, version FROM procedures WHERE tenant_id = $1 AND agent_id = $2 AND procedure_key = $3 ORDER BY version DESC LIMIT 1",
       [principal.tenantId, agentId, key])).rows[0];
+    const version = (prior?.version ?? 0) + 1;
+    const digest = revisionDigest({ procedure_key: key, version, objective: fields.objective, preconditions: fields.preconditions, applicability,
+      strategy: fields.strategy, evidence_task_ids: evidence, failure_modes: fields.failureModes, verification_method: fields.verificationMethod,
+      dependencies: fields.dependencies });
     const { rows } = await tx.query(
       `INSERT INTO procedures (tenant_id, agent_id, procedure_key, version, scope, status, objective, preconditions, applicability, strategy,
-         evidence_task_ids, failure_modes, verification_method, dependencies, proposed_by, owner_principal, predecessor_id)
-       VALUES ($1, $2, $3, $4, $5, 'proposed', $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16) RETURNING *`,
-      [principal.tenantId, agentId, key, (prior?.version ?? 0) + 1, scope, fields.objective, JSON.stringify(fields.preconditions), JSON.stringify(applicability),
+         evidence_task_ids, failure_modes, verification_method, dependencies, proposed_by, owner_principal, predecessor_id, revision_digest)
+       VALUES ($1, $2, $3, $4, $5, 'proposed', $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17) RETURNING *`,
+      [principal.tenantId, agentId, key, version, scope, fields.objective, JSON.stringify(fields.preconditions), JSON.stringify(applicability),
         fields.strategy, evidence, JSON.stringify(fields.failureModes), fields.verificationMethod, JSON.stringify(fields.dependencies),
-        principal.principalId, principal.agentId ? null : principal.principalId, prior?.id ?? null],
+        principal.principalId, principal.agentId ? null : principal.principalId, prior?.id ?? null, digest],
     );
     await emit(tx, principal.tenantId, "procedure.proposed", rows[0].id, { agentId, procedureKey: key, version: rows[0].version, by: principal.principalId });
     return { ...rows[0], traces };
@@ -105,11 +128,21 @@ export async function decideProcedure(db: Db, principal: Principal, procedureId:
       const { rows } = await tx.query("UPDATE procedures SET status = 'rejected', decided_at = clock_timestamp() WHERE id = $1 RETURNING *", [p.id]);
       return rows[0];
     }
+    // The owner approves one exact revision. A stored row that no longer matches its digest is refused.
+    // Revisions proposed before migration 018 have no stored digest: pin the current content now.
+    if (p.revision_digest === null) {
+      p.revision_digest = revisionDigest(p);
+      await tx.query("UPDATE procedures SET revision_digest = $2 WHERE id = $1", [p.id, p.revision_digest]);
+    }
+    if (revisionDigest(p) !== p.revision_digest) throw conflict("Procedure content does not match its revision digest");
+    if (body.revisionDigest !== undefined && body.revisionDigest !== p.revision_digest) {
+      throw conflict("The approved revision digest does not match this procedure revision");
+    }
     const traces = await verifyTraces(tx, principal.tenantId, p.evidence_task_ids);
     const failureModes = (p.failure_modes as string[]).length ? ` Known failure modes: ${(p.failure_modes as string[]).join("; ")}.` : "";
     const memory = await insertMemory(tx, {
       tenantId: principal.tenantId, agentId: p.agent_id, scope: p.scope, kind: "procedural", epistemic: "verified_fact", originTrust: trustOfRole(principal.role, false),
-      derivation: "lesson", importance: 0.85, verifiedTaskId: traces[0]!.taskId, recordedBy: principal.principalId, source: `procedure:${p.procedure_key}@${p.version}`,
+      derivation: "lesson", importance: 0.85, verifiedTaskId: traces[0]!.taskId, recordedBy: principal.principalId, source: `procedure:${p.procedure_key}@${p.version}#${p.revision_digest}`,
       reason: "Approved evidence-linked procedure",
       content: clip(`Procedure ${p.procedure_key} v${p.version} (${p.applicability.capability ?? "general"}): ${p.objective}. Strategy: ${p.strategy}. Verify by: ${p.verification_method}.${failureModes}`, 3900),
     });
@@ -192,7 +225,13 @@ export async function valueReport(db: Db, principal: Principal, agentId: string)
        FROM memory_state s JOIN memory_versions m ON m.tenant_id = s.tenant_id AND m.logical_id = s.logical_id AND m.recorded_to IS NULL AND m.erased_at IS NULL
       WHERE s.tenant_id = $1 AND s.agent_id = $2 AND (s.injected_count > 0 OR s.useful_count > 0 OR s.harmful_count > 0)
       ORDER BY value_score DESC, s.injected_count DESC LIMIT 100`, [principal.tenantId, agentId])).rows;
-  return { procedures, memories, note: "measurable requires at least three applicable runs before and after approval; value_score uses credited outcomes and feedback, not retrieval counts" };
+  // Model usage for context. It is not attributed to any memory or procedure.
+  const usage = (await db.query(
+    `SELECT count(*)::int AS model_calls, count(input_tokens)::int AS calls_with_usage,
+            coalesce(sum(input_tokens), 0)::bigint AS input_tokens, coalesce(sum(output_tokens), 0)::bigint AS output_tokens
+       FROM tasks WHERE tenant_id = $1 AND agent_id = $2 AND kind = 'chat' AND status = 'succeeded' AND finished_at > clock_timestamp() - interval '30 days'`,
+    [principal.tenantId, agentId])).rows[0];
+  return { procedures, memories, usage30d: usage, note: "measurable requires at least three applicable runs before and after approval; value_score uses credited outcomes and feedback, not retrieval counts" };
 }
 
 /** Explicit usefulness feedback on a memory, optionally tied to the task it informed. */

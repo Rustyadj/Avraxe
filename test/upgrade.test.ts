@@ -200,3 +200,43 @@ test("Phase 10 upgrades populated release 015 and backfills provenance", async (
     await drop();
   }
 });
+
+test("018 upgrades a populated production-history database (001-016): additive, checksummed, idempotent", async () => {
+  const { db, drop } = await testDatabase({ applyMigrations: false });
+  try {
+    const migrations = await loadMigrations();
+    const last = migrations.findIndex(({ version }) => version === "016_cognitive_memory");
+    await withTransaction(db, async (tx) => {
+      await tx.query(`CREATE TABLE schema_migrations (
+        version text PRIMARY KEY, checksum text NOT NULL, applied_at timestamptz NOT NULL DEFAULT clock_timestamp())`);
+      for (const migration of migrations.slice(0, last + 1)) {
+        await tx.query(migration.sql);
+        await tx.query("INSERT INTO schema_migrations(version, checksum) VALUES ($1, $2)", [migration.version, migration.checksum]);
+      }
+    });
+    const { token } = await bootstrapTenant(db, { tenantName: "Release d7be9ae tenant", ownerName: "Owner" });
+    const principal = await authenticate(db, "Bearer " + token);
+    const agent = await createAgent(db, principal, { name: "Existing agent", role: "Operator" });
+    // A completed chat and a proposed procedure written as release 016 wrote them.
+    const task = (await db.query<{ id: string }>(`INSERT INTO tasks (tenant_id, agent_id, kind, input, idempotency_key, at_most_once, runtime, requested_model, status, output, requested_by, finished_at)
+      VALUES ($1, $2, 'chat', '{"message":"hi"}', gen_random_uuid()::text, false, 'echo', 'echo', 'succeeded', '{"answer":"hello"}', $3, clock_timestamp()) RETURNING id`,
+      [principal.tenantId, agent.id, principal.principalId])).rows[0]!;
+    const memory = await legacyMemory(db, principal, agent.id, "Fact recorded by release 016", "legacy");
+    const pending = migrations.slice(last + 1).map(({ version }) => version);
+    assert.ok(pending.includes("018_usage_and_procedure_revisions"));
+    assert.deepEqual(await migrate(db), pending);
+    assert.deepEqual(await migrate(db), [], "a second run applies nothing");
+    assert.equal(await schemaIsCurrent(db), true);
+    const row = (await db.query("SELECT status, output, input_tokens, output_tokens, cost_usd FROM tasks WHERE id = $1", [task.id])).rows[0];
+    assert.deepEqual(row, { status: "succeeded", output: { answer: "hello" }, input_tokens: null, output_tokens: null, cost_usd: null },
+      "existing tasks are preserved and usage is not invented");
+    const found = await recall(db, principal, agent.id, "Fact recorded by release 016", { validAt: null, knownAt: null });
+    assert.equal(found.results[0]?.memory.id, memory.id);
+    // Checksum validation: an edited, already-applied migration is refused.
+    await db.query("UPDATE schema_migrations SET checksum = 'edited' WHERE version = '016_cognitive_memory'");
+    await assert.rejects(migrate(db), /016_cognitive_memory was modified/);
+    assert.equal(await schemaIsCurrent(db), false);
+  } finally {
+    await drop();
+  }
+});
