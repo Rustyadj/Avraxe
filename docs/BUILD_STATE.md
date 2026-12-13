@@ -1,5 +1,28 @@
 # Build state
 
+## ChatGPT integration repair, gateway 1.1 (2026-12-13, branch `claude/ecstatic-einstein-z0w8bc`)
+
+Owner report: ChatGPT recognizes @Avraxe OS but cannot invoke `list_agents`. Root causes and fixes in
+`docs/integrations/CHATGPT_VOICE_INTEGRATION.md` ("Repair"). Summary: gateway answered 406 to a narrow `Accept`
+and the relay forwarded the caller's; relay passed gateway 401/`WWW-Authenticate` to ChatGPT as a sign-in
+challenge; relay errors lacked JSON-RPC ids; strict argument checks refused nulls/extra keys/free-text IDs;
+availability ignored the host bridge. Canonical tools `list_agents`, `get_agent_status`, `message_agent`,
+`assign_task`, `get_task_status`, `list_tasks`, `cancel_task`, `system_health` (old `avraxe_*` names still callable).
+Relay `GET /health` checks the whole chain without secrets.
+
+```
+node_modules/.bin/tsc -p .                                       → pass
+node --test test/voice-gateway.test.ts (real Postgres 16+pgvector) → 11/11 pass (3 new: compatibility, bridge-aware roster, full chain client→relay→gateway→worker)
+node --test integrations/chatgpt/site-relay/test/relay.test.js     → 5/5 pass
+npm test                                                         → 144/144 pass
+regression check: with Accept normalization removed, initialize with Accept: application/json → 406 (test fails as expected)
+```
+
+Not done from this session (no VPS shell, no ChatGPT login): production deploy, Site republish, iPhone tests.
+Owner steps 1–6 in the integration doc. Live probes made: relay `/mcp` → Sites OAuth 401 (published, signed-in
+only); gateway `/mcp` without token → 401; DNS has A 187.124.66.30 and AAAA 2a02:4780:4:d29c::1.
+
+
 ## ChatGPT voice gateway (2026-12-13, branch `claude/chatgpt-voice-gateway`)
 
 Authenticated Streamable-HTTP MCP gateway at `/mcp` (24 tools) over the existing kernel, migration 023
