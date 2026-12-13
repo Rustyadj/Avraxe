@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { createAgent } from "../src/agents/agents.ts";
 import { openAiCompatibleEmbedder, toVectorLiteral } from "../src/memory/embeddings.ts";
+import { httpReranker } from "../src/memory/rerank.ts";
 import { ensureVectorIndex, HNSW_EF_SEARCH, recall, type RetrievalProfile } from "../src/memory/retrieval.ts";
 import { tenant, testDatabase } from "../test/helpers.ts";
 
@@ -22,6 +23,11 @@ const model = process.env.AVRAXE_BEIR_EMBEDDING_MODEL ?? "BAAI/bge-small-en-v1.5
 const vectorD = Number(process.env.AVRAXE_BEIR_VECTOR_DIMENSIONS ?? 384);
 const prefix = process.env.AVRAXE_BEIR_QUERY_PREFIX ?? "Represent this sentence for searching relevant passages: ";
 if (!Number.isSafeInteger(vectorD) || vectorD < 1 || vectorD > 16000) throw new Error("Invalid vector dimensions");
+// Optional second stage: a loopback /v1/rerank endpoint (scripts/beir-local-encoder.py --rerank-model).
+const rerankUrl = process.env.AVRAXE_BEIR_RERANK_URL;
+const rerankModel = process.env.AVRAXE_BEIR_RERANK_MODEL ?? "Xenova/ms-marco-MiniLM-L-6-v2";
+const rerankDepth = Number(process.env.AVRAXE_BEIR_RERANK_DEPTH ?? 30);
+const reranker = rerankUrl ? httpReranker({ url: rerankUrl, model: rerankModel, apiKey: "loopback-benchmark", timeoutMs: 30_000 }) : null;
 // "exact" scans the scoped candidates; "hnsw" builds the partial expression index and uses it.
 const indexModes = (process.env.AVRAXE_BEIR_INDEX ?? "exact").split(",");
 if (indexModes.some((mode) => mode !== "exact" && mode !== "hnsw")) throw new Error("AVRAXE_BEIR_INDEX takes exact and/or hnsw");
@@ -128,8 +134,9 @@ try {
             const start = performance.now();
             const result = await recall(db, principal, agent.id, query, now, {
               profile: profile === "lexical" ? "balanced" : profile as RetrievalProfile, embedder, maxVectorDistance: 0.8,
-              approximate: indexMode === "hnsw",
+              approximate: indexMode === "hnsw", reranker: profile === "lexical" ? null : reranker, rerankDepth,
             });
+            if (result.rerankUnavailable) throw new Error(result.rerankUnavailable);
             if (embedder && result.vectorUnavailable?.startsWith("query embedding failed")) throw new Error(result.vectorUnavailable);
             const elapsed = performance.now() - start;
             const ranked = result.results.map(({ memory }) => memory.source);
@@ -140,7 +147,8 @@ try {
         }
         const mean = (key: "recall5" | "recall10" | "rr") => measurements.reduce((sum, row) => sum + row[key], 0) / measurements.length;
         const latencies = measurements.map(({ elapsed }) => elapsed).sort((a, b) => a - b);
-        const result = { profile, index: indexMode, ...(indexMode === "hnsw" ? { efSearch: HNSW_EF_SEARCH, indexBuildMs } : {}), memories: count, semanticQueries: measurements.filter((row) => row.semantic).length, recallAt5: mean("recall5"), recallAt10: mean("recall10"), mrr: mean("rr"),
+        const result = { profile, index: indexMode, ...(indexMode === "hnsw" ? { efSearch: HNSW_EF_SEARCH, indexBuildMs } : {}),
+          ...(reranker && profile !== "lexical" ? { reranker: rerankModel, rerankDepth } : {}), memories: count, semanticQueries: measurements.filter((row) => row.semantic).length, recallAt5: mean("recall5"), recallAt10: mean("recall10"), mrr: mean("rr"),
           p50ms: latencies[Math.ceil(latencies.length * 0.5) - 1], p95ms: latencies[Math.ceil(latencies.length * 0.95) - 1] };
         results.push(result);
         console.error(JSON.stringify(result));

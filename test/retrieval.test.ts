@@ -6,6 +6,7 @@ import { createAgent } from "../src/agents/agents.ts";
 import { correct, observe } from "../src/memory/memory.ts";
 import { backfillEmbeddings, ensureVectorIndex, recall } from "../src/memory/retrieval.ts";
 import type { Embedder } from "../src/memory/embeddings.ts";
+import type { Reranker } from "../src/memory/rerank.ts";
 import { assembleContext } from "../src/lib/neural-engine/context-assembly.ts";
 
 let db: Db;
@@ -178,4 +179,20 @@ test("the HNSW expression index serves approximate recall with the same scoping 
   assert.deepEqual(approx.results.map((r) => r.memory.id), exact.results.map((r) => r.memory.id));
   assert.equal(approx.results[0]?.memory.id, car.id);
   assert.ok(!approx.results.some((r) => r.memory.agent_id === b.id), "another agent's private memory stays out of the indexed path");
+});
+
+test("a reranker reorders the fused candidates; a failing reranker falls back to fused order and says so", async () => {
+  const { principal } = await tenant(db);
+  const a = await createAgent(db, principal, { name: "A", role: "R" });
+  await observe(db, principal, a.id, { content: "Deploy notes: the deploy runs at noon", source: "owner" });
+  const target = await observe(db, principal, a.id, { content: "Deploy rollback requires the release tag", source: "owner" });
+  const prefers: Reranker = { model: "fake-ce", async score(_q, docs) { return docs.map((d) => (d.includes("rollback") ? 9 : 0)); } };
+  const ranked = await recall(db, principal, a.id, "deploy", now, { reranker: prefers });
+  assert.equal(ranked.results[0]?.memory.id, target.id);
+  assert.ok(ranked.results[0]?.factors.some((f) => f.name === "rerank"));
+  assert.equal(ranked.rerankUnavailable, null);
+  const down: Reranker = { model: "fake-ce", async score() { throw new Error("Rerank request failed (HTTP 503)"); } };
+  const fallback = await recall(db, principal, a.id, "deploy", now, { reranker: down });
+  assert.equal(fallback.results.length, 2);
+  assert.equal(fallback.rerankUnavailable, "rerank failed (HTTP 503)");
 });

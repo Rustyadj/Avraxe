@@ -22,8 +22,13 @@ const model = process.env.AVRAXE_BEIR_EMBEDDING_MODEL ?? "minishlab/potion-base-
 const input = JSON.parse(await readFile(dataset, "utf8")) as History[];
 const perTypeLimit = Number(process.env.AVRAXE_LONGMEMEVAL_PER_TYPE ?? 5);
 if (!Number.isInteger(perTypeLimit) || perTypeLimit < 0 || perTypeLimit > 500) throw new Error("Invalid per-type limit");
+const types = process.env.AVRAXE_LONGMEMEVAL_TYPES?.split(",");
+// "baseline" disables event-time reasoning; "events" enables it. Both run on identical data.
+const variants = (process.env.AVRAXE_LONGMEMEVAL_VARIANTS ?? "events").split(",");
+if (variants.some((v) => v !== "baseline" && v !== "events")) throw new Error("AVRAXE_LONGMEMEVAL_VARIANTS takes baseline and/or events");
 const counts = new Map<string, number>();
 const cases = input.filter((sample) => {
+  if (types && !types.includes(sample.question_type)) return false;
   const count = counts.get(sample.question_type) ?? 0;
   if ((perTypeLimit > 0 && count >= perTypeLimit) || !sample.answer_session_ids.length || sample.question_id.endsWith("_abs")) return false;
   counts.set(sample.question_type, count + 1);
@@ -41,7 +46,8 @@ function chunks(whole: string): string[] {
 }
 
 const embedder = openAiCompatibleEmbedder({ url: provider, apiKey: "loopback-benchmark", model });
-const profiles = ["lexical", "balanced", "dense"] as const;
+const profiles = (process.env.AVRAXE_LONGMEMEVAL_PROFILES ?? "lexical,balanced,dense").split(",")
+  .flatMap((profile) => variants.map((variant) => `${profile}${variant === "events" ? "" : ":baseline"}`));
 const { db, drop } = await testDatabase();
 const results: { profile: string; type: string; recall: number; reciprocalRank: number; elapsed: number }[] = [];
 let documents = 0;
@@ -74,12 +80,13 @@ try {
     const gold = new Set(sample.answer_session_ids);
     for (const profile of profiles) {
       // A single query per profile with a separate embedder object includes uncached inference.
-      const queryEmbedder = profile === "lexical" ? null : openAiCompatibleEmbedder({ url: provider, apiKey: "loopback-benchmark", model });
+      const [base, variant] = profile.split(":");
+      const queryEmbedder = base === "lexical" ? null : openAiCompatibleEmbedder({ url: provider, apiKey: "loopback-benchmark", model });
       const start = performance.now();
       const hit = await recall(db, principal, agent.id, sample.question,
         { validAt: instant(sample.question_date), knownAt: null },
-        { embedder: queryEmbedder, profile: (profile === "lexical" ? "balanced" : profile) as RetrievalProfile,
-          limit: 80, maxVectorDistance: 0.8 });
+        { embedder: queryEmbedder, profile: (base === "lexical" ? "balanced" : base) as RetrievalProfile,
+          limit: 80, maxVectorDistance: 0.8, eventReasoning: variant !== "baseline" });
       const elapsed = performance.now() - start;
       if (queryEmbedder && hit.vectorUnavailable?.startsWith("query embedding failed")) throw new Error(hit.vectorUnavailable);
       const sessions = [...new Set(hit.results.map(({ memory }) => memory.source))].slice(0, 10);
