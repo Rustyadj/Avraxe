@@ -61,9 +61,15 @@
       <section id="tasks" class="tab" hidden><div class="columns balanced"><article><h2>Task queue</h2><button id="reloadTasks" class="secondary">Refresh</button><div id="taskRows"></div></article>
         <article><h2>Execution evidence</h2><div id="taskEvidence"></div></article></div></section>
       <section id="workstations" class="tab" hidden><div class="columns balanced"><article><h2>Persistent workspace</h2><div id="workstationStatus"></div><form id="provision" data-owner>
-        <label>Profile<select name="profile"><option value="shell">Shell</option><option value="browser">Browser</option><option value="agents">Agent runtimes</option></select></label><button>Verify workspace</button>
+        <label>Profile<select name="profile"><option value="shell">Shell</option><option value="browser">Browser and desktop</option><option value="agents">Agent runtimes</option></select></label><button>Verify workspace</button>
         </form></article><article data-owner><h2>Owner terminal</h2><form id="terminalForm"><label>Shell command<textarea name="command" required maxlength="2000" placeholder="pwd"></textarea></label>
-          <div class="actions"><button>Run command</button><button id="stopTerminal" type="button" class="secondary" disabled>Cancel command</button></div></form><pre id="terminalOutput" class="terminal" aria-live="polite"></pre></article></div></section>
+          <div class="actions"><button>Run command</button><button id="stopTerminal" type="button" class="secondary" disabled>Cancel command</button></div></form><pre id="terminalOutput" class="terminal" aria-live="polite"></pre></article></div>
+        <article id="desktopPanel" data-owner hidden><div class="actions">
+          <button id="openDesktop" type="button">Open desktop</button>
+          <button id="closeDesktop" class="secondary" type="button" hidden>Close viewer</button>
+        </div><p id="desktopStatus" role="status"></p>
+        <img id="desktopFrame" class="desktop-frame" alt="Interactive agent desktop. Click to focus. Shift+Escape returns focus to the console." tabindex="0" draggable="false" hidden>
+        </article></section>
       <section id="devices" class="tab" hidden><div class="columns balanced"><article><h2>Devices</h2><div id="deviceRows"></div></article><article data-owner>
         <h2>Enroll a device</h2><form id="enroll"><label>Device name<input name="name" required></label><button>Create one-time code</button></form><output id="enrollment"></output>
         <div class="actions"><a href="/connector/install-linux.sh" download>Linux installer</a><a href="/connector/install-windows.ps1" download>Windows installer</a></div><div id="deviceDetail"></div></article></div></section>

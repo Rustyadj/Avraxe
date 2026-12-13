@@ -134,6 +134,41 @@ test("Git records only the current canonical projection and keeps tenant scope",
   } finally { await server.close(); }
 });
 
+test("graphical workstations require owner authority, a browser workspace, and bounded input", async () => {
+  const owner = await tenant(db), other = await tenant(db);
+  const agent = await createAgent(db, owner.principal, { name: "Desktop operator", role: "Operator" });
+  const scoped = await createPrincipal(db, owner.principal, { name: "Bound viewer", role: "viewer", agentId: agent.id });
+  const sessionId = crypto.randomUUID();
+  const seen: unknown[] = [];
+  const server = await fixture({
+    id: "container",
+    async open() { throw new Error("unexpected open"); },
+    async close() {},
+    async probe() {},
+    async run() { throw new Error("unexpected terminal"); },
+    async desktop(scope, action) {
+      assert.equal(scope.tenantId, owner.principal.tenantId);
+      assert.equal(scope.agentId, agent.id);
+      seen.push(action);
+      return action.kind === "frame" ? { frame: "image", width: 1024, height: 768, sessionId } : null;
+    },
+  });
+  const path = `agents/${agent.id}/workstation/desktop`;
+  try {
+    assert.equal((await server.call(path, owner.token)).status, 404);
+    await db.query(`INSERT INTO agent_workstations(tenant_id,agent_id,provider,profile,workspace,verified_at)
+      VALUES($1,$2,'container','browser',$3,clock_timestamp())`, [owner.principal.tenantId, agent.id, "agent-" + agent.id.replaceAll("-", "")]);
+    assert.equal((await server.call(path, other.token)).status, 404);
+    assert.equal((await server.call(path, scoped.token)).status, 403);
+    assert.deepEqual(await (await server.call(path, owner.token)).json(), { frame: "image", width: 1024, height: 768, sessionId });
+    assert.equal((await server.call(path, owner.token, "POST", { kind: "key", key: "ctrl+--help", sessionId })).status, 400);
+    assert.equal((await server.call(path, owner.token, "POST", { kind: "click", x: 1024, y: 0, button: 1, sessionId })).status, 400);
+    const input = { kind: "text", value: " ", sessionId };
+    assert.equal((await server.call(path, owner.token, "POST", input)).status, 200);
+    assert.deepEqual(seen, [{ kind: "frame" }, input]);
+  } finally { await server.close(); }
+});
+
 test("Telnyx verifies raw bytes, rejects stale signatures, deduplicates delivery and scopes history", async () => {
   const owner = await tenant(db), other = await tenant(db);
   const agent = await createAgent(db, owner.principal, { name: "Messages", role: "Operator" });

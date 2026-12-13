@@ -2,6 +2,7 @@ const $ = (id) => document.getElementById(id);
 const tabs = [...document.querySelectorAll("[data-tab]")];
 let token = "", identity = null, roster = [], agent = null, selectedMemory = null, activeTab = "command", terminal = null;
 let selection = 0;
+let desktop = null;
 const finalTasks = new Set(["succeeded", "failed", "cancelled", "needs_review"]);
 const formatTime = (time) => time ? new Date(time).toLocaleString() : "";
 const error = (value) => { $("error").textContent = value?.message ?? String(value); };
@@ -82,6 +83,7 @@ async function refreshRoster() {
   if (agent) $("agents").value = agent.id;
 }
 async function selectTab(id) {
+  closeDesktop();
   activeTab = id;
   const generation = ++selection;
   $("error").textContent = "";
@@ -108,6 +110,7 @@ $("agents").onchange = () => {
   selectTab(activeTab);
 };
 function disconnect() {
+  closeDesktop();
   token = "";
   identity = null;
   roster = [];
@@ -221,6 +224,7 @@ const loaders = {
     if (!agent) return;
     const view = await api(agentPath("workstation"));
     if (generation !== selection) return;
+    $("desktopPanel").hidden = !owner() || view.workstation?.profile !== "browser";
     $("workstationStatus").replaceChildren();
     item($("workstationStatus"), view.workstation?.workspace ?? (view.configured ? "Workspace pending verification" : "Broker unavailable"),
       view.workstation ? view.workstation.profile + " · verified " + formatTime(view.workstation.verified_at) : "");
@@ -360,6 +364,7 @@ bind("enroll", async (input) => {
   $("enrollment").textContent = entry.code + " · expires " + formatTime(entry.expiresAt);
 });
 bind("provision", async (input) => {
+  closeDesktop();
   await api(agentPath("workstation"), "POST", input);
   await loaders.workstations(selection);
 });
@@ -390,6 +395,120 @@ bind("terminalForm", async (v) => {
     else throw failure;
   } finally {
     if (terminal === controller) { terminal = null; $("stopTerminal").disabled = true; }
+  }
+});
+const desktopFrame = $("desktopFrame");
+function closeDesktop() {
+  desktop?.controller.abort();
+  if (desktop?.image) URL.revokeObjectURL(desktop.image);
+  desktop = null;
+  desktopFrame.removeAttribute("src");
+  desktopFrame.hidden = true;
+  $("openDesktop").hidden = false;
+  $("closeDesktop").hidden = true;
+  $("desktopStatus").textContent = "";
+}
+async function desktopRequest(viewer, input) {
+  const response = await request(viewer.path, input ? "POST" : "GET", input, viewer.controller.signal);
+  const data = await response.json();
+  if (!response.ok) {
+    const failure = new Error(data.error ?? "The desktop request failed");
+    failure.status = response.status;
+    throw failure;
+  }
+  return data;
+}
+async function refreshDesktop(viewer) {
+  try {
+    await viewer.input;
+    if (desktop !== viewer) return;
+    viewer.refresh = desktopRequest(viewer);
+    const { frame, width, height, sessionId } = await viewer.refresh;
+    if (desktop !== viewer) return;
+    viewer.sessionId = sessionId;
+    const bytes = Uint8Array.from(atob(frame), (character) => character.charCodeAt(0));
+    const previous = viewer.image;
+    viewer.image = URL.createObjectURL(new Blob([bytes], { type: "image/jpeg" }));
+    desktopFrame.width = width;
+    desktopFrame.height = height;
+    desktopFrame.src = viewer.image;
+    desktopFrame.hidden = false;
+    if (previous) URL.revokeObjectURL(previous);
+    $("desktopStatus").textContent = "";
+  } catch (failure) {
+    if (desktop !== viewer) return;
+    if (failure.status !== 409) {
+      closeDesktop();
+      $("desktopStatus").textContent = failure.message;
+      return;
+    }
+  }
+  if (desktop === viewer) setTimeout(() => refreshDesktop(viewer), 650);
+}
+$("openDesktop").onclick = () => {
+  desktop = { controller: new AbortController(), path: agentPath("workstation/desktop"), input: Promise.resolve(), queued: 0 };
+  $("openDesktop").hidden = true;
+  $("closeDesktop").hidden = false;
+  $("desktopStatus").textContent = "Opening desktop…";
+  void refreshDesktop(desktop);
+};
+$("closeDesktop").onclick = closeDesktop;
+function desktopInput(input) {
+  const viewer = desktop;
+  if (!viewer?.sessionId || viewer.queued >= 32) return;
+  const sessionId = viewer.sessionId;
+  viewer.queued++;
+  viewer.input = viewer.input.then(async () => {
+    await viewer.refresh?.catch(() => {});
+    if (desktop === viewer && sessionId === viewer.sessionId) await desktopRequest(viewer, { ...input, sessionId });
+  }).catch((failure) => {
+    if (desktop === viewer) $("desktopStatus").textContent = failure.message;
+  }).finally(() => { viewer.queued--; });
+}
+function desktopPoint(event) {
+  const bounds = desktopFrame.getBoundingClientRect();
+  const x = Math.max(0, Math.min(desktopFrame.width - 1, Math.floor((event.clientX - bounds.left) * desktopFrame.width / bounds.width)));
+  const y = Math.max(0, Math.min(desktopFrame.height - 1, Math.floor((event.clientY - bounds.top) * desktopFrame.height / bounds.height)));
+  return { x, y };
+}
+desktopFrame.addEventListener("pointerdown", (event) => {
+  if (event.button > 2 || !desktop) return;
+  event.preventDefault();
+  desktopFrame.focus();
+  desktop.pointerStart = desktopPoint(event);
+  desktopFrame.setPointerCapture(event.pointerId);
+});
+desktopFrame.addEventListener("pointerup", (event) => {
+  const start = desktop?.pointerStart;
+  if (!start || event.button > 2) return;
+  delete desktop.pointerStart;
+  const end = desktopPoint(event);
+  const moved = Math.hypot(end.x - start.x, end.y - start.y) > 4;
+  if (event.button === 0 && moved) desktopInput({ kind: "drag", start, end });
+  else desktopInput({ kind: "click", ...end, button: event.button + 1 });
+});
+desktopFrame.addEventListener("contextmenu", (event) => event.preventDefault());
+desktopFrame.addEventListener("wheel", (event) => {
+  event.preventDefault();
+  if (event.deltaY) desktopInput({ kind: "click", ...desktopPoint(event), button: event.deltaY < 0 ? 4 : 5 });
+}, { passive: false });
+desktopFrame.addEventListener("keydown", (event) => {
+  if (event.metaKey || event.isComposing) return;
+  if (event.shiftKey && event.key === "Escape") {
+    event.preventDefault();
+    $("closeDesktop").focus();
+    return;
+  }
+  const named = { Enter: "Return", Backspace: "BackSpace", ArrowUp: "Up", ArrowDown: "Down", ArrowLeft: "Left",
+    ArrowRight: "Right", PageUp: "Prior", PageDown: "Next", " ": "space" };
+  if ([...event.key].length === 1 && !event.ctrlKey && !event.altKey) {
+    event.preventDefault();
+    desktopInput({ kind: "text", value: event.key });
+  } else if (Object.hasOwn(named, event.key) || /^(?:[A-Za-z0-9]|Delete|Escape|Tab|Home|End|Insert|F(?:[1-9]|1[0-2]))$/.test(event.key)) {
+    event.preventDefault();
+    const modifiers = [event.ctrlKey && "ctrl", event.altKey && "alt", event.shiftKey && "shift"].filter(Boolean);
+    const key = named[event.key] ?? (event.key.length === 1 ? event.key.toLowerCase() : event.key);
+    desktopInput({ kind: "key", key: [...modifiers, key].join("+") });
   }
 });
 $("reloadTasks").onclick = () => loaders.tasks(selection).catch(error);

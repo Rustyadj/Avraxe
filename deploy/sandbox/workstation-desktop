@@ -1,0 +1,30 @@
+#!/usr/bin/env bash
+set -euo pipefail
+export DISPLAY=:77
+
+case "${1:-}" in
+  start)
+    Xvfb "$DISPLAY" -screen 0 1024x768x24 -nolisten tcp -noreset &
+    display_pid=$!
+    trap 'kill "$display_pid" 2>/dev/null || true' EXIT
+    for _ in {1..40}; do
+      if xdpyinfo >/dev/null 2>&1; then break; fi
+      sleep 0.1
+    done
+    xdpyinfo >/dev/null
+    openbox &
+    xterm -geometry 104x35+32+32 -title 'Avraxe workstation' &
+    wait "$display_pid"
+    ;;
+  frame)
+    import -window root -quality 75 jpeg:- | base64 -w0
+    ;;
+  text)
+    exec xdotool type --clearmodifiers -- "$AVRAXE_DESKTOP_TEXT"
+    ;;
+  input)
+    shift
+    exec xdotool "$@"
+    ;;
+  *) exit 2 ;;
+esac

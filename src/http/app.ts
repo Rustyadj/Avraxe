@@ -23,7 +23,7 @@ import type { CapabilityRegistry } from "../operations/registry.ts";
 import type { RuntimeRegistry } from "../runtimes/runtime.ts";
 import { instant, object, text, uuid } from "../validate.ts";
 import { deviceRoutes, handleDeviceLink } from "../devices/http.ts";
-import { getWorkstation, provisionWorkstation, streamTerminal, type WorkstationProvider } from "../workstations/workstations.ts";
+import { getWorkstation, operateDesktop, provisionWorkstation, streamTerminal, type WorkstationProvider } from "../workstations/workstations.ts";
 import { importKnowledgeRevision, knowledgeImports, knowledgeProjection, recordKnowledgeRevision, knowledgeRevisions } from "../cognition/git-knowledge.ts";
 import { cognitionRoutes } from "../cognition/http.ts";
 
@@ -138,6 +138,12 @@ export function createApp(deps: AppDeps): Server {
       ok({ configured: Boolean(deps.workstations), workstation: await getWorkstation(db, principal, params[0]!) }) },
     { method: "POST", pattern: new RegExp(`^/api/agents/${ID}/workstation$`), handler: async ({ principal, params, body }) =>
       ok(await provisionWorkstation(db, principal, params[0]!, await body(), deps.workstations), 201) },
+    { method: "GET", pattern: new RegExp(`^/api/agents/${ID}/workstation/desktop$`), handler: async ({ principal, params }) =>
+      ok(await operateDesktop(db, principal, params[0]!, deps.workstations)) },
+    { method: "POST", pattern: new RegExp(`^/api/agents/${ID}/workstation/desktop$`), handler: async ({ principal, params, body }) => {
+      await operateDesktop(db, principal, params[0]!, deps.workstations, await body());
+      return ok({ accepted: true });
+    } },
     { method: "GET", pattern: new RegExp(`^/api/agents/${ID}/knowledge/projection$`), handler: async ({ principal, params, query }) =>
       ok(await knowledgeProjection(db, principal, params[0]!, query.get("project"))) },
     { method: "POST", pattern: new RegExp(`^/api/agents/${ID}/knowledge/revisions$`), handler: async ({ principal, params, body }) =>
@@ -323,7 +329,7 @@ export function createApp(deps: AppDeps): Server {
       res.writeHead(200, {
         ...SECURITY_HEADERS,
         "Content-Type": TYPES[file]!,
-        "Content-Security-Policy": "default-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
+        "Content-Security-Policy": "default-src 'self'; img-src 'self' blob:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
       });
       return res.end(await readFile(new URL(`../../public/${file}`, import.meta.url)));
     }
