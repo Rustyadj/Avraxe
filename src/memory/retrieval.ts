@@ -105,7 +105,7 @@ export async function recall(
     ? `SELECT id, distance FROM (
          SELECT id, (embedding::vector(${dimensions})) <=> $7::vector(${dimensions}) AS distance
            FROM memory_versions
-          WHERE ${visibleWhere} AND $7::vector IS NOT NULL AND ${index.predicate}
+          WHERE ${visibleWhere} AND $7::vector IS NOT NULL AND ${index.predicate} AND $8::text IS NOT NULL AND $9::int > 0
           ORDER BY (embedding::vector(${dimensions})) <=> $7::vector(${dimensions}) LIMIT ${CANDIDATES}
        ) nearest WHERE distance <= $10`
     : `SELECT id, distance FROM (
