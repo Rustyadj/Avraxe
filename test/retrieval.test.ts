@@ -172,7 +172,11 @@ test("the HNSW expression index serves approximate recall with the same scoping 
   await observe(db, principal, a.id, { content: "Apple harvest is in October", source: "owner" });
   await observe(db, principal, b.id, { content: "Another agent's vehicle note", source: "owner" });
   await backfillEmbeddings(db, conceptEmbedder);
+  const name = await ensureVectorIndex(db, conceptEmbedder.model, 4);
+  // A build interrupted part-way leaves an INVALID index; the next ensure must rebuild it, not skip it.
+  await db.query("UPDATE pg_index SET indisvalid = false WHERE indexrelid = $1::regclass", [name]);
   await ensureVectorIndex(db, conceptEmbedder.model, 4);
+  assert.equal((await db.query("SELECT indisvalid FROM pg_index WHERE indexrelid = $1::regclass", [name])).rows[0]?.indisvalid, true);
   const exact = await recall(db, principal, a.id, "where is the automobile", now, { embedder: conceptEmbedder });
   const approx = await recall(db, principal, a.id, "where is the automobile", now, { embedder: conceptEmbedder, approximate: true });
   assert.equal(approx.approximate, true);

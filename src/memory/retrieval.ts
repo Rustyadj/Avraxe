@@ -1,3 +1,4 @@
+import type pg from "pg";
 import { createHash } from "node:crypto";
 import { getAgent } from "../agents/agents.ts";
 import type { Db } from "../db/pool.ts";
@@ -321,13 +322,34 @@ async function vectorIndex(db: Queryable, model: string, dimensions: number): Pr
  * needed because the column holds vectors of several models and dimensions.
  * Runs CONCURRENTLY, so writes continue; call it from operations, not requests.
  */
-export async function ensureVectorIndex(db: Queryable, model: string, dimensions: number, options: { m?: number; efConstruction?: number } = {}) {
+export async function ensureVectorIndex(db: Queryable | pg.Pool, model: string, dimensions: number,
+  options: { m?: number; efConstruction?: number; maintenanceWorkMem?: string } = {}) {
   if (!Number.isSafeInteger(dimensions) || dimensions < 1 || dimensions > 2000) throw new Error("HNSW supports 1 to 2000 dimensions");
   const name = vectorIndexName(model, dimensions);
-  await db.query(
-    `CREATE INDEX CONCURRENTLY IF NOT EXISTS ${name} ON memory_versions
-       USING hnsw ((embedding::vector(${dimensions})) vector_cosine_ops) WITH (m = ${options.m ?? 16}, ef_construction = ${options.efConstruction ?? 64})
-       WHERE embedding_model = ${literal(model)} AND embedding IS NOT NULL`);
+  const memory = options.maintenanceWorkMem ?? "512MB";
+  if (!/^\d{1,5}(kB|MB|GB)$/.test(memory)) throw new Error("Invalid maintenance_work_mem");
+  // A build at production scale outlasts the pool's interactive statement timeout, so it runs on
+  // its own session with the timeout lifted. CONCURRENTLY cannot run inside a transaction block.
+  const client = "connect" in db && typeof db.connect === "function" ? await (db as pg.Pool).connect() : null;
+  const q: Queryable = client ?? db;
+  try {
+    await q.query(`SET statement_timeout = 0; SET maintenance_work_mem = '${memory}'`);
+    // A failed concurrent build leaves an INVALID index that IF NOT EXISTS would keep forever.
+    const invalid = (await q.query<{ ok: boolean }>(
+      "SELECT NOT i.indisvalid AS ok FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid WHERE c.relname = $1", [name])).rows[0]?.ok;
+    if (invalid) await q.query(`DROP INDEX CONCURRENTLY IF EXISTS ${name}`);
+    await q.query(
+      `CREATE INDEX CONCURRENTLY IF NOT EXISTS ${name} ON memory_versions
+         USING hnsw ((embedding::vector(${dimensions})) vector_cosine_ops) WITH (m = ${options.m ?? 16}, ef_construction = ${options.efConstruction ?? 64})
+         WHERE embedding_model = ${literal(model)} AND embedding IS NOT NULL`);
+  } finally {
+    if (client) {
+      await client.query("RESET statement_timeout; RESET maintenance_work_mem").catch(() => undefined);
+      client.release();
+    } else {
+      await q.query("RESET statement_timeout; RESET maintenance_work_mem").catch(() => undefined);
+    }
+  }
   indexCache.delete(name);
   return name;
 }
