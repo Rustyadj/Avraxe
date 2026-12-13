@@ -51,6 +51,9 @@ export const DEFAULT_POLICY: Policy = {
     shell: { image: "avraxe-sandbox-shell:1", description: "Debian with bash, coreutils, git, curl, jq, python3", shmMb: 64 },
     browser: { image: "avraxe-sandbox-browser:1", description: "Headless Chromium with Playwright for Node", shmMb: 512 },
     agents: { image: "avraxe-sandbox-agents:1", description: "Agent runtimes: Claude Code, OpenAI Codex and Hermes CLIs, Node, Python, git", shmMb: 256 },
+    // Authorized security assessments only. Never granted by default: an owner adds "kali" to a
+    // tenant's profiles, and assessment sessions run with egress bound to an engagement scope.
+    kali: { image: "avraxe-sandbox-kali:1", description: "Kali Linux web assessment tools for authorized, scoped engagements", shmMb: 128 },
   },
   default: {
     profiles: ["shell"],
@@ -174,3 +177,29 @@ export function hostAllowed(host: string, patterns: string[]): boolean {
   const h = host.toLowerCase().replace(/^\[|\]$/g, "").replace(/\.$/, "");
   return patterns.some((p) => p === "*" || p === h || (p.startsWith("*.") && h.endsWith(p.slice(1))));
 }
+
+/**
+ * An engagement scope bound into a session's egress credential: host patterns, and exclusions
+ * prefixed with "!". A host must match an inclusion and no exclusion. Exclusions win.
+ */
+export function scopeAllows(host: string, scope: string[]): boolean {
+  const h = host.toLowerCase().replace(/^\[|\]$/g, "").replace(/\.$/, "");
+  const deny = scope.filter((p) => p.startsWith("!")).map((p) => p.slice(1));
+  const allow = scope.filter((p) => !p.startsWith("!"));
+  return !hostAllowed(h, deny) && allow.length > 0 && hostAllowed(h, allow);
+}
+
+/** Validate a session egress scope: 1-32 entries; "*" alone is not a scope. */
+export function parseEgressScope(value: unknown): string[] {
+  if (!Array.isArray(value) || value.length === 0 || value.length > 32) throw new Error("egressScope must list 1-32 host patterns");
+  const scope = value.map((v) => (typeof v === "string" ? v.trim().toLowerCase() : ""));
+  for (const entry of scope) {
+    const pattern = entry.startsWith("!") ? entry.slice(1) : entry;
+    if (pattern === "*" || !HOST_PATTERN.test(pattern)) throw new Error(`egressScope entry ${JSON.stringify(entry)} is not a host pattern`);
+  }
+  if (!scope.some((e) => !e.startsWith("!"))) throw new Error("egressScope needs at least one inclusion");
+  return [...new Set(scope)].sort();
+}
+
+export const encodeEgressScope = (scope: string[]) => Buffer.from(scope.join(","), "utf8").toString("hex");
+export const decodeEgressScope = (hex: string) => Buffer.from(hex, "hex").toString("utf8").split(",").filter(Boolean);

@@ -8,6 +8,7 @@ import type { Principal } from "../identity/principals.ts";
 import { getCheckpoint } from "../intelligence/threads.ts";
 import { assembleContext, DEFAULT_CONTEXT_TOKEN_BUDGET } from "../lib/neural-engine/context-assembly.ts";
 import type { Embedder } from "../memory/embeddings.ts";
+import { ModelSwitchingEmbedder, reembedBatch } from "../memory/embedding-versions.ts";
 import { backfillEmbeddings, recall, type RetrievalProfile } from "../memory/retrieval.ts";
 import { createCapabilityRegistry } from "../operations/capabilities.ts";
 import { advanceObjective, planWithModel } from "../intelligence/objectives.ts";
@@ -15,7 +16,8 @@ import { dispatchDueOperation, runOperation } from "../operations/kernel.ts";
 import { classifyFailure, type CapabilityRegistry } from "../operations/registry.ts";
 import { RESOURCEFULNESS_DIRECTIVE } from "../recovery/policy.ts";
 import { consolidateRecoveries } from "../recovery/memory.ts";
-import type { RuntimeRegistry } from "../runtimes/runtime.ts";
+import { RuntimeDeclined, RuntimeError, type RuntimeRegistry, type RuntimeRequest, type RuntimeResult } from "../runtimes/runtime.ts";
+import { emit } from "../events/outbox.ts";
 import {
   claimNext,
   completeTask,
@@ -103,9 +105,28 @@ export class Worker {
     this.#timers.push(setInterval(consolidate, this.#o.recoverEveryMs));
     if (this.#o.embedder) {
       const embedder = this.#o.embedder;
-      this.#timers.push(
-        setInterval(() => void backfillEmbeddings(this.#o.db, embedder).catch((e) => this.#o.log("embedding backfill failed", { error: String(e) })), 10_000),
-      );
+      let embedding = false;
+      this.#timers.push(setInterval(() => {
+        if (embedding) return;
+        embedding = true;
+        void (async () => {
+          if (embedder instanceof ModelSwitchingEmbedder) {
+            const before = embedder.model;
+            const active = await embedder.refresh(this.#o.db);
+            if (active !== before) this.#o.log("embedding model switched", { model: active });
+            if (embedder.unconfiguredActiveModel) {
+              this.#o.log("active embedding model is not configured here", { model: embedder.unconfiguredActiveModel });
+            }
+          }
+          await backfillEmbeddings(this.#o.db, embedder);
+          // Keep every inactive configured model complete: the migration target before activation,
+          // and the previous model afterwards so rollback never needs re-embedding.
+          if (embedder instanceof ModelSwitchingEmbedder) {
+            for (const other of embedder.inactive) for (let i = 0; i < 16 && await reembedBatch(this.#o.db, other, 64) > 0; i++);
+          }
+        })().catch((e) => this.#o.log("embedding backfill failed", { error: String(e) }))
+          .finally(() => { embedding = false; });
+      }, 10_000));
     }
     if (this.#o.cognition) {
       const options = typeof this.#o.cognition === "object" ? this.#o.cognition : {};
@@ -286,7 +307,7 @@ export class Worker {
           WHERE tenant_id=$1 AND agent_id=$2 AND kind='chat' AND status='succeeded'
             AND input->>'threadKey'=$3 AND created_at<$4 ORDER BY created_at DESC,id DESC LIMIT 4`,
         [task.tenant_id, task.agent_id, task.input.threadKey, task.created_at])).rows.reverse() : [];
-      const result = await runtime.execute(
+      const request: RuntimeRequest =
         {
           model,
           identity: { tenantId: task.tenant_id, agentId: task.agent_id },
@@ -298,11 +319,30 @@ export class Worker {
             ]),
             { role: "user", content: context.text ? `${context.text}\n\n---\n\nRequest:\n${task.input.message}` : task.input.message },
           ],
-        },
-        abort.signal,
-      );
+        };
+      // Owner-configured fallback models are tried, in order, only after a technical failure of the
+      // primary model on a runtime that is safe to re-dispatch. A refusal is binding and never rerouted.
+      const attempts: { model: string; error: string }[] = [];
+      let result: RuntimeResult | undefined;
+      const candidates = [model, ...(runtime.atMostOnce ? [] : agent.model_fallbacks.filter((m) => m !== model))];
+      for (const candidate of candidates) {
+        try {
+          result = await runtime.execute({ ...request, model: candidate }, abort.signal);
+          if (attempts.length) {
+            await emit(db, task.tenant_id, "task.model_fallback", task.id, { from: model, to: candidate, attempts });
+            log("model fallback served the task", { taskId: task.id, from: model, to: candidate });
+          }
+          break;
+        } catch (error) {
+          if (abort.signal.aborted || error instanceof RuntimeDeclined || !(error instanceof RuntimeError)) throw error;
+          attempts.push({ model: candidate, error: error.message });
+          if (candidate === candidates.at(-1)) throw error;
+        }
+      }
+      if (!result) throw new RuntimeError("No model produced a result", false);
       abort.signal.throwIfAborted();
-      await completeTask(db, task, workerId, { answer: result.text, injected: [...injected], retrieval: retrieved.mode }, result.actualModel, result.usage ?? null);
+      await completeTask(db, task, workerId, { answer: result.text, injected: [...injected], retrieval: retrieved.mode,
+        ...(attempts.length ? { modelFallback: { requested: model, attempts } } : {}) }, result.actualModel, result.usage ?? null);
       log("task succeeded", { taskId: task.id, attempt: task.attempts });
     } catch (error) {
       await this.#settleFailure(task, error, abort.signal.reason, dispatched);

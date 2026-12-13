@@ -14,6 +14,8 @@ export interface Agent {
   personality: string;
   runtime: string;
   model: string | null;
+  /** Owner-ordered models tried, in order, only when the primary fails technically (never after a refusal). */
+  model_fallbacks: string[];
   enabled: boolean;
   communications: { channel: string; voice: string | null; recording: false };
   created_at: Date;
@@ -32,7 +34,17 @@ function communications(input: unknown) {
   return { channel: settings.channel, voice: optionalText(settings.voice, "Voice", 100), recording: false };
 }
 
-const COLUMNS = `id, tenant_id, name, role, personality, runtime, model, enabled, created_at, coalesce(to_jsonb(agents)->'communications', '{"channel":"text","recording":false}'::jsonb) AS communications`;
+const COLUMNS = `id, tenant_id, name, role, personality, runtime, model, enabled, created_at, coalesce(to_jsonb(agents)->'communications', '{"channel":"text","recording":false}'::jsonb) AS communications,
+  ARRAY(SELECT jsonb_array_elements_text(coalesce(to_jsonb(agents)->'model_fallbacks', '[]'::jsonb))) AS model_fallbacks`;
+
+function fallbackModels(input: unknown, primary: string | null): string[] {
+  if (!Array.isArray(input) || input.length > 3) throw badRequest("fallbacks must be a list of at most 3 models");
+  const models = input.map((m) => text(m, "Fallback model", 200));
+  if (new Set(models).size !== models.length || (primary !== null && models.includes(primary))) {
+    throw badRequest("Fallback models must be distinct and differ from the primary model");
+  }
+  return models;
+}
 
 /** Tenant-scoped lookup. An agent in another tenant is indistinguishable from a missing one. */
 export async function getAgent(q: Queryable, principal: Principal, agentId: string): Promise<Agent> {
@@ -83,8 +95,7 @@ export async function createAgent(db: Db, principal: Principal, body: Record<str
 /** Update the model preference without changing agent identity or queued task bindings. */
 export async function changeAgentModel(db: Db, principal: Principal, agentId: string, body: Record<string, unknown>): Promise<Agent> {
   requirePermission(principal, "admin");
-  if (!Object.hasOwn(body, "model")) throw badRequest("Specify model or null to use the runtime default");
-  const model = body.model === null ? null : text(body.model, "Model", 200);
+  if (!Object.hasOwn(body, "model") && !Object.hasOwn(body, "fallbacks")) throw badRequest("Specify model or null to use the runtime default");
   return withTransaction(db, async (tx) => {
     const { rows } = await tx.query<Agent>(
       `SELECT ${COLUMNS} FROM agents WHERE tenant_id = $1 AND id = $2 FOR UPDATE`,
@@ -92,13 +103,16 @@ export async function changeAgentModel(db: Db, principal: Principal, agentId: st
     );
     const prior = rows[0];
     if (!prior) throw notFound("Agent");
+    const model = !Object.hasOwn(body, "model") ? prior.model : body.model === null ? null : text(body.model, "Model", 200);
     if ((prior.runtime === "codex" || prior.runtime === "claude") && !model) throw badRequest("Specify the native runtime model");
-    if (prior.model === model) return prior;
+    const fallbacks = Object.hasOwn(body, "fallbacks") ? fallbackModels(body.fallbacks, model) : prior.model_fallbacks.filter((m) => m !== model);
+    if (prior.model === model && JSON.stringify(prior.model_fallbacks) === JSON.stringify(fallbacks)) return prior;
     const saved = (await tx.query<Agent>(
-      `UPDATE agents SET model = $3 WHERE tenant_id = $1 AND id = $2 RETURNING ${COLUMNS}`,
-      [principal.tenantId, agentId, model],
+      `UPDATE agents SET model = $3, model_fallbacks = $4 WHERE tenant_id = $1 AND id = $2 RETURNING ${COLUMNS}`,
+      [principal.tenantId, agentId, model, fallbacks],
     )).rows[0]!;
-    await emit(tx, principal.tenantId, "agent.model_changed", agentId, { by: principal.principalId, previousModel: prior.model, model });
+    await emit(tx, principal.tenantId, "agent.model_changed", agentId,
+      { by: principal.principalId, previousModel: prior.model, model, previousFallbacks: prior.model_fallbacks, fallbacks });
     return saved;
   });
 }

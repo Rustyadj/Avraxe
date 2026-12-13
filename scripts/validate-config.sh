@@ -20,7 +20,7 @@ check compose config --quiet
 if [[ -f .env ]]; then
   # Compose declares application variables. Keep script-only operational keys explicit.
   compose_keys="$(sed -nE 's/.*\$\{(AVRAXE_[A-Z0-9_]+):[-+?].*/\1/p' docker-compose.yml | sort -u | paste -sd'|')"
-  operational_keys='AVRAXE_(SANDBOX_AUDIT_DAYS|OFFSITE_REMOTE|OFFSITE_RETENTION_DAYS|BACKUP_RECIPIENTS|ALERT_WEBHOOK|MONITOR_DISK_WARN|MONITOR_DISK_CRIT|MONITOR_MEM_WARN|MONITOR_BACKUP_MAX_AGE_HOURS)'
+  operational_keys='AVRAXE_(EMBEDDINGS|SANDBOX_AUDIT_DAYS|OFFSITE_REMOTE|OFFSITE_RETENTION_DAYS|BACKUP_RECIPIENTS|ALERT_WEBHOOK|MONITOR_DISK_WARN|MONITOR_DISK_CRIT|MONITOR_MEM_WARN|MONITOR_BACKUP_MAX_AGE_HOURS)'
   known="^(${compose_keys}|${operational_keys})=|^#|^$"
   bad="$(grep -vE "$known" .env | cut -d= -f1 || true)"
   [[ -z "$bad" ]] || { log ".env has unknown keys: $(echo "$bad" | paste -sd' ')"; fail=1; }

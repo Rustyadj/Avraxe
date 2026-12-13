@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { loadMigrations, migrate, schemaIsCurrent } from "../src/db/migrate.ts";
-import { createAgent } from "../src/agents/agents.ts";
+import { createAgent, getAgent } from "../src/agents/agents.ts";
 import { createObjective } from "../src/intelligence/objectives.ts";
 import { recall } from "../src/memory/retrieval.ts";
 import { createCapabilityRegistry } from "../src/operations/capabilities.ts";
@@ -245,6 +245,44 @@ test("019 upgrades a populated production-history database (001-018): additive, 
     await db.query("UPDATE schema_migrations SET checksum = 'edited' WHERE version = '016_cognitive_memory'");
     await assert.rejects(migrate(db), /016_cognitive_memory was modified/);
     assert.equal(await schemaIsCurrent(db), false);
+  } finally {
+    await drop();
+  }
+});
+
+test("021 upgrades a populated 001-020 database with existing vectors: they stay active and retrievable", async () => {
+  const { db, drop } = await testDatabase({ applyMigrations: false });
+  try {
+    const migrations = await loadMigrations();
+    const last = migrations.findIndex(({ version }) => version === "020_agent_device_grants");
+    assert.ok(last > 0);
+    await withTransaction(db, async (tx) => {
+      await tx.query(`CREATE TABLE schema_migrations (
+        version text PRIMARY KEY, checksum text NOT NULL, applied_at timestamptz NOT NULL DEFAULT clock_timestamp())`);
+      for (const migration of migrations.slice(0, last + 1)) {
+        await tx.query(migration.sql);
+        await tx.query("INSERT INTO schema_migrations(version, checksum) VALUES ($1, $2)", [migration.version, migration.checksum]);
+      }
+    });
+    const { token } = await bootstrapTenant(db, { tenantName: "Release ef617dd tenant", ownerName: "Owner" });
+    const principal = await authenticate(db, "Bearer " + token);
+    const agent = await createAgent(db, principal, { name: "Existing agent", role: "Operator" });
+    const memory = await legacyMemory(db, principal, agent.id, "Vector written by release 020", "legacy");
+    await db.query("UPDATE memory_versions SET embedding = '[1,0,0]', embedding_model = 'legacy-model' WHERE id = $1", [memory.id]);
+    const before = (await db.query("SELECT to_jsonb(v) AS row FROM memory_versions v WHERE id = $1", [memory.id])).rows[0].row;
+    const pending = migrations.slice(last + 1).map(({ version }) => version);
+    assert.deepEqual(pending, ["021_embedding_versions", "022_model_routing_and_security"]);
+    assert.deepEqual(await migrate(db), pending);
+    assert.deepEqual(await migrate(db), []);
+    assert.equal(await schemaIsCurrent(db), true);
+    assert.deepEqual((await db.query("SELECT to_jsonb(v) AS row FROM memory_versions v WHERE id = $1", [memory.id])).rows[0].row, before,
+      "the existing vector is untouched and stays the active one");
+    assert.equal((await db.query("SELECT count(*)::int AS n FROM embedding_activations")).rows[0].n, 0, "no activation is invented");
+    assert.deepEqual((await getAgent(db, principal, agent.id)).model_fallbacks, [], "existing agents get no fallback models");
+    const legacy = { model: "legacy-model", embed: async (t: string[]) => t.map(() => [1, 0, 0]) };
+    const found = await recall(db, principal, agent.id, "vector", { validAt: null, knownAt: null }, { embedder: legacy });
+    assert.equal(found.mode, "hybrid");
+    assert.equal(found.results[0]?.memory.id, memory.id);
   } finally {
     await drop();
   }

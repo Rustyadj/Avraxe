@@ -7,15 +7,20 @@ import { createApp } from "./http/app.ts";
 import { Worker } from "./execution/worker.ts";
 import { RuntimeRegistry } from "./runtimes/runtime.ts";
 import { containerWorkstations } from "./workstations/workstations.ts";
+import { kaliAssessments } from "./security/engagements.ts";
 import { sandboxClientFromEnv } from "./sandbox/client.ts";
 import { hermesRuntimeFromEnv } from "./runtimes/hermes.ts";
 import { openAiCompatibleRuntime } from "./runtimes/openai-compatible.ts";
 import { createCapabilityRegistry } from "./operations/capabilities.ts";
 import { workspaceOptions } from "./operations/workspace.ts";
 import { openAiCompatibleEmbedder } from "./memory/embeddings.ts";
+import { providerRuntime, providersFromEnv } from "./runtimes/providers.ts";
+import { ModelSwitchingEmbedder, activateEmbeddingModel, embeddingCoverage, embeddingStorage, rollbackEmbeddingModel } from "./memory/embedding-versions.ts";
+import { ensureVectorIndex } from "./memory/retrieval.ts";
 
 const USAGE = `Usage: avraxe <command>
   migrate                                   apply pending database migrations
+  embeddings status|activate <model>|rollback  versioned embedding model migration (migration 021)
   bootstrap --tenant <name> --owner <name>  create a tenant and print its owner token once
   recover-owner --tenant <uuid> [--revoke-existing]
                                             break-glass: print a new owner token once
@@ -66,7 +71,11 @@ async function main(argv: string[]) {
   const config = loadConfig();
   const db = createPool(config.databaseUrl);
   const registry = new RuntimeRegistry();
-  if (config.model) registry.register(openAiCompatibleRuntime(config.model));
+  // Named providers (AVRAXE_MODEL_PROVIDERS_FILE) route "<provider>/<model>"; other models keep using AVRAXE_MODEL_URL.
+  const modelProviders = providersFromEnv(process.env);
+  const legacyRuntime = config.model ? openAiCompatibleRuntime(config.model) : null;
+  if (modelProviders) registry.register(providerRuntime(modelProviders, legacyRuntime, process.env.AVRAXE_MODEL?.trim() || null));
+  else if (legacyRuntime) registry.register(legacyRuntime);
   if (command === "worker" || command === "serve") {
     const hermes = hermesRuntimeFromEnv(process.env);
     if (hermes) registry.register(hermes);
@@ -79,9 +88,46 @@ async function main(argv: string[]) {
     browserPages: process.env.AVRAXE_BROWSER_PAGE_GRANTS,
     workspace: workspaceOptions(process.env),
   });
-  const embedder = config.embedding ? openAiCompatibleEmbedder(config.embedding) : null;
+  const primaryEmbedder = config.embedding ? openAiCompatibleEmbedder(config.embedding) : null;
+  // With a second model configured, the active one is chosen by the database (migration 021).
+  const embedder = primaryEmbedder && config.nextEmbedding
+    ? new ModelSwitchingEmbedder(primaryEmbedder, [openAiCompatibleEmbedder(config.nextEmbedding)])
+    : primaryEmbedder;
+  if (embedder instanceof ModelSwitchingEmbedder) {
+    // Before migration 021 is applied (the migrate command itself) the primary model stays active.
+    await embedder.refresh(db).catch((error: { code?: string }) => { if (error.code !== "42P01") throw error; });
+  }
 
   switch (command) {
+    case "embeddings": {
+      // embeddings status | activate <model> | rollback
+      const sub = args[0] ?? "status";
+      const models = [config.embedding?.model, config.nextEmbedding?.model].filter(Boolean) as string[];
+      const configured = embedder instanceof ModelSwitchingEmbedder ? [embedder.model, ...embedder.inactive.map((e) => e.model)]
+        : embedder ? [embedder.model] : [];
+      if (sub === "status") {
+        const coverage = [];
+        for (const model of configured) coverage.push(await embeddingCoverage(db, model));
+        console.log(JSON.stringify({ active: embedder?.model ?? null, configured: models, coverage, storage: await embeddingStorage(db) }, null, 2));
+      } else if (sub === "activate" || sub === "rollback") {
+        const actor = process.env.AVRAXE_OPERATOR ?? "operator-cli";
+        let result;
+        if (sub === "activate") {
+          const model = args[1];
+          if (!model || !configured.includes(model)) throw new Error(`activate needs one of the configured models: ${configured.join(", ")}`);
+          result = await activateEmbeddingModel(db, model, actor);
+        } else {
+          result = await rollbackEmbeddingModel(db, actor);
+        }
+        log("info")("embedding model activated", result);
+        // The approximate index is per model; build it now so recall does not run exact scans.
+        if (result.dimensions > 0 && result.dimensions <= 2000) await ensureVectorIndex(db, result.model, result.dimensions);
+        console.log(JSON.stringify(result, null, 2));
+      } else {
+        throw new Error("usage: embeddings status | activate <model> | rollback");
+      }
+      return db.end();
+    }
     case "migrate": {
       const ran = await migrate(db);
       log("info")("migrations applied", { ran });
@@ -102,11 +148,15 @@ async function main(argv: string[]) {
     case "serve": {
       let draining = false;
       const broker = sandboxClientFromEnv();
-      const server = createApp({ db, registry, capabilities, embedder, workstations: broker ? containerWorkstations(broker) : undefined, telnyx: telnyxFromEnv(process.env), vectorMaxDistance: config.vectorMaxDistance,
+      const server = createApp({ db, registry, capabilities, embedder, modelProviders: modelProviders ?? undefined, workstations: broker ? containerWorkstations(broker) : undefined, assessments: broker ? kaliAssessments(broker) : undefined, telnyx: telnyxFromEnv(process.env), vectorMaxDistance: config.vectorMaxDistance,
         retrievalProfile: config.retrievalProfile, chatWaitMs: config.chatWaitMs, log: log("info"), isDraining: () => draining });
       server.headersTimeout = 30_000;
       server.requestTimeout = config.chatWaitMs + 30_000;
-      server.listen(config.port, config.host, () => log("info")("listening", { host: config.host, port: config.port, runtimes: config.model ? ["openai-compatible"] : [], semanticRecall: Boolean(embedder) }));
+      if (embedder instanceof ModelSwitchingEmbedder) {
+        const refresh = setInterval(() => void embedder.refresh(db).catch((e) => log("warn")("embedding model refresh failed", { error: String(e) })), 10_000);
+        refresh.unref();
+      }
+      server.listen(config.port, config.host, () => log("info")("listening", { host: config.host, port: config.port, runtimes: registry.get("openai-compatible") ? ["openai-compatible"] : [], modelProviders: modelProviders?.map((p) => p.id) ?? [], semanticRecall: Boolean(embedder) }));
       onShutdown(async () => {
         // Report not-ready and keep serving for AVRAXE_DRAIN_MS, so a load balancer's health
         // check takes this replica out of rotation before it stops accepting connections.

@@ -5,7 +5,7 @@ import { connect } from "node:net";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { DEFAULT_POLICY, hostAllowed, limitsFor, parsePolicy } from "../src/sandbox/policy.ts";
+import { DEFAULT_POLICY, decodeEgressScope, encodeEgressScope, hostAllowed, limitsFor, parseEgressScope, parsePolicy, scopeAllows } from "../src/sandbox/policy.ts";
 import { egressPassword, StreamRedactor, workspacePath } from "../src/sandbox/broker.ts";
 import { tarSingleFile, untarFirstFile } from "../src/sandbox/tar.ts";
 import { denyList, EgressProxy, unmap } from "../src/sandbox/egress.ts";
@@ -144,6 +144,31 @@ test("egress proxy: authenticates sessions, checks resolved addresses, prefers I
   assert.equal(await connectVia(`${ownerUser}:${egressPassword(key, ownerUser)}`, `good.test:${port}`), "200+body");
   assert.equal(await connectVia(`${otherUser}:${egressPassword(key, otherUser)}`, `good.test:${port}`), "403");
   assert.equal(await connectVia(`${otherUser}:${egressPassword(key, ownerUser)}`, `good.test:${port}`), "407");
+  // An engagement scope is part of the HMAC-bound credential: in-scope hosts only, exclusions win,
+  // and the scope can be neither widened nor removed without the broker's key.
+  const scoped = `${ownerUser}.${encodeEgressScope(parseEgressScope(["good.test", "*.lab.test", "!admin.lab.test"]))}`;
+  assert.equal(await connectVia(`${scoped}:${egressPassword(key, scoped)}`, `good.test:${port}`), "200+body");
+  const widened = `${ownerUser}.${encodeEgressScope(parseEgressScope(["good.test", "evil.test"]))}`;
+  assert.equal(await connectVia(`${widened}:${egressPassword(key, scoped)}`, `good.test:${port}`), "407");
+  assert.equal(await connectVia(`${ownerUser}:${egressPassword(key, scoped)}`, `good.test:${port}`), "407");
+  const narrow = `${ownerUser}.${encodeEgressScope(parseEgressScope(["other.test"]))}`;
+  assert.equal(await connectVia(`${narrow}:${egressPassword(key, narrow)}`, `good.test:${port}`), "403");
+});
+
+test("engagement scope: inclusions, exclusions and validation", () => {
+  const scope = parseEgressScope(["App.Example.com", "*.lab.example.com", "!admin.lab.example.com"]);
+  assert.deepEqual(scope, ["!admin.lab.example.com", "*.lab.example.com", "app.example.com"]);
+  assert.equal(scopeAllows("app.example.com", scope), true);
+  assert.equal(scopeAllows("api.lab.example.com.", scope), true);
+  assert.equal(scopeAllows("admin.lab.example.com", scope), false);
+  assert.equal(scopeAllows("example.com", scope), false);
+  assert.deepEqual(decodeEgressScope(encodeEgressScope(scope)), scope);
+  assert.throws(() => parseEgressScope(["*"]), /not a host pattern/);
+  assert.throws(() => parseEgressScope(["!only.example.com"]), /inclusion/);
+  assert.throws(() => parseEgressScope([]), /1-32/);
+  assert.throws(() => parseEgressScope(["bad host"]), /not a host pattern/);
+  assert.ok(Object.hasOwn(DEFAULT_POLICY.profiles, "kali"));
+  assert.ok(!DEFAULT_POLICY.default.profiles.includes("kali"), "the Kali profile is never granted by default");
 });
 
 test("policy v2: presets, aggregate quotas, egress allowlists, cpu weight", () => {

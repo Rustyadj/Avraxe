@@ -23,6 +23,9 @@ x-app: &app
     AVRAXE_MODEL_URL: ${AVRAXE_MODEL_URL:-}
     AVRAXE_MODEL_KEY_FILE: /run/secrets/model_key
     AVRAXE_MODEL: ${AVRAXE_MODEL:-}
+    # Named model providers (docs/SECURITY_ASSESSMENTS.md#model-selection): a container path such as
+    # /etc/avraxe/model-providers.json (host ./config). Provider keys: keyFile under /run/secrets/providers.
+    AVRAXE_MODEL_PROVIDERS_FILE: ${AVRAXE_MODEL_PROVIDERS_FILE:-}
     AVRAXE_CHAT_WAIT_MS: ${AVRAXE_CHAT_WAIT_MS:-}
     AVRAXE_LEASE_MS: ${AVRAXE_LEASE_MS:-}
     AVRAXE_EMBEDDING_URL: ${AVRAXE_EMBEDDING_URL:-}
@@ -50,7 +53,10 @@ x-app: &app
     # http.health targets (docs/OPERATOR_KERNEL.md); empty disables the capability.
     AVRAXE_HEALTH_TARGETS: ${AVRAXE_HEALTH_TARGETS:-}
   secrets: [database_url, model_key, embedding_key, sandbox_token, telnyx_key]
-  networks: [data, egress, sandbox]
+  volumes:
+    - ./config:/etc/avraxe:ro
+    - ./secrets/providers:/run/secrets/providers:ro
+  networks: [data, egress, sandbox, embed]
   depends_on:
     migrate:
       condition: service_completed_successfully
@@ -142,6 +148,38 @@ services:
     deploy:
       resources:
         limits: { cpus: "1", memory: 512m }
+
+  # Optional CPU embedding server (Compose profile "embeddings", enabled by deploy.sh with
+  # AVRAXE_EMBEDDINGS=1): BAAI/bge-small-en-v1.5 at a pinned revision, served by Text Embeddings
+  # Inference over the OpenAI-compatible /v1/embeddings route. No GPU. The model is fetched once
+  # into the embedding_models volume by deploy.sh; the server then runs offline on an internal
+  # network that only the API and worker share, and requires the embedding_key bearer token.
+  embeddings:
+    profiles: [embeddings]
+    image: ghcr.io/huggingface/text-embeddings-inference:cpu-1.10@sha256:65757d88b73e0a897d63716e4069116e90789b3dd7524dab420133f175e3718f
+    restart: unless-stopped
+    <<: *hardening
+    user: "${AVRAXE_APP_UID:-10001}:${AVRAXE_APP_GID:-10001}"
+    entrypoint: ["sh", "-c", 'API_KEY="$$(cat /run/secrets/embedding_key)" exec text-embeddings-router "$$@"', "tei"]
+    command: ["--model-id", "${AVRAXE_TEI_MODEL:-BAAI/bge-small-en-v1.5}", "--revision", "${AVRAXE_TEI_REVISION:-5c38ec7c405ec4b44b94cc5a9bb96e735b38267a}",
+              "--port", "8080", "--tokenization-workers", "1", "--max-client-batch-size", "64", "--max-concurrent-requests", "64"]
+    environment:
+      HF_HUB_OFFLINE: "1"
+      HUGGINGFACE_HUB_CACHE: /data
+    secrets: [embedding_key]
+    volumes:
+      - embedding_models:/data:ro
+    networks: [embed]
+    healthcheck:
+      test: ["CMD", "curl", "-sf", "http://127.0.0.1:8080/health"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+    logging: *logging
+    deploy:
+      resources:
+        limits: { cpus: "1", memory: 1g }
 
   # The only Avraxe process with Docker access: it builds every sandbox spec itself.
   # Reachable only on the internal `sandbox` network, with a bearer token.
@@ -248,9 +286,14 @@ networks:
   # Kernel ↔ sandbox broker only.
   sandbox:
     internal: true
+  # API/worker ↔ embedding server only; no route out.
+  embed:
+    internal: true
 
 volumes:
   pgdata: {}
+  embedding_models:
+    name: ${AVRAXE_PROJECT:-avraxe}_embedding_models
   sandbox_audit: {}
   sandbox_egress:
     name: ${AVRAXE_PROJECT:-avraxe}_sandbox_egress
