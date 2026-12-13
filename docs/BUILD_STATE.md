@@ -408,3 +408,7 @@ Migrations 017 and 018 add workstation identity, Git projection receipts, agent
 communication preferences, and deduplicated provider events. PostgreSQL remains
 canonical. See [Phase 11 results](PHASE11_RESULTS.md) and the
 [production audit](audits/AVRAXE-PHASE11-AUDIT.md) for acceptance evidence and open work.
+
+The first production release, `a6539e5`, provisioned Avraxe Operator and
+completed two authenticated Codex objectives. A worker restart separated the
+runs. Verified strategy reuse reduced artifact attempts from two to one.

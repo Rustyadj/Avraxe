@@ -41,3 +41,94 @@ cover retrieval, not generated answer correctness.
 | 250,000 | 64/64 | 0 | 88.1 ms | 120.3 ms |
 
 Reproduce on disposable PostgreSQL with `node --experimental-strip-types scripts/evaluate-platform-scale.ts` and a `DATABASE_URL`. The corpus uses synthetic 16-dimensional vectors. Higher-dimensional provider embeddings and heterogeneous production data require separate measurement.
+
+## Initial release verification
+
+[PR #24](https://github.com/Rustyadj/Avraxe/pull/24) merged at
+`a6539e50266cb6e064285da1bbb4fe49f09f02b4`. The local suite passed 105 tests.
+The push and pull request workflows passed all eight jobs, including the full
+stack deploy/rollback, restore, sandbox isolation, and image security checks.
+Playwright verified the owner console against a disposable PostgreSQL-backed app
+by creating a Codex agent, reading its configured model, and navigating to the
+temporal graph and health panels.
+
+Production applied 017 and 018 after creating a pre-deploy backup. Both loopback
+replicas reported ready on the expected release. The worker, PostgreSQL, broker,
+and egress proxy were confirmed running. Sentinel's container identities were
+unchanged. The scheduled backup restored into a scratch database. Rollback was
+exercised on CI.
+
+The owner can open the production console through a port forward to
+`127.0.0.1:3100`. A host administrator can transfer the credential from
+`/opt/avraxe/secrets/owner-bootstrap.json` through a private channel. Use **Agents**
+to create the identity and **Settings** to choose its exact runtime/model and
+issue an agent-scoped credential. **Workstations** provisions and verifies the
+shell profile. For an authorized native runtime, run
+`AVRAXE_AGENT_TOKEN_FILE=/path/to/agent-token AVRAXE_API_URL=http://127.0.0.1:3100 node --experimental-strip-types src/cli.ts operator-agent --provider codex`
+under the account with the approved native provider session. The token file
+may be the credential JSON or the raw token. The agent launcher processes the
+external objective inbox.
+
+`Avraxe Operator` is provisioned in production with an agent-bound operator
+credential and Codex model setting `gpt-6.2-sol`. Its owner terminal wrote a
+witness and read it from a separate broker session. A rapid consecutive request
+exposed a lease release race. The follow-up holds the response open until the
+workspace session and database lease are released, and the regression exercises
+back-to-back streams.
+
+### Live acceptance evidence
+
+The Orchid objective `c98b45fd-7cf3-486c-a82d-9e820f9b6b98` reached
+`VERIFIED_COMPLETE`. Authenticated Codex retrieved historical memory and submitted
+a dependency-ordered plan over MCP. The execution kernel researched three
+alternatives. The existing-file read returned `BROKER_HTTP_404`, after which the
+active workspace write succeeded. Broker file digest proof is
+`a60f8e61-764f-465f-b742-f95707ca8a8c`. The final acceptance independently read
+the captured memory. The production browser displayed the evidence and streamed
+the workspace witness successfully.
+
+The worker materialized the verified recovery in procedural memory, then
+restarted before the next evaluation. The Git projection of the production
+agent was committed to a private local Git repository as
+`2695234918e85bc73bd8a1d223192803551862c9`. Avraxe read back the canonical receipt
+for that commit under `production-acceptance`.
+
+A fresh production backup restored with 18 migrations, one tenant, nine memory
+versions, and five queued or completed tasks. The drill used an independent
+scratch database and left production data in place.
+
+The independent Cedar objective `60924435-8692-4230-b44b-84840b703fc9` also reached
+`VERIFIED_COMPLETE`. In its submitted rationale, the new Codex process cited the
+original Orchid task and its verification. The kernel selected the learned
+`write-active-workspace` strategy first and produced broker proof
+`f95eba7c-5200-4b6c-a4c3-735b90415867`. The final availability check used durable
+memory evidence `db05782f-2067-43e0-9351-d05cfda2dfd9`.
+
+| Production acceptance | Orchid | Cedar, after restart |
+|---|---:|---:|
+| Artifact execution attempts | 2 | 1 |
+| Controlled failures | 1 | 0 |
+| Exact historical marker retrieved and verified | Yes | Yes |
+| Codex launcher latency | 36.386 s | 35.838 s |
+| Provider-reported input tokens | 226,906 | 218,012 |
+| Provider-reported cached input tokens | 196,864 | 199,808 |
+| Provider-reported output tokens | 1,191 | 1,156 |
+
+The provider did not report cost. The production recovery API recorded six
+completed operations, one recovery case, one successful recovery, one verified
+strategy reuse, zero repeated failures, and two independently completed
+objectives. The one case took 65.57 ms from the failed approach to terminal
+operation state. These are controlled acceptance results. They do not estimate
+the unnecessary refusal rate for general production work.
+
+## Open production work
+
+Public HTTPS requires an owner-selected Avraxe hostname and DNS. No public
+route was installed. Live voice and SMS require a provisioned Telnyx account,
+configured number and webhook, and a media/consent implementation for calls.
+The launch acceptance is Codex-only. The production tenant has no Hermes
+provider grant. Native Claude and Hermes live acceptance remain Phase 10 evidence
+from isolated services. Broader coding, research, planning, and workstation
+learning trials remain open, as do graphical workstations, human takeover,
+VM isolation, desktop connector capability grants, full Git synchronization,
+and full CSP interoperability. Jev remains outside routing.

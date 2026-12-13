@@ -1,3 +1,4 @@
+import { readFile } from "node:fs/promises";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { RESOURCEFULNESS_DIRECTIVE } from "../recovery/policy.ts";
@@ -14,9 +15,17 @@ export async function launchPendingObjective(provider: string, env: NodeJS.Proce
   if (provider !== "codex" && provider !== "claude") throw new AppError(400, "NATIVE_PROVIDER_INVALID", "Select codex or claude");
   const origin = new URL(env.AVRAXE_API_URL ?? "http://127.0.0.1:3000");
   const local = origin.protocol === "http:" && ["localhost", "127.0.0.1", "[::1]"].includes(origin.hostname);
-  const token = env.AVRAXE_AGENT_TOKEN;
+  let token = env.AVRAXE_AGENT_TOKEN;
+  if (env.AVRAXE_AGENT_TOKEN_FILE) {
+    try {
+      const credential = (await readFile(env.AVRAXE_AGENT_TOKEN_FILE, "utf8")).trim();
+      token = credential.startsWith("{") ? object(JSON.parse(credential)).token as string : credential;
+    } catch {
+      throw new AppError(400, "NATIVE_CREDENTIAL_UNAVAILABLE", "Could not read the native launcher's credential file");
+    }
+  }
   if ((!local && origin.protocol !== "https:") || origin.username || origin.password ||
-      origin.pathname !== "/" || origin.search || origin.hash || !token || !/^avx_[A-Za-z0-9_-]{43}$/.test(token)) {
+      origin.pathname !== "/" || origin.search || origin.hash || typeof token !== "string" || !/^avx_[A-Za-z0-9_-]{43}$/.test(token)) {
     throw new AppError(400, "NATIVE_CONFIG_INVALID", "Set an agent-bound token and an HTTPS or loopback API origin");
   }
   async function call(path: string, body?: Record<string, unknown>) {
