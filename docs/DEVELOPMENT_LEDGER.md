@@ -7,7 +7,7 @@ genuinely blocked. Update it with every release. Newest entries first.
 
 | | |
 |---|---|
-| Host | Hostinger VPS, 4 vCPU (no `/dev/kvm`), 15 GiB RAM (~10 GiB available), 193 GB disk at 83% |
+| Host | Hostinger VPS, 4 vCPU (no `/dev/kvm`), 15 GiB RAM (~10 GiB available), 193 GB disk at 84% |
 | Stack | Compose project `avraxe` in `/opt/avraxe`, loopback 127.0.0.1:3100/3101, deployed by `scripts/deploy.sh` (verified backup → migrate → rolling replace → automatic rollback) |
 | Release | see the latest entry below; `.deploy/` in `/opt/avraxe` records the current and previous tags |
 | Native operator | systemd `avraxe-native-operator` (host node, `operator-agent --provider codex`), restarted after each release |
@@ -34,7 +34,7 @@ genuinely blocked. Update it with every release. Newest entries first.
 | Owner dashboard | Live | `public/` served by the API |
 | Agent model configuration and routing | **Live in #31** | per-agent model plus ≤3 fallbacks, named providers, catalog discovery, owner pricing |
 | Versioned embeddings, migration, rollback | **Live in #31** | migration 021, `avraxe embeddings status/activate/rollback` |
-| CPU embedding server | Benchmarked; enabled with the rollout PR | `AVRAXE_EMBEDDINGS=1` (TEI CPU, BGE-small), `AVRAXE_RETRIEVAL_PROFILE=semantic-first`, `AVRAXE_VECTOR_MAX_DISTANCE=0.8`; results in `docs/results/embeddings/README.md` |
+| CPU embedding server | **Live (d1a6e2f)** | `AVRAXE_EMBEDDINGS=1` (TEI CPU, BGE-small), `AVRAXE_RETRIEVAL_PROFILE=semantic-first`, `AVRAXE_VECTOR_MAX_DISTANCE=0.8`; results in `docs/results/embeddings/README.md` |
 | Red-team agent | **Live in #31** | authorized engagements, scoped Kali workstation (docs/SECURITY_ASSESSMENTS.md). Kali image built on request (`AVRAXE_SANDBOX_KALI=1`); HTTP(S) only by design |
 | Execution resilience | Live (+ model fallback in #31) | failure taxonomy (`src/recovery/policy.ts`), alternative approaches per capability, decomposition into dependent steps, strategy reuse, partial vs blocked outcomes, unnecessary-abandonment detection, resume on authorization restore (#30), metrics (`src/recovery/metrics.ts`). Model fallback is recorded in task output, `task.model_fallback` events and `recoveryMetrics.tasksServedByFallbackModel` |
 
@@ -55,6 +55,29 @@ genuinely blocked. Update it with every release. Newest entries first.
    namespaces. This is an owner decision because the host is shared.
 
 ## Entries
+
+### 2026-12-13 10:58 UTC: production audit after d1a6e2f (Claude)
+
+- **Release**: d1a6e2f, previous 245ad4d. Migrations 001–022 applied; the pre-deploy backup was
+  taken at 10:56. Both release images and every sandbox profile image are pinned
+  (`avraxe-pin-*`), including Kali.
+- **Health**:
+  - `/readyz` returns 200 on 3100 and 3101.
+  - The monitor reports `state: ok` for all services, including `embeddings`.
+  - `avraxe-monitor.timer`, `avraxe-offsite.timer` and `avraxe-native-operator` are active;
+    the operator was restarted onto d1a6e2f.
+- **Embeddings**:
+  - The TEI CPU server is healthy and uses 265 MiB.
+  - All 23 memories are embedded with BGE-small (384-d, 0 remaining).
+  - The app logs `semanticRecall: true`; the profile is `semantic-first` with a distance cutoff of 0.8.
+- **Red-team**: `avraxe-sandbox-kali:1` is built. No tenant holds the `kali` grant; the owner grants
+  it per tenant, and engagements require an explicit scope and window.
+- **Resources**:
+  - Disk is at 84% (32 GB free).
+  - Avraxe services use ~600 MiB of RAM.
+  - Sentinel containers are healthy and were not touched.
+- **Open, external only**: the blockers listed above (DNS/HTTPS, Telnyx, Hermes credential,
+  model API keys, KVM, firewall for raw scanning). No internal objective is outstanding.
 
 ### 2026-12-13: embedding benchmark and rollout (Claude)
 
