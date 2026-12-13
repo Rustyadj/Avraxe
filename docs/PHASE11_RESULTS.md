@@ -126,9 +126,56 @@ the unnecessary refusal rate for general production work.
 Public HTTPS requires an owner-selected Avraxe hostname and DNS. No public
 route was installed. Live voice and SMS require a provisioned Telnyx account,
 configured number and webhook, and a media/consent implementation for calls.
-The launch acceptance is Codex-only. The production tenant has no Hermes
-provider grant. Native Claude and Hermes live acceptance remain Phase 10 evidence
-from isolated services. Broader coding, research, planning, and workstation
+Production acceptance used Codex. The production tenant still needs an Avraxe
+Hermes provider grant. Hermes and Claude Code also passed fresh authenticated
+evaluations in isolated services. Broader coding, research, planning, and workstation
 learning trials remain open, as do graphical workstations, human takeover,
 VM isolation, desktop connector capability grants, full Git synchronization,
 and full CSP interoperability. Jev remains outside routing.
+
+## Final deployment verification
+
+[PR #25](https://github.com/Rustyadj/Avraxe/pull/25) deployed as
+`6c69a0c05e26789eefd9302bafe119c73e0ae552`. All eight push and pull request checks
+passed, as did the 105-test local regression suite. Both API replicas served
+readiness responses at the expected revision. The worker, PostgreSQL, broker
+and egress proxy were verified. Back-to-back terminal commands finished in
+separate sessions, and a live cancellation released the lease.
+
+The host enables `avraxe-native-operator.service` for the single production
+Codex agent. Its systemd credential is the agent-bound token. The service uses
+the existing authenticated native account and cannot read the Avraxe owner
+credential directory. It needs the production dependencies from the lockfile
+installed on the host because the native process runs outside Compose. A
+missing host dependency stopped the first service invocation. Installing the
+locked production dependencies and restarting the service resolved it.
+
+After rollout, the supervised launcher independently completed Maple
+`8ccaeb83-908b-4bf1-8c15-3c368775eb52` in one artifact attempt using the
+learned approach. Artifact proof is `c6385f9a-e123-4e99-81c3-05569440613d`.
+The final production metrics recorded three completed objectives, nine
+operations, one successful recovery, two verified strategy reuses, and zero
+repeat failures or unnecessary refusals in this workload. The final production
+backup restored 18 migrations, one tenant, 19 memory versions, and nine tasks
+into an independent scratch database. The Git projection resides in the
+host's protected Avraxe data directory.
+
+### Authenticated acceptance in disposable services
+
+Both Hermes and Claude Code completed two separately constructed, independently
+verified objectives against the released kernel. Each restarted between
+objectives, learned the stable archive strategy, and reduced attempts from
+three to one and recurring route failures from two to zero.
+
+| Runtime | Verified objectives | Attempts | Elapsed | Output tokens | Provider-reported cost |
+|---|---:|---:|---:|---:|---:|
+| Hermes | 2/2 | 3 → 1 | 21.819 → 21.752 s | 181 → 222 | Unavailable |
+| Claude Code | 2/2 | 3 → 1 | 34.392 → 33.747 s | 1,844 → 2,405 | $0.1644 → $0.1906 |
+
+Hermes recorded 1,202 and 1,665 input tokens on the paired objectives. It
+requested `gpt-6.2-sol` through the configured Codex provider. The provider did
+not attest the served model or report actual cost. The broker recovered all
+ten MCP tools and retained the workspace after replacing the Hermes sandbox.
+Claude Code reported 16 and 14 uncached input tokens, 13,989 and 15,665
+cache-creation input tokens, and 77,790 and 85,437 cache-read input tokens.
+Fewer execution attempts did not imply lower token usage or cost in these runs.

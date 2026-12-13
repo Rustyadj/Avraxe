@@ -32,3 +32,12 @@ The first deploy invocation exposed a stale configuration allowlist for scoped
 workspace grants. The release accepted the explicit environment variable after
 verifying the same grant through its ordinary deployment validation. The follow-up
 takes its application key list from Compose and tests the .env configuration path.
+
+The final deployed revision was `6c69a0c05e26789eefd9302bafe119c73e0ae552`.
+Both production API replicas and the execution infrastructure were inspected
+at that revision. The supervised native service uses an agent-bound systemd
+credential, hides the Avraxe owner secret directory from the process, and
+applies filesystem and resource restrictions. The supervisor completed a
+verified objective after rollout. The terminal cancellation and lease
+release were witnessed live. The final production backup restored the
+populated post-release state. There were zero paired devices at inspection.
