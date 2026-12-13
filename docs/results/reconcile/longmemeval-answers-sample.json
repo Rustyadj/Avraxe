@@ -17,8 +17,9 @@
         "reader": "claude:haiku",
         "scoring": "deterministic containment",
         "n": 60,
-        "accuracy": 0.3333333333333333,
-        "reportedCostUsd": 0.07923854000000001
+        "accuracy": 0.4666666666666667,
+        "reportedCostUsd": 0.07923854000000001,
+        "note": "rescored offline from the saved replies after fixing scorer handling of trailing periods and number-only replies"
       },
       "recallAt10": 0.9722222222222222,
       "mrr": 0.9416666666666667,
@@ -35,8 +36,9 @@
         "reader": "claude:haiku",
         "scoring": "deterministic containment",
         "n": 60,
-        "accuracy": 0.3333333333333333,
-        "reportedCostUsd": 0.02765882000000001
+        "accuracy": 0.45,
+        "reportedCostUsd": 0.02765882000000001,
+        "note": "rescored offline from the saved replies after fixing scorer handling of trailing periods and number-only replies"
       },
       "recallAt10": 0.9805555555555556,
       "mrr": 0.9458333333333333,
