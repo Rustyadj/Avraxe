@@ -53,6 +53,22 @@ export function nativeBridgeFromEnv(env: NodeJS.ProcessEnv): Runtime[] {
   return nativeBridgeRuntimes({ url, apiKey });
 }
 
+/**
+ * The Hermes target names the bridge serves, read from its /healthz and cached for 15 s.
+ * Null when the bridge cannot be reached, so callers can tell "none granted" from "unknown".
+ */
+export function bridgeHermesTargets(healthUrl: string, fetcher: typeof fetch = fetch, ttlMs = 15_000): () => Promise<string[] | null> {
+  let cached: { at: number; value: string[] | null } | null = null;
+  return async () => {
+    if (cached && Date.now() - cached.at < ttlMs) return cached.value;
+    const body = await fetcher(healthUrl, { signal: AbortSignal.timeout(3000) })
+      .then(async (r) => (r.ok ? await r.json() as { ok?: unknown; hermes?: unknown } : null)).catch(() => null);
+    const value = body?.ok === true && Array.isArray(body.hermes) ? body.hermes.map(String) : null;
+    cached = { at: Date.now(), value };
+    return value;
+  };
+}
+
 // ---------------------------------------------------------------- host side
 
 export interface HermesTarget { name: string; url: string; apiKey: string }

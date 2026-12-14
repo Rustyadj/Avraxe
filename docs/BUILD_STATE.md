@@ -489,3 +489,18 @@ recall falls back to lexical. Vectors match the benchmarked encoder: mean cosine
 nearest-neighbour agreement against fastembed's ONNX BGE. A query takes 21 ms p50 on 1 CPU in
 ~280 MB. Versioned migration between models uses `AVRAXE_EMBEDDING_NEXT_*` and
 `avraxe embeddings status|activate|rollback` (migration 021).
+
+## Hermes bridge target validation
+
+For agents whose runtime is `hermes` and that run through the native bridge, the model field is the
+bridge's Hermes target name (for example `lisa` or `nathan2`). It is not an LLM: each Hermes agent
+picks its own LLM in its own configuration. Create (`POST /api/agents`), configure
+(`PATCH /api/agents/:id`), model change (`PATCH /api/agents/:id/model`) and the voice gateway's
+model change now reject any other value with 400 `HERMES_TARGET_NOT_GRANTED`, and the error lists
+the granted targets. The list comes from the bridge's `/healthz` and is cached for 15 s. When the
+bridge cannot be reached, the change is allowed. Sandbox Hermes grants (`AVRAXE_HERMES_AGENT_GRANTS`,
+real LLM names) and all other runtimes are not checked. Cause: on 2026-12-14 an agent's model was
+set to "Deepseek 4.1 Flash" in the console, so its chats failed and the gateway reported it unavailable.
+
+- `npm run typecheck` clean; `AVRAXE_TEST_DATABASE_URL=postgres://…@127.0.0.1:55432/postgres npm test`: 153/153 pass
+  (new `test/hermes-targets.test.ts`: 5 tests).

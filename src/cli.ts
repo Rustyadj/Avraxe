@@ -1,4 +1,5 @@
-import { nativeBridgeFromEnv } from "./runtimes/native-bridge.ts";
+import { bridgeHermesTargets, nativeBridgeFromEnv } from "./runtimes/native-bridge.ts";
+import { hermesTargetCheck } from "./agents/agents.ts";
 import { voiceFromEnv } from "./communications/voice.ts";
 import { telnyxFromEnv } from "./communications/telnyx.ts";
 import { loadConfig } from "./config.ts";
@@ -19,6 +20,8 @@ import { openAiCompatibleEmbedder } from "./memory/embeddings.ts";
 import { providerRuntime, providersFromEnv } from "./runtimes/providers.ts";
 import { ModelSwitchingEmbedder, activateEmbeddingModel, embeddingCoverage, embeddingStorage, rollbackEmbeddingModel } from "./memory/embedding-versions.ts";
 import { ensureVectorIndex } from "./memory/retrieval.ts";
+
+const bridgeHealthUrl = () => process.env.AVRAXE_NATIVE_BRIDGE_URL ? new URL("/healthz", process.env.AVRAXE_NATIVE_BRIDGE_URL).toString() : null;
 
 const USAGE = `Usage: avraxe <command>
   migrate                                   apply pending database migrations
@@ -159,7 +162,9 @@ async function main(argv: string[]) {
       const broker = sandboxClientFromEnv();
       const server = createApp({ db, registry, capabilities, embedder, modelProviders: modelProviders ?? undefined, workstations: broker ? containerWorkstations(broker) : undefined, assessments: broker ? kaliAssessments(broker) : undefined, telnyx: telnyxFromEnv(process.env), voice: voiceFromEnv(process.env), vectorMaxDistance: config.vectorMaxDistance,
         retrievalProfile: config.retrievalProfile, chatWaitMs: config.chatWaitMs, log: log("info"), isDraining: () => draining,
-        bridgeHealthUrl: process.env.AVRAXE_NATIVE_BRIDGE_URL ? new URL("/healthz", process.env.AVRAXE_NATIVE_BRIDGE_URL).toString() : null });
+        bridgeHealthUrl: bridgeHealthUrl(),
+        // Bridge-served Hermes agents name a granted Hermes target as their model (sandbox Hermes grants use real LLM names).
+        modelCheck: bridgeHealthUrl() && !process.env.AVRAXE_HERMES_AGENT_GRANTS?.trim() ? hermesTargetCheck(bridgeHermesTargets(bridgeHealthUrl()!)) : undefined });
       server.headersTimeout = 30_000;
       server.requestTimeout = config.chatWaitMs + 30_000;
       if (embedder instanceof ModelSwitchingEmbedder) {

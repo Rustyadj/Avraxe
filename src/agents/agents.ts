@@ -1,6 +1,6 @@
 import type { Db, Queryable } from "../db/pool.ts";
 import { withTransaction } from "../db/pool.ts";
-import { badRequest, notFound } from "../errors.ts";
+import { AppError, badRequest, notFound } from "../errors.ts";
 import { emit } from "../events/outbox.ts";
 import type { Principal } from "../identity/principals.ts";
 import { requirePermission, requireTenantWide } from "../identity/principals.ts";
@@ -67,7 +67,28 @@ export async function listAgents(q: Queryable, principal: Principal): Promise<Ag
   return rows;
 }
 
-export async function createAgent(db: Db, principal: Principal, body: Record<string, unknown>): Promise<Agent> {
+/**
+ * Checks a model choice against what the runtime can actually serve. For Hermes agents served by the
+ * native bridge, the model is the bridge's Hermes target name (e.g. "lisa"), not an LLM: the Hermes
+ * agent picks its own LLM. Returns without error when the runtime has no list to check against.
+ */
+export type ModelCheck = (runtime: string, model: string | null) => Promise<void>;
+
+/** A ModelCheck that only accepts granted bridge Hermes targets. `targets` returns null when unknown (bridge unreachable). */
+export function hermesTargetCheck(targets: () => Promise<string[] | null>): ModelCheck {
+  return async (runtime, model) => {
+    if (runtime !== "hermes") return;
+    const granted = await targets();
+    if (!granted) return;
+    if (model && granted.includes(model)) return;
+    throw new AppError(400, "HERMES_TARGET_NOT_GRANTED", granted.length
+      ? `Hermes agents connect through the native bridge: set the model to a granted Hermes target (${granted.join(", ")}). The LLM a Hermes agent uses is configured in Hermes itself.`
+      : "The native bridge grants no Hermes targets; grant one on the host before using the hermes runtime.",
+      { granted });
+  };
+}
+
+export async function createAgent(db: Db, principal: Principal, body: Record<string, unknown>, check?: ModelCheck): Promise<Agent> {
   requirePermission(principal, "write");
   requireTenantWide(principal);
   const name = text(body.name, "Name", 100);
@@ -79,6 +100,7 @@ export async function createAgent(db: Db, principal: Principal, body: Record<str
   const runtime = runtimeName(body.runtime ?? "openai-compatible");
   const messaging = communications(body.communications ?? { channel: "text" });
   if ((runtime === "codex" || runtime === "claude") && !model) throw badRequest("Specify the native runtime model");
+  await check?.(runtime, model);
   return withTransaction(db, async (tx) => {
     const { rows } = await tx.query<Agent>(
       body.communications === undefined
@@ -93,7 +115,7 @@ export async function createAgent(db: Db, principal: Principal, body: Record<str
 }
 
 /** Update the model preference without changing agent identity or queued task bindings. */
-export async function changeAgentModel(db: Db, principal: Principal, agentId: string, body: Record<string, unknown>): Promise<Agent> {
+export async function changeAgentModel(db: Db, principal: Principal, agentId: string, body: Record<string, unknown>, check?: ModelCheck): Promise<Agent> {
   requirePermission(principal, "admin");
   if (!Object.hasOwn(body, "model") && !Object.hasOwn(body, "fallbacks")) throw badRequest("Specify model or null to use the runtime default");
   return withTransaction(db, async (tx) => {
@@ -107,6 +129,7 @@ export async function changeAgentModel(db: Db, principal: Principal, agentId: st
     if ((prior.runtime === "codex" || prior.runtime === "claude") && !model) throw badRequest("Specify the native runtime model");
     const fallbacks = Object.hasOwn(body, "fallbacks") ? fallbackModels(body.fallbacks, model) : prior.model_fallbacks.filter((m) => m !== model);
     if (prior.model === model && JSON.stringify(prior.model_fallbacks) === JSON.stringify(fallbacks)) return prior;
+    if (model !== prior.model) await check?.(prior.runtime, model);
     const saved = (await tx.query<Agent>(
       `UPDATE agents SET model = $3, model_fallbacks = $4 WHERE tenant_id = $1 AND id = $2 RETURNING ${COLUMNS}`,
       [principal.tenantId, agentId, model, fallbacks],
@@ -118,7 +141,7 @@ export async function changeAgentModel(db: Db, principal: Principal, agentId: st
 }
 
 /** Keep the agent ID, memory and existing task bindings across a configuration change. */
-export async function configureAgent(db: Db, principal: Principal, agentId: string, body: Record<string, unknown>) {
+export async function configureAgent(db: Db, principal: Principal, agentId: string, body: Record<string, unknown>, check?: ModelCheck) {
   requirePermission(principal, "admin");
   requireTenantWide(principal);
   return withTransaction(db, async (tx) => {
@@ -130,6 +153,7 @@ export async function configureAgent(db: Db, principal: Principal, agentId: stri
     const model = body.model === undefined ? prior.model : optionalText(body.model, "Model", 200);
     if ((runtime === "codex" || runtime === "claude") && !model) throw badRequest("Specify the native runtime model");
     if (body.enabled !== undefined && typeof body.enabled !== "boolean") throw badRequest("enabled must be boolean");
+    if (runtime !== prior.runtime || model !== prior.model) await check?.(runtime, model);
     const result = await tx.query<Agent>(`UPDATE agents SET name=$3, role=$4, personality=$5, runtime=$6, model=$7,
       enabled=$8, communications=$9 WHERE tenant_id=$1 AND id=$2 RETURNING ${COLUMNS}`, [
       principal.tenantId, agentId, text(body.name ?? prior.name, "Name", 100), text(body.role ?? prior.role, "Role", 200),

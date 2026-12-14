@@ -9,7 +9,7 @@ import { schemaIsCurrent } from "../db/migrate.ts";
 import { recoveryMetrics } from "../recovery/metrics.ts";
 import { AppError, badRequest, notFound } from "../errors.ts";
 import { authenticate, createPrincipal, revokePrincipalTokens, requirePermission, requireTenantWide, type Principal } from "../identity/principals.ts";
-import { configureAgent, changeAgentModel, createAgent, getAgent, listAgents } from "../agents/agents.ts";
+import { configureAgent, changeAgentModel, createAgent, getAgent, listAgents, type ModelCheck } from "../agents/agents.ts";
 import { proseContradictions } from "../memory/contradictions.ts";
 import { correct, entityKey, experienceCalibration, history, listExperiences, observe, promoteExperience, recordExperience, snapshot } from "../memory/memory.ts";
 import { recall, type RetrievalProfile } from "../memory/retrieval.ts";
@@ -51,6 +51,8 @@ export interface AppDeps {
   bridgeHealthUrl?: string | null;
   /** True once shutdown has begun: /readyz reports 503 so load balancers stop routing here. */
   isDraining?: () => boolean;
+  /** Validates model choices against the runtime (bridge Hermes targets); absent = no check. */
+  modelCheck?: ModelCheck;
 }
 
 const MAX_BODY = 64 * 1024;
@@ -124,7 +126,7 @@ export function createApp(deps: AppDeps): Server {
   const retrievalOptions = { embedder: deps.embedder, maxVectorDistance: deps.vectorMaxDistance, profile: deps.retrievalProfile ?? "balanced" };
 
   const handleMcp = createVoiceGateway({ db, registry, capabilities, workstations: deps.workstations, embedder: deps.embedder, vectorMaxDistance: deps.vectorMaxDistance,
-    retrievalProfile: deps.retrievalProfile ?? "balanced", bridgeHealthUrl: deps.bridgeHealthUrl ?? null, log });
+    retrievalProfile: deps.retrievalProfile ?? "balanced", bridgeHealthUrl: deps.bridgeHealthUrl ?? null, modelCheck: deps.modelCheck, log });
 
   async function awaitTask(principal: Principal, task: Task, waitMs: number): Promise<Task> {
     const deadline = Date.now() + waitMs;
@@ -145,9 +147,9 @@ export function createApp(deps: AppDeps): Server {
       ok(await sendSms(db,principal,params[0]!,await body(),deps.telnyx),202) },
     { method: "GET", pattern: /^\/api\/me$/, handler: async ({ principal }) => ok(principal) },
     { method: "GET", pattern: /^\/api\/agents$/, handler: async ({ principal }) => ok(await listAgents(db, principal)) },
-    { method: "POST", pattern: /^\/api\/agents$/, handler: async ({ principal, body }) => ok(await createAgent(db, principal, await body()), 201) },
+    { method: "POST", pattern: /^\/api\/agents$/, handler: async ({ principal, body }) => ok(await createAgent(db, principal, await body(), deps.modelCheck), 201) },
     { method: "PATCH", pattern: new RegExp(`^/api/agents/${ID}$`), handler: async ({ principal, params, body }) =>
-      ok(await configureAgent(db, principal, params[0]!, await body())) },
+      ok(await configureAgent(db, principal, params[0]!, await body(), deps.modelCheck)) },
     { method: "GET", pattern: new RegExp(`^/api/agents/${ID}/workstation$`), handler: async ({ principal, params }) =>
       ok({ configured: Boolean(deps.workstations), workstation: await getWorkstation(db, principal, params[0]!) }) },
     { method: "POST", pattern: new RegExp(`^/api/agents/${ID}/workstation$`), handler: async ({ principal, params, body }) =>
@@ -204,7 +206,7 @@ export function createApp(deps: AppDeps): Server {
       return ok({ providers: await Promise.all((deps.modelProviders ?? []).map((p) => listProviderModels(p))) });
     } },
     { method: "PATCH", pattern: new RegExp(`^/api/agents/${ID}/model$`),
-      handler: async ({ principal, params, body }) => ok(await changeAgentModel(db, principal, params[0]!, await body())) },
+      handler: async ({ principal, params, body }) => ok(await changeAgentModel(db, principal, params[0]!, await body(), deps.modelCheck)) },
     { method: "POST", pattern: new RegExp(`^/api/agents/${ID}/memory/contradictions$`),
       handler: async ({ principal, params, body }) => {
         const b = await body();
