@@ -190,6 +190,7 @@ async function main(argv: string[]) {
         workerId: config.worker.id,
         concurrency: config.worker.concurrency,
         leaseMs: config.worker.leaseMs,
+        workstations: (() => { const broker = sandboxClientFromEnv(); return broker ? containerWorkstations(broker) : undefined; })(),
         log: log("info"),
       });
       await worker.start();
