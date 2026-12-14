@@ -136,6 +136,27 @@ rolls the two API replicas one at a time, then installs the MCP-only Traefik rou
 Roll back: `scripts/rollback.sh` (previous image; migration 023's tables are unused by older code and can stay),
 `rm <traefik dynamic dir>/avraxe.yml` to take the route down, `systemctl disable --now avraxe-native-bridge`.
 
+## Repair: plugin had zero tools (2026-12-14, gateway 1.2, relay fix) — RESOLVED
+
+Symptom: ChatGPT accepted **@Avraxe OS** but had no tools to call.
+
+Root causes, each with evidence:
+
+| # | Cause | Evidence | Fix |
+|---|---|---|---|
+| 1 | The Sites runtime (Cloudflare Workers) rejects `fetch(…, { redirect: "error" })` with `TypeError: Invalid redirect value… enable the fetch_redirect_error compatibility flag`. Every relay version since 1.0 therefore failed before contacting Avraxe. Sites' discovery got relay errors and published the plugin with **no tools**. | Site worker log 2026-12-14T06:10:34Z: `{"method":"server/discover","outcome":"unreachable","error":{"name":"TypeError",…}}`. Gateway logs show no request from the worker. | Relay `02c1d72`: `redirect: "manual"`, and the relay refuses any 3xx itself |
+| 2 | Sites discovers a Site MCP server with **MCP 2026-07-28** (`server/discover`, `MCP-Protocol-Version: 2026-07-28`, per-request `_meta`). The gateway SDK (1.32.2) only supported versions up to 2025-11-25. | Sites plugin reference `skills/sites/references/site-mcp-server.md`. The owner's apps registry listed `asdk_app_sites_a1783bee…` with `serverCapabilities: {}` and no tools. | Gateway 1.2 (`fbee42b`, PR #39): stateless 2026-07-28 path. Legacy `initialize` clients are unchanged. |
+| 3 | `/mcp` answered 415 when Content-Type was missing. | Gateway log 2026-12-13T22:13:17Z | Gateway 1.2 accepts a missing type on `/mcp` |
+| 4 | Sites refreshes a plugin's tools only when the Site is republished. | Sites reference ("When the owner republishes, Sites refreshes the connected plugin's tools") | Republished through the Sites tools: versions `…appgver_239e0fec…`, `…e2449524…` (diagnostic trace) and `…b8f452ff…` (fix), all owner-only |
+
+Live proof through ChatGPT's apps platform (the owner's account, "Avraxe OS" plugin, Codex surface):
+- The Sites refresh reached the gateway at 06:14:13Z.
+- The plugin exposes 24 tools.
+- `list_agents`, `system_health`, `get_task_status` and `list_tasks` returned live Avraxe data through Sites sign-in, the hosted relay and the gateway.
+- `message_agent` is a write tool. ChatGPT requires the owner's on-screen approval, so the headless check stopped there by design.
+
+The relay now writes one line per request to the Site's worker logs: method, outcome, upstream status or network error. It never logs headers, bodies or secrets. Read the logs with the Sites `get_site_worker_logs` tool.
+
 ## Repair: tools recognized but not invocable (2026-12-13, gateway 1.1)
 
 Symptom: ChatGPT on iPhone recognizes **@Avraxe OS** but cannot run `list_agents`.
@@ -216,7 +237,7 @@ Claude Code (claude, claude-opus-5-5), Hermes Nathan (hermes, nathan2).
 | 13 | Unauthorized rejected | Verified | no token or bad token returns 401; `/`, `/api`, `/readyz` return 404 publicly |
 | 14 | No duplicate tasks | Verified | the same request returned the same task ID |
 | 15 | Restart keeps tasks | Verified | worker stopped, task queued, both API replicas and the worker restarted, then the task completed |
-| 16 | iPhone GPT-Live discovers the plugin | Awaiting owner | Site published (relay answers with the Sites OAuth challenge); owner reports tools not invocable → repair above, steps 1–6 |
+| 16 | ChatGPT discovers and invokes the plugin | Verified 2026-12-14 (ChatGPT apps platform) | 24 tools listed; `list_agents`, `system_health`, `get_task_status` and `list_tasks` ran via the hosted relay. ChatGPT chat UI and iPhone voice: awaiting owner |
 | 17 | Spoken instruction → real execution | Awaiting owner | same |
 | 18 | ChatGPT speaks the result | Awaiting owner | same |
 
