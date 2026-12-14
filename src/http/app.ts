@@ -96,9 +96,9 @@ const THREAD = `(?<thread>${THREAD_KEY_PATTERN})`;
 const ok = (body: unknown, status = 200) => ({ status, body });
 const publicTask = ({ lease_token: _token, ...task }: Task) => task;
 
-async function readJson(req: IncomingMessage): Promise<Record<string, unknown>> {
+async function readJson(req: IncomingMessage, allowMissingType = false): Promise<Record<string, unknown>> {
   const type = req.headers["content-type"] ?? "";
-  if (!type.startsWith("application/json")) throw new AppError(415, "UNSUPPORTED_MEDIA_TYPE", "Content-Type must be application/json");
+  if (!type.startsWith("application/json") && !(allowMissingType && type === "")) throw new AppError(415, "UNSUPPORTED_MEDIA_TYPE", "Content-Type must be application/json");
   let size = 0;
   const chunks: Buffer[] = [];
   for await (const chunk of req as AsyncIterable<Buffer>) {
@@ -380,7 +380,8 @@ export function createApp(deps: AppDeps): Server {
         res.writeHead(405, { ...SECURITY_HEADERS, Allow: "POST", "Content-Type": "application/json", "X-Request-Id": requestId });
         return res.end(JSON.stringify({ jsonrpc: "2.0", error: { code: -32000, message: "Method not allowed" }, id: null }));
       }
-      return handleMcp(req, res, await readJson(req));
+      // MCP bodies are always JSON; a relay that drops Content-Type is served, not refused with 415.
+      return handleMcp(req, res, await readJson(req, true));
     }
     if (!url.pathname.startsWith("/api/")) throw notFound("Route");
     // Desktop connectors authenticate by device signature, not bearer token.
