@@ -569,3 +569,94 @@ test("full chain: MCP client → Site relay → gateway → worker, with health 
     await s.close();
   }
 });
+
+test("MCP 2026-07-28 (how ChatGPT Sites discovers a Site MCP server): discover, list, call, header checks, legacy still works", async () => {
+  const relayModule = "../integrations/chatgpt/site-relay/src/index.js";
+  const { relay } = await import(relayModule) as { relay: (r: Request, env: Json, f?: typeof fetch) => Promise<Response> };
+  const s = await stack();
+  try {
+    await createAgent(s.db, s.owner.principal, { name: "Codex", role: "Engineer", runtime: "codex", model: "gpt" });
+    await s.worker.start();
+    const V = "2026-07-28";
+    const meta = { "io.modelcontextprotocol/protocolVersion": V, "io.modelcontextprotocol/clientCapabilities": {}, "io.modelcontextprotocol/clientInfo": { name: "sites", version: "1" } };
+    const env = { AVRAXE_MCP_URL: s.origin + "/mcp", AVRAXE_GATEWAY_TOKEN: s.gateway.token };
+    // Through the relay exactly as Sites calls it: no credential, spec headers, per-request _meta.
+    const rpc = async (id: number | undefined, method: string, params: Json = {}, headers: Json = {}, direct = false) => {
+      const body = JSON.stringify({ jsonrpc: "2.0", ...(id === undefined ? {} : { id }), method, params: { ...params, _meta: meta } });
+      const h = { "content-type": "application/json", accept: "application/json, text/event-stream", "mcp-protocol-version": V, "mcp-method": method,
+        ...(params.name ? { "mcp-name": params.name } : {}), ...headers };
+      const res = direct
+        ? await fetch(s.origin + "/mcp", { method: "POST", headers: { ...h, authorization: `Bearer ${s.gateway.token}` }, body })
+        : await relay(new Request("https://site.example/mcp", { method: "POST", headers: h, body }), env);
+      const text = await res.text();
+      return { status: res.status, body: text ? JSON.parse(text) as Json : null };
+    };
+    const discover = await rpc(1, "server/discover");
+    assert.equal(discover.status, 200);
+    assert.equal(discover.body!.result.resultType, "complete");
+    assert.ok(discover.body!.result.supportedVersions.includes(V));
+    assert.deepEqual(discover.body!.result.capabilities, { tools: {} });
+    assert.equal(discover.body!.result._meta["io.modelcontextprotocol/serverInfo"].name, "avraxe-os");
+
+    const list = await rpc(2, "tools/list");
+    assert.equal(list.status, 200);
+    assert.equal(list.body!.result.resultType, "complete");
+    assert.equal(list.body!.result.cacheScope, "private");
+    assert.ok(list.body!.result.tools.some((t: Json) => t.name === "list_agents" && t.inputSchema.type === "object"));
+
+    const call = await rpc(3, "tools/call", { name: "list_agents", arguments: {} });
+    assert.equal(call.status, 200);
+    assert.equal(call.body!.result.resultType, "complete");
+    assert.equal(call.body!.result.structuredContent.agents[0].name, "Codex");
+
+    const chat = await rpc(4, "tools/call", { name: "message_agent", arguments: { agent: "Codex", message: "What are you working on?" } });
+    assert.match(chat.body!.result.structuredContent.speech, /^Codex says: \[codex\]/);
+
+    // Base64-sentinel Mcp-Name is decoded before comparison.
+    const encoded = await rpc(5, "tools/call", { name: "list_agents", arguments: {} }, { "mcp-name": `=?base64?${Buffer.from("list_agents").toString("base64")}?=` }, true);
+    assert.equal(encoded.status, 200);
+    // An old relay that drops Mcp-Method / Mcp-Name is still served.
+    const bare = await rpc(6, "tools/list", {}, { "mcp-method": "", "mcp-name": "" }, true);
+    assert.equal(bare.status, 200);
+
+    const mismatch = await rpc(7, "tools/call", { name: "list_agents", arguments: {} }, { "mcp-name": "cancel_task" }, true);
+    assert.equal(mismatch.status, 400);
+    assert.equal(mismatch.body!.error.code, -32020);
+    const methodMismatch = await rpc(8, "tools/list", {}, { "mcp-method": "tools/call" }, true);
+    assert.equal(methodMismatch.body!.error.code, -32020);
+    const unknown = await rpc(9, "resources/list", {}, {}, true);
+    assert.equal(unknown.status, 404);
+    assert.equal(unknown.body!.error.code, -32601);
+    const notification = await rpc(undefined, "notifications/initialized", {}, {}, true);
+    assert.equal(notification.status, 202);
+    const badVersion = await fetch(s.origin + "/mcp", { method: "POST", headers: { "content-type": "application/json", authorization: `Bearer ${s.gateway.token}`, "mcp-protocol-version": V },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 10, method: "tools/list", params: { _meta: { ...meta, "io.modelcontextprotocol/protocolVersion": "2025-06-18" } } }) });
+    assert.equal(badVersion.status, 400);
+    assert.equal(((await badVersion.json()) as Json).error.code, -32020);
+
+    // A relay that drops Content-Type is served (the SDK path needs it, so the gateway restores it).
+    const untyped = await fetch(s.origin + "/mcp", { method: "POST", headers: { authorization: `Bearer ${s.gateway.token}`, "content-type": "" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 12, method: "server/discover", params: { _meta: meta } }) });
+    assert.equal(untyped.status, 200);
+    const untypedLegacy = await fetch(s.origin + "/mcp", { method: "POST", headers: { authorization: `Bearer ${s.gateway.token}`, "content-type": "", accept: "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 13, method: "initialize", params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "x", version: "1" } } }) });
+    assert.equal(untypedLegacy.status, 200);
+
+    // Unauthenticated discovery is still refused.
+    const anon = await fetch(s.origin + "/mcp", { method: "POST", headers: { "content-type": "application/json", "mcp-protocol-version": V },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 11, method: "server/discover", params: { _meta: meta } }) });
+    assert.equal(anon.status, 401);
+
+    // Legacy initialize-based clients are unaffected.
+    const legacy = await s.connect();
+    assert.ok((await legacy.listTools()).tools.some((t) => t.name === "message_agent"));
+
+    // Relay health uses server/discover.
+    const health = await (await relay(new Request("https://site.example/health"), env)).json() as Json;
+    assert.equal(health.status, "ok");
+    assert.ok(health.protocolVersions.includes(V));
+    assert.ok(!JSON.stringify(health).includes(s.gateway.token));
+  } finally {
+    await s.close();
+  }
+});

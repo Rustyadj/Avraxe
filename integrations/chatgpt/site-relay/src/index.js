@@ -17,6 +17,7 @@ const MAX_BODY = 64 * 1024;
 const TIMEOUT_MS = 60_000;
 // The gateway always answers with JSON; the MCP SDK refuses a POST whose Accept lacks either type.
 const ACCEPT = "application/json, text/event-stream";
+const MODERN = "2026-07-28";
 
 function json(status, body, extra = {}) {
   return new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json", "cache-control": "no-store", ...extra } });
@@ -52,9 +53,21 @@ function configured(env) {
 }
 
 /** POST one MCP message to the gateway; a connection failure is retried once (every Avraxe write is idempotent). */
-async function upstream(target, env, body, protocolVersion, fetchImpl) {
-  const headers = new Headers({ authorization: `Bearer ${env.AVRAXE_GATEWAY_TOKEN}`, "content-type": "application/json", accept: ACCEPT });
-  if (protocolVersion) headers.set("mcp-protocol-version", protocolVersion);
+// MCP 2026-07-28 routing headers (Sites speaks this version to Site-hosted MCP servers).
+const PASS_HEADERS = ["mcp-protocol-version", "mcp-method", "mcp-name"];
+
+/** The MCP headers of the incoming request that the gateway needs to see. */
+function mcpHeaders(request) {
+  const out = {};
+  for (const [name, value] of request.headers) {
+    const n = name.toLowerCase();
+    if (PASS_HEADERS.includes(n) || n.startsWith("mcp-param-")) out[n] = value;
+  }
+  return out;
+}
+
+async function upstream(target, env, body, extraHeaders, fetchImpl) {
+  const headers = new Headers({ ...extraHeaders, authorization: `Bearer ${env.AVRAXE_GATEWAY_TOKEN}`, "content-type": "application/json", accept: ACCEPT });
   for (let attempt = 0; ; attempt++) {
     try {
       return await fetchImpl(target, { method: "POST", headers, body, redirect: "error", signal: AbortSignal.timeout(TIMEOUT_MS) });
@@ -70,19 +83,23 @@ async function health(env, fetchImpl) {
   if (!config.ok) return json(503, { ...report, status: "not configured", problem: config.reason });
   report.gatewayHost = config.target.host;
   const started = Date.now();
+  // Checked the way Sites itself calls the server: MCP 2026-07-28, server/discover first.
   const rpc = async (id, method, params) => {
-    const res = await upstream(config.target, env, JSON.stringify({ jsonrpc: "2.0", id, method, params }), "2025-06-18", fetchImpl);
+    const message = { jsonrpc: "2.0", id, method, params: { ...params, _meta: { "io.modelcontextprotocol/protocolVersion": MODERN, "io.modelcontextprotocol/clientCapabilities": {}, "io.modelcontextprotocol/clientInfo": { name: "avraxe-relay-health", version: "1" } } } };
+    const headers = { "mcp-protocol-version": MODERN, "mcp-method": method, ...(method === "tools/call" ? { "mcp-name": params.name } : {}) };
+    const res = await upstream(config.target, env, JSON.stringify(message), headers, fetchImpl);
     const text = await res.text();
     let body = null;
     try { body = JSON.parse(text); } catch { /* reported below */ }
     return { status: res.status, body };
   };
   try {
-    const init = await rpc(1, "initialize", { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "avraxe-relay-health", version: "1" } });
+    const init = await rpc(1, "server/discover", {});
     report.latencyMs = Date.now() - started;
     if (init.status === 401 || init.status === 403) return json(502, { ...report, status: "credential rejected", problem: "Avraxe refused AVRAXE_GATEWAY_TOKEN: set the current gateway token in the Site's secrets" });
-    if (init.status !== 200 || !init.body?.result) return json(502, { ...report, status: "gateway error", problem: `initialize returned HTTP ${init.status}` });
-    report.server = init.body.result.serverInfo;
+    if (init.status !== 200 || !init.body?.result) return json(502, { ...report, status: "gateway error", problem: `server/discover returned HTTP ${init.status}` });
+    report.server = init.body.result._meta?.["io.modelcontextprotocol/serverInfo"] ?? null;
+    report.protocolVersions = init.body.result.supportedVersions ?? [];
     const tools = await rpc(2, "tools/list", {});
     report.tools = Array.isArray(tools.body?.result?.tools) ? tools.body.result.tools.map((t) => t.name) : [];
     const system = await rpc(3, "tools/call", { name: "system_health", arguments: {} });
@@ -116,7 +133,7 @@ export async function relay(request, env, fetchImpl = fetch) {
 
   let res;
   try {
-    res = await upstream(config.target, env, body, request.headers.get("mcp-protocol-version"), fetchImpl);
+    res = await upstream(config.target, env, body, mcpHeaders(request), fetchImpl);
   } catch (error) {
     return failure(rpc, "AVRAXE_UNREACHABLE", error?.name === "TimeoutError"
       ? "Avraxe did not answer in time. Any task it accepted keeps running; ask for its status."

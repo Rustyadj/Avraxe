@@ -97,3 +97,17 @@ test("/health reports the chain without secrets", async () => {
   const bad = await relay(new Request("https://site.example/health"), env, async () => new Response("{}", { status: 401, headers: { "content-type": "application/json" } }));
   assert.equal((await bad.json()).status, "credential rejected");
 });
+
+test("forwards MCP 2026-07-28 routing headers so the gateway can validate them", async () => {
+  let seen;
+  await relay(post({ "mcp-protocol-version": "2026-07-28", "mcp-method": "tools/call", "mcp-name": "list_agents", "mcp-param-region": "x", "x-other": "no" }, CALL), env, async (url, init) => {
+    seen = Object.fromEntries(init.headers);
+    return new Response('{"jsonrpc":"2.0","id":7,"result":{"resultType":"complete","content":[]}}', { status: 200, headers: { "content-type": "application/json" } });
+  });
+  assert.equal(seen["mcp-protocol-version"], "2026-07-28");
+  assert.equal(seen["mcp-method"], "tools/call");
+  assert.equal(seen["mcp-name"], "list_agents");
+  assert.equal(seen["mcp-param-region"], "x");
+  assert.equal(seen["x-other"], undefined);
+  assert.equal(seen.authorization, "Bearer avx_secret");
+});
