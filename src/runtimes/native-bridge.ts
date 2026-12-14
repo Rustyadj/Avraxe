@@ -73,10 +73,31 @@ export interface BridgeOptions {
 const MODEL = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,99}$/;
 
 /** Flatten the kernel's assembled messages into one prompt for a single-shot CLI. */
-export function flatten(messages: RuntimeMessage[]): string {
+/**
+ * What a bridge chat turn can and cannot do. Claude Code and Codex run here with every tool disabled
+ * (no shell, files, browser or network), so without this they may "call" tools in plain text and then
+ * report empty output, which reads as a broken shell. Real execution has its own audited routes.
+ */
+export const EXECUTION_CONTEXT = [
+  "EXECUTION CONTEXT: this is a conversational turn with no tools. You cannot run shell commands, read or write files,",
+  "browse, or open any repository or host here, and nothing you write is executed. Never write tool-call markup",
+  "(such as <invoke> or <function_calls>) and never claim to have run a command, read a file or seen output.",
+  "When a request needs execution, say so in one sentence and name the route: the owner can run commands on your own",
+  "isolated Avraxe computer from the Avraxe console or ChatGPT (run_on_agent_computer), and verified work goes through",
+  "take_the_wheel. Otherwise do the useful part from your knowledge: plan, explain, and draft the exact commands or code.",
+  "Do not refuse work you can do this way; refuse only what is unsafe or unauthorized, and say what would make it possible.",
+].join(" ");
+
+export function flatten(messages: RuntimeMessage[], reminder = ""): string {
   return messages.map((m) => `<<${m.role.toUpperCase()}>>\n${m.content}`).join("\n\n") +
-    "\n\n<<INSTRUCTIONS>>\nAnswer the final USER message as the agent described in SYSTEM. Reply with the answer text only.";
+    `\n\n<<INSTRUCTIONS>>\n${EXECUTION_CONTEXT}${reminder}\nAnswer the final USER message as the agent described in SYSTEM. Reply with the answer text only.`;
 }
+
+/** Tool-call markup written as text by a model that has no tools: the answer describes actions that never ran. */
+export function simulatesTools(text: string): boolean {
+  return /<\/?(?:[a-z]+:)?(?:invoke|function_calls|tool_use|tool_call)\b|<parameter name=/i.test(text);
+}
+const SIMULATION_REMINDER = " Your previous draft contained tool-call markup. You have no tools: answer in plain text only.";
 
 async function defaultRun(program: string, args: string[], signal: AbortSignal) {
   const cwd = await mkdtemp(join(tmpdir(), "avraxe-bridge-"));
@@ -184,15 +205,25 @@ export function createNativeBridge(options: BridgeOptions): Server {
     }
     const program = options.programs[runtime];
     if (!program) throw new BridgeFailure(404, `${runtime} is not enabled on this bridge`, "model_not_found");
-    const prompt = flatten(messages);
-    const result = await run(program, runtime === "claude" ? claudeArgs(model, prompt) : codexArgs(model, prompt), signal);
-    if (signal.aborted) throw new BridgeFailure(504, "Timed out");
-    if (runtime === "claude") {
-      if (!result.stdout.trim()) throw new BridgeFailure(/auth|login/i.test(result.stderr) ? 502 : 503, "Claude Code produced no output");
-      return parseClaude(result.stdout);
-    }
-    if (result.status !== 0 && /auth|login/i.test(result.stderr)) throw new BridgeFailure(502, "Codex is not logged in");
-    return { ...parseCodex(result.stdout), model };
+    const once = async (reminder: string) => {
+      const prompt = flatten(messages, reminder);
+      const result = await run(program, runtime === "claude" ? claudeArgs(model, prompt) : codexArgs(model, prompt), signal);
+      if (signal.aborted) throw new BridgeFailure(504, "Timed out");
+      if (runtime === "claude") {
+        if (!result.stdout.trim()) throw new BridgeFailure(/auth|login/i.test(result.stderr) ? 502 : 503, "Claude Code produced no output");
+        return parseClaude(result.stdout);
+      }
+      if (result.status !== 0 && /auth|login/i.test(result.stderr)) throw new BridgeFailure(502, "Codex is not logged in");
+      return { ...parseCodex(result.stdout), model };
+    };
+    const first = await once("");
+    if (!simulatesTools(first.text)) return first;
+    log("bridge answer simulated tool calls; retrying once", { runtime });
+    const second = await once(SIMULATION_REMINDER);
+    if (!simulatesTools(second.text)) return second;
+    // Never pass on an answer that narrates commands that did not run.
+    throw new BridgeFailure(422, `${runtime === "claude" ? "Claude Code" : "Codex"} tried to use tools, which chat turns do not have. ` +
+      "Use run_on_agent_computer for commands on the agent's computer, or take_the_wheel for verified work.", "TOOL_SIMULATION");
   }
 
   return createServer((req, res) => {

@@ -197,7 +197,14 @@ export async function provisionWorkstation(db: Db, principal: Principal, agentId
   }
 }
 
-export async function streamTerminal(db: Db, principal: Principal, agentId: string, commandValue: unknown, res: ServerResponse, service?: WorkstationProvider) {
+/**
+ * Run one command on an agent's own workstation, holding the per-agent terminal lock. Shared by the
+ * console terminal (streamed) and the ChatGPT gateway (collected). Owner-level, tenant-wide only.
+ * `started` runs once the lock is held and the session is open, before any output.
+ */
+export async function runOnWorkstation(db: Db, principal: Principal, agentId: string, commandValue: unknown,
+  output: (event: Record<string, unknown> | StreamEvent) => void, signal: AbortSignal, service?: WorkstationProvider,
+  started?: () => boolean): Promise<{ exitCode: number | null; completed: boolean }> {
   requirePermission(principal, "admin");
   requireTenantWide(principal);
   if (!(await getAgent(db, principal, agentId)).enabled) throw conflict("Agent is disabled");
@@ -209,37 +216,48 @@ export async function streamTerminal(db: Db, principal: Principal, agentId: stri
   const scope = { tenantId, agentId, profile: ws.profile, workspace: ws.workspace };
   const guard = await db.connect();
   const lock = `${tenantId}/${agentId}/terminal`;
-  const abort = new AbortController();
-  const cancel = () => { if (!res.writableEnded) abort.abort(); };
-  res.on("close", cancel);
   let held = false;
   let session: SandboxSession | undefined;
   try {
     held = (await guard.query<{ held: boolean }>("SELECT pg_try_advisory_lock(hashtextextended($1,0)) AS held", [lock])).rows[0]!.held;
     if (!held) throw conflict("A terminal command is already running for this agent");
     session = await open(provider, scope);
-    if (res.destroyed) return;
+    if (started && !started()) return { exitCode: null, completed: false };
     await emit(guard, tenantId, "workstation.command_started", agentId, { agentId, by: principal.principalId });
-    res.writeHead(200, { "Content-Type": "application/x-ndjson; charset=utf-8", "Cache-Control": "no-store",
-      "X-Content-Type-Options": "nosniff", "X-Accel-Buffering": "no" });
-    res.flushHeaders();
-    const output = (event: Record<string, unknown> | StreamEvent) => {
-      if (!res.destroyed) res.write(JSON.stringify(event) + "\n");
-    };
     try {
-      const outcome = await provider.run(scope, session.sessionId, command, output, abort.signal);
-      await emit(guard, tenantId, "workstation.command_finished", agentId, { agentId, exitCode: outcome.exitCode });
+      const outcome = await provider.run(scope, session.sessionId, command, output, signal);
+      await emit(guard, tenantId, "workstation.command_finished", agentId, { agentId, exitCode: outcome.exitCode, by: principal.principalId });
+      return { exitCode: outcome.exitCode, completed: true };
     } catch (error) {
-      if (!abort.signal.aborted) output({ type: "error", error: "The workstation execution did not complete", code: error instanceof SandboxError ? error.code : "WORKSTATION_FAILED" });
-      await emit(guard, tenantId, abort.signal.aborted ? "workstation.command_cancelled" : "workstation.command_failed", agentId, { agentId });
+      if (!signal.aborted) output({ type: "error", error: "The workstation execution did not complete", code: error instanceof SandboxError ? error.code : "WORKSTATION_FAILED" });
+      await emit(guard, tenantId, signal.aborted ? "workstation.command_cancelled" : "workstation.command_failed", agentId, { agentId, by: principal.principalId });
+      return { exitCode: null, completed: false };
     }
   } finally {
-    res.off("close", cancel);
     if (session) await provider.close(tenantId, session.sessionId).catch(() => {});
     const unlocked = !held || await guard.query<{ released: boolean }>(
       "SELECT pg_advisory_unlock(hashtextextended($1,0)) AS released", [lock],
     ).then(({ rows }) => rows[0]?.released === true, () => false);
     guard.release(!unlocked);
+  }
+}
+
+export async function streamTerminal(db: Db, principal: Principal, agentId: string, commandValue: unknown, res: ServerResponse, service?: WorkstationProvider) {
+  const abort = new AbortController();
+  const cancel = () => { if (!res.writableEnded) abort.abort(); };
+  res.on("close", cancel);
+  try {
+    await runOnWorkstation(db, principal, agentId, commandValue, (event) => {
+      if (!res.destroyed) res.write(JSON.stringify(event) + "\n");
+    }, abort.signal, service, () => {
+      if (res.destroyed) return false;
+      res.writeHead(200, { "Content-Type": "application/x-ndjson; charset=utf-8", "Cache-Control": "no-store",
+        "X-Content-Type-Options": "nosniff", "X-Accel-Buffering": "no" });
+      res.flushHeaders();
+      return true;
+    });
+  } finally {
+    res.off("close", cancel);
     if (res.headersSent && !res.destroyed) res.end();
   }
 }

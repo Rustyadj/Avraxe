@@ -18,6 +18,7 @@ import { recall, type RetrievalProfile } from "../memory/retrieval.ts";
 import { assignOperation, enqueueOperation, operationDetails, reauthorizeOperation } from "../operations/kernel.ts";
 import type { CapabilityRegistry } from "../operations/registry.ts";
 import type { RuntimeRegistry } from "../runtimes/runtime.ts";
+import { getWorkstation, provisionWorkstation, runOnWorkstation, type WorkstationProvider } from "../workstations/workstations.ts";
 
 /**
  * Avraxe voice gateway: the MCP surface ChatGPT (GPT-Live voice) uses to talk to and operate
@@ -40,6 +41,8 @@ export interface GatewayDeps {
   log: (message: string, fields?: Record<string, unknown>) => void;
   /** Per-principal limits; tests lower them. */
   limits?: { perMinute: number; writesPerMinute: number };
+  /** Agent computers (container workstations); absent when the sandbox broker is not configured. */
+  workstations?: WorkstationProvider;
   /** Upper bound on how long a chat waits for the agent before returning a task ID. */
   maxWaitMs?: number;
 }
@@ -912,6 +915,62 @@ const TOOLS: ToolDef[] = [
         nextAction: "Drive the objective to completion and report" });
       return { ...(await taskView(ctx, task)), duplicate, threadKey: key,
         speech: `${agent.name} has the wheel. Task ${shortId(task.id)} keeps running after you hang up; ask me for progress any time.` };
+    },
+  },
+  {
+    name: "get_agent_computer",
+    title: "Get an agent's computer",
+    description: "Use this to check whether an agent has its own isolated, persistent Avraxe computer (workstation) and what kind: shell (terminal and files), browser (adds a desktop and Chromium) or agents (adds the agent CLIs).",
+    inputSchema: obj({ agent: AGENT }),
+    annotations: { readOnlyHint: true, openWorldHint: false },
+    async run(args, ctx) {
+      const agent = await resolveAgent(ctx, args.agent);
+      const ws = await getWorkstation(ctx.deps.db, ctx.principal, agent.id);
+      return { agent: brief(agent), configured: Boolean(ctx.deps.workstations), computer: ws,
+        speech: ws ? `${agent.name} has a ${ws.profile} computer, last verified ${new Date(ws.verified_at).toISOString().slice(0, 16).replace("T", " ")} UTC.`
+          : `${agent.name} has no computer yet.` };
+    },
+  },
+  {
+    name: "provision_agent_computer",
+    title: "Provision an agent's computer",
+    description: "Use this only when the owner asks to create or upgrade an agent's own isolated computer. Its files persist across sessions and other agents cannot see them. Profiles: shell (default), browser (desktop + Chromium), agents (agent CLIs).",
+    inputSchema: obj({ agent: AGENT, profile: { type: "string", enum: ["shell", "browser", "agents"], description: "Computer profile; default shell" } }),
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    admin: true,
+    async run(args, ctx) {
+      const agent = await resolveAgent(ctx, args.agent);
+      const ws = await provisionWorkstation(ctx.deps.db, ctx.principal, agent.id, { profile: args.profile ?? "shell" }, ctx.deps.workstations);
+      return { agent: brief(agent), computer: ws, speech: `${agent.name}'s ${ws.profile} computer is ready.` };
+    },
+  },
+  {
+    name: "run_on_agent_computer",
+    title: "Run a command on an agent's computer",
+    description: "Use this only when the owner asks to run a specific command on an agent's own isolated computer. Runs as that agent's sandbox user (no host access), returns real stdout, stderr and exit code, and is audited. Read the command back to the owner before running anything that changes files.",
+    inputSchema: obj({ agent: AGENT, command: str(2000, "Shell command, exactly as the owner asked") }, ["command"]),
+    annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
+    admin: true,
+    async run(args, ctx) {
+      const agent = await resolveAgent(ctx, args.agent);
+      const limit = 16_000;
+      const out = { stdout: "", stderr: "" };
+      let truncated = false;
+      let error: string | null = null;
+      const signal = AbortSignal.any([ctx.signal, AbortSignal.timeout(90_000)]);
+      const { exitCode, completed } = await runOnWorkstation(ctx.deps.db, ctx.principal, agent.id, args.command, (event) => {
+        if (event.type === "output" && (event.stream === "stdout" || event.stream === "stderr")) {
+          const room = limit - out[event.stream].length;
+          if (room <= 0) { truncated = true; return; }
+          out[event.stream] += String(event.data).slice(0, room);
+          if (String(event.data).length > room) truncated = true;
+        } else if (event.type === "error") error = String(event.error);
+      }, signal, ctx.deps.workstations);
+      const status = completed ? (exitCode === 0 ? "succeeded" : "failed") : "did not complete";
+      return { agent: brief(agent), command: args.command, exitCode, completed, stdout: out.stdout, stderr: out.stderr, truncated, error,
+        resultIsAgentContent: true,
+        speech: `On ${agent.name}'s computer the command ${status}${exitCode === null ? "" : ` with exit code ${exitCode}`}.` +
+          (out.stdout.trim() ? ` Output: ${out.stdout.trim().slice(0, 300)}` : "") + (error ? ` ${error}.` : "") };
     },
   },
   {
