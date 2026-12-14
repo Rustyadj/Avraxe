@@ -111,3 +111,15 @@ test("forwards MCP 2026-07-28 routing headers so the gateway can validate them",
   assert.equal(seen["x-other"], undefined);
   assert.equal(seen.authorization, "Bearer avx_secret");
 });
+
+test("never asks fetch for redirect: \"error\" (unsupported by the Sites Workers runtime) and never follows a redirect", async () => {
+  let mode;
+  const res = await relay(post({}, CALL), env, async (url, init) => {
+    mode = init.redirect;
+    return new Response(null, { status: 302, headers: { location: "https://elsewhere.example/mcp" } });
+  });
+  assert.equal(mode, "manual");
+  const body = await res.json();
+  assert.equal(body.id, 7);
+  assert.equal(JSON.parse(body.result.content[0].text).code, "AVRAXE_UNREACHABLE");
+});

@@ -70,7 +70,11 @@ async function upstream(target, env, body, extraHeaders, fetchImpl) {
   const headers = new Headers({ ...extraHeaders, authorization: `Bearer ${env.AVRAXE_GATEWAY_TOKEN}`, "content-type": "application/json", accept: ACCEPT });
   for (let attempt = 0; ; attempt++) {
     try {
-      return await fetchImpl(target, { method: "POST", headers, body, redirect: "error", signal: AbortSignal.timeout(TIMEOUT_MS) });
+      // Workers (the Sites runtime) reject redirect: "error" without a compatibility flag, so the relay
+      // asks for "manual" and refuses any redirect itself: the credential never follows one.
+      const res = await fetchImpl(target, { method: "POST", headers, body, redirect: "manual", signal: AbortSignal.timeout(TIMEOUT_MS) });
+      if (res.status >= 300 && res.status < 400) throw new Error(`gateway answered with a redirect (HTTP ${res.status})`);
+      return res;
     } catch (error) {
       if (attempt >= 1 || error?.name === "TimeoutError") throw error;
     }
@@ -111,6 +115,18 @@ async function health(env, fetchImpl) {
   }
 }
 
+/** One secret-free line per MCP request in the Site's worker logs: method, outcome, upstream status or error. */
+function trace(entry) {
+  try { console.log(JSON.stringify({ relay: "avraxe-os", ...entry })); } catch { /* logging never breaks a request */ }
+}
+
+/** Error name, message and cause (fetch puts the network reason there), without anything secret. */
+function reason(error) {
+  const cause = error?.cause;
+  return { name: error?.name ?? "Error", message: String(error?.message ?? error).slice(0, 200),
+    ...(cause ? { cause: String(cause?.code ?? cause?.message ?? cause).slice(0, 200) } : {}) };
+}
+
 export async function relay(request, env, fetchImpl = fetch) {
   const url = new URL(request.url);
   const visitor = request.headers.get("oai-authenticated-user-email");
@@ -129,18 +145,24 @@ export async function relay(request, env, fetchImpl = fetch) {
   const text = new TextDecoder().decode(body);
   const rpc = describe(text);
   const config = configured(env);
-  if (!config.ok) return failure(rpc, "RELAY_NOT_CONFIGURED", `The Avraxe OS relay is not configured: ${config.reason}.`);
+  const version = request.headers.get("mcp-protocol-version");
+  if (!config.ok) {
+    trace({ method: rpc.method, version, outcome: "not_configured", problem: config.reason });
+    return failure(rpc, "RELAY_NOT_CONFIGURED", `The Avraxe OS relay is not configured: ${config.reason}.`);
+  }
 
   let res;
   try {
     res = await upstream(config.target, env, body, mcpHeaders(request), fetchImpl);
   } catch (error) {
+    trace({ method: rpc.method, version, outcome: "unreachable", gatewayHost: config.target.host, error: reason(error) });
     return failure(rpc, "AVRAXE_UNREACHABLE", error?.name === "TimeoutError"
       ? "Avraxe did not answer in time. Any task it accepted keeps running; ask for its status."
       : "Avraxe is unreachable from the relay right now. Nothing was sent.");
   }
   // A rejected gateway credential is the relay's problem, not the ChatGPT sign-in: never pass the
   // gateway's WWW-Authenticate on, or ChatGPT would ask the owner to reconnect a plugin that is fine.
+  trace({ method: rpc.method, version, outcome: "forwarded", upstreamStatus: res.status });
   if (res.status === 401 || res.status === 403) {
     return failure(rpc, "RELAY_CREDENTIAL_REJECTED", "Avraxe rejected the relay's gateway credential. The owner must update AVRAXE_GATEWAY_TOKEN in the Site's settings.");
   }
