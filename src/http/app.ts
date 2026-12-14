@@ -123,7 +123,7 @@ export function createApp(deps: AppDeps): Server {
   const log = deps.log ?? ((message, fields) => console.log(JSON.stringify({ level: "info", message, ...fields })));
   const retrievalOptions = { embedder: deps.embedder, maxVectorDistance: deps.vectorMaxDistance, profile: deps.retrievalProfile ?? "balanced" };
 
-  const handleMcp = createVoiceGateway({ db, registry, capabilities, embedder: deps.embedder, vectorMaxDistance: deps.vectorMaxDistance,
+  const handleMcp = createVoiceGateway({ db, registry, capabilities, workstations: deps.workstations, embedder: deps.embedder, vectorMaxDistance: deps.vectorMaxDistance,
     retrievalProfile: deps.retrievalProfile ?? "balanced", bridgeHealthUrl: deps.bridgeHealthUrl ?? null, log });
 
   async function awaitTask(principal: Principal, task: Task, waitMs: number): Promise<Task> {

@@ -10,7 +10,7 @@ import { Worker } from "../src/execution/worker.ts";
 import { createApp } from "../src/http/app.ts";
 import { createPrincipal } from "../src/identity/principals.ts";
 import { GATEWAY_TOOL_NAMES, normalizeName, rankAgents, redact, validateArgs } from "../src/integrations/voice-gateway.ts";
-import { createNativeBridge, flatten, nativeBridgeRuntimes } from "../src/runtimes/native-bridge.ts";
+import { createNativeBridge, flatten, nativeBridgeRuntimes, simulatesTools } from "../src/runtimes/native-bridge.ts";
 import { RuntimeRegistry, type Runtime, type RuntimeRequest } from "../src/runtimes/runtime.ts";
 import { tenant, testDatabase } from "./helpers.ts";
 
@@ -30,11 +30,12 @@ function agentRuntime(id: string, requests: RuntimeRequest[], answer?: (r: Runti
   };
 }
 
-async function stack(options: { limits?: { perMinute: number; writesPerMinute: number }; bridgeHealthUrl?: string } = {}) {
+async function stack(options: { limits?: { perMinute: number; writesPerMinute: number }; bridgeHealthUrl?: string; workstations?: any } = {}) {
   const { db, drop } = await testDatabase();
   const requests: RuntimeRequest[] = [];
   const registry = new RuntimeRegistry().register(agentRuntime("claude", requests)).register(agentRuntime("codex", requests));
-  const app = createApp({ db, registry, embedder: null, vectorMaxDistance: 0.35, chatWaitMs: 0, log: () => {}, bridgeHealthUrl: options.bridgeHealthUrl ?? null });
+  const app = createApp({ db, registry, embedder: null, vectorMaxDistance: 0.35, chatWaitMs: 0, log: () => {}, bridgeHealthUrl: options.bridgeHealthUrl ?? null,
+    workstations: options.workstations });
   app.listen(0, "127.0.0.1");
   await once(app, "listening");
   const origin = `http://127.0.0.1:${(app.address() as AddressInfo).port}`;
@@ -340,6 +341,11 @@ test("native bridge: auth, Claude/Codex parsing, Hermes forwarding, busy and ref
       if (prompt.includes("SLOW")) await new Promise<void>((r) => { release = r; });
       if (program === "claude") {
         if (prompt.includes("REFUSE")) return { status: 0, stdout: JSON.stringify({ stop_reason: "refusal" }), stderr: "" };
+        const fake = '<invoke name="Bash">\n<parameter name="command">echo hello</parameter>\n</invoke>\nAll commands returned empty output.';
+        // FAKE_ONCE simulates tools only until reminded; FAKE_ALWAYS never stops.
+        if (prompt.includes("FAKE_ALWAYS") || (prompt.includes("FAKE_ONCE") && !prompt.includes("previous draft contained tool-call markup"))) {
+          return { status: 0, stdout: JSON.stringify({ subtype: "success", is_error: false, result: fake, usage: {}, modelUsage: {} }), stderr: "" };
+        }
         return { status: 0, stdout: JSON.stringify({ subtype: "success", is_error: false, result: "claude answer", usage: { input_tokens: 5, output_tokens: 2 }, modelUsage: { "claude-opus-5-5": {} } }), stderr: "" };
       }
       return { status: 0, stdout: [JSON.stringify({ type: "item.completed", item: { type: "agent_message", text: "codex answer" } }),
@@ -369,6 +375,18 @@ test("native bridge: auth, Claude/Codex parsing, Hermes forwarding, busy and ref
     assert.equal(h.text, "hermes heard: hello");
     await assert.rejects(hermes!.execute({ model: "lisa", messages }, signal), /HTTP 404/, "an ungranted Hermes agent is not reachable");
     await assert.rejects(claude!.execute({ model: "opus", messages: [{ role: "user", content: "REFUSE" }] }, signal), { name: "RuntimeDeclined" });
+
+    // Regression: a tool-less agent must not narrate commands that never ran ("echo hello returned empty output").
+    assert.match(calls[0]!.args.at(-1)!, /EXECUTION CONTEXT: this is a conversational turn with no tools/);
+    assert.match(calls[1]!.args.at(-1)!, /run_on_agent_computer/, "Codex gets the same execution context");
+    assert.ok(simulatesTools('<invoke name="Bash">') && simulatesTools("<function_calls>") && simulatesTools('<parameter name="x">'));
+    assert.ok(!simulatesTools("Run `echo hello` in a terminal; it prints hello."), "plain advice about commands is fine");
+    const before = calls.length;
+    const recovered = await claude!.execute({ model: "opus", messages: [{ role: "user", content: "FAKE_ONCE run echo hello" }] }, signal);
+    assert.equal(recovered.text, "claude answer");
+    assert.equal(calls.length - before, 2, "one retry with a reminder");
+    await assert.rejects(claude!.execute({ model: "opus", messages: [{ role: "user", content: "FAKE_ALWAYS run echo hello" }] }, signal),
+      (e: any) => e.retryable === false && /tried to use tools, which chat turns do not have/.test(e.message) && /run_on_agent_computer/.test(e.message));
     const slow = claude!.execute({ model: "opus", messages: [{ role: "user", content: "SLOW" }] }, signal);
     while (!release) await new Promise((r) => setTimeout(r, 10));
     await assert.rejects(claude!.execute({ model: "opus", messages }, signal), (e: any) => e.retryable === true && e.status === 429);
@@ -656,6 +674,69 @@ test("MCP 2026-07-28 (how ChatGPT Sites discovers a Site MCP server): discover, 
     assert.equal(health.status, "ok");
     assert.ok(health.protocolVersions.includes(V));
     assert.ok(!JSON.stringify(health).includes(s.gateway.token));
+  } finally {
+    await s.close();
+  }
+});
+
+test("agent computers from ChatGPT: owner-only, real exit codes and output, per-agent files that persist", async () => {
+  // In-memory provider with the broker's contract: one filesystem per workspace, sessions scoped to it.
+  const disks = new Map<string, Map<string, string>>();
+  const sessions = new Map<string, string>();
+  let n = 0;
+  const provider = {
+    id: "container",
+    async open(scope: Json) { const id = `s${++n}`; sessions.set(id, scope.workspace); if (!disks.has(scope.workspace)) disks.set(scope.workspace, new Map());
+      return { sessionId: id, tenantId: scope.tenantId, agentId: scope.agentId, workspace: scope.workspace, profile: scope.profile, network: "none", purpose: "terminal", expiresAt: new Date(Date.now() + 60_000).toISOString() } as any; },
+    async close(_t: string, id: string) { sessions.delete(id); },
+    async probe() {},
+    async run(_scope: Json, id: string, command: string, output: (e: Json) => void) {
+      const disk = disks.get(sessions.get(id)!)!;
+      let m;
+      if ((m = /^echo (\S+) > (\S+)$/.exec(command))) { disk.set(m[2]!, m[1]!); return { exitCode: 0 }; }
+      if ((m = /^cat (\S+)$/.exec(command))) {
+        if (!disk.has(m[1]!)) { output({ type: "output", stream: "stderr", data: `cat: ${m[1]}: No such file or directory\n` }); return { exitCode: 1 }; }
+        output({ type: "output", stream: "stdout", data: disk.get(m[1]!)! + "\n" }); return { exitCode: 0 };
+      }
+      if ((m = /^echo (.*)$/.exec(command))) { output({ type: "output", stream: "stdout", data: m[1] + "\n" }); return { exitCode: 0 }; }
+      return { exitCode: 127 };
+    },
+  };
+  const s = await stack({ workstations: provider });
+  try {
+    await createAgent(s.db, s.owner.principal, { name: "Claude Code", role: "Engineer", runtime: "claude", model: "opus" });
+    await createAgent(s.db, s.owner.principal, { name: "Codex", role: "Engineer", runtime: "codex", model: "gpt" });
+    const client = await s.connect();
+    const names = (await client.listTools()).tools.map((t) => t.name);
+    for (const t of ["get_agent_computer", "provision_agent_computer", "run_on_agent_computer"]) assert.ok(names.includes(t), t);
+
+    assert.equal((await s.call(client, "get_agent_computer", { agent: "Claude Code" })).computer, null);
+    assert.equal((await s.call(client, "run_on_agent_computer", { agent: "Claude Code", command: "echo hello" })).error.code, "NOT_FOUND");
+    for (const agent of ["Claude Code", "Codex"]) assert.equal((await s.call(client, "provision_agent_computer", { agent })).computer.profile, "shell");
+
+    const hello = await s.call(client, "run_on_agent_computer", { agent: "Claude Code", command: "echo hello" });
+    assert.equal(hello.stdout, "hello\n");
+    assert.equal(hello.exitCode, 0);
+    assert.match(hello.speech, /succeeded with exit code 0\. Output: hello/);
+    const missing = await s.call(client, "run_on_agent_computer", { agent: "Claude Code", command: "cat nope.txt" });
+    assert.equal(missing.exitCode, 1);
+    assert.match(missing.stderr, /No such file/);
+    assert.equal((await s.call(client, "run_on_agent_computer", { agent: "Claude Code", command: "frobnicate" })).exitCode, 127);
+
+    await s.call(client, "run_on_agent_computer", { agent: "Claude Code", command: "echo secret-of-claude > note.txt" });
+    const later = await s.connect(); // a new ChatGPT session: files persist
+    assert.equal((await s.call(later, "run_on_agent_computer", { agent: "Claude Code", command: "cat note.txt" })).stdout, "secret-of-claude\n");
+    assert.equal((await s.call(later, "run_on_agent_computer", { agent: "Codex", command: "cat note.txt" })).exitCode, 1, "another agent cannot see it");
+
+    // Non-owner principals do not even see the tools.
+    const operator = await createPrincipal(s.db, s.owner.principal, { name: "op", role: "operator" });
+    const opTools = (await (await s.connect(operator.token)).listTools()).tools.map((t) => t.name);
+    assert.ok(opTools.includes("get_agent_computer") && !opTools.includes("run_on_agent_computer") && !opTools.includes("provision_agent_computer"));
+
+    const events = await s.db.query("SELECT topic AS type FROM outbox WHERE topic LIKE 'workstation.%'");
+    assert.ok(events.rows.filter((r) => r.type === "workstation.command_finished").length >= 5);
+    const audited = await s.db.query("SELECT tool, outcome FROM voice_audit WHERE tool = 'run_on_agent_computer'");
+    assert.ok(audited.rows.length >= 6);
   } finally {
     await s.close();
   }

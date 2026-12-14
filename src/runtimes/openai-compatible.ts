@@ -28,9 +28,13 @@ export function openAiCompatibleRuntime(options: {
       }
       if (!response.ok) {
         if ([400, 403, 422].includes(response.status)) {
-          const body = await response.json().catch(() => null) as { error?: { code?: unknown } } | null;
+          const body = await response.json().catch(() => null) as { error?: { code?: unknown; message?: unknown } } | null;
           if (body?.error?.code === "content_filter" || body?.error?.code === "content_policy_violation") {
             throw new RuntimeDeclined();
+          }
+          // The native bridge's own explanation (no provider text), so the owner hears why and what to use instead.
+          if (body?.error?.code === "TOOL_SIMULATION" && typeof body.error.message === "string") {
+            throw new RuntimeError(body.error.message.slice(0, 400), false, response.status);
           }
         }
         // 408/429/5xx are transient; anything else (bad model, auth) will not fix itself.
