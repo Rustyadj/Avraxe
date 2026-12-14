@@ -70,7 +70,11 @@ async function upstream(target, env, body, extraHeaders, fetchImpl) {
   const headers = new Headers({ ...extraHeaders, authorization: `Bearer ${env.AVRAXE_GATEWAY_TOKEN}`, "content-type": "application/json", accept: ACCEPT });
   for (let attempt = 0; ; attempt++) {
     try {
-      return await fetchImpl(target, { method: "POST", headers, body, redirect: "error", signal: AbortSignal.timeout(TIMEOUT_MS) });
+      // Workers (the Sites runtime) reject redirect: "error" without a compatibility flag, so the relay
+      // asks for "manual" and refuses any redirect itself: the credential never follows one.
+      const res = await fetchImpl(target, { method: "POST", headers, body, redirect: "manual", signal: AbortSignal.timeout(TIMEOUT_MS) });
+      if (res.status >= 300 && res.status < 400) throw new Error(`gateway answered with a redirect (HTTP ${res.status})`);
+      return res;
     } catch (error) {
       if (attempt >= 1 || error?.name === "TimeoutError") throw error;
     }
