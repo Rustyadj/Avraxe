@@ -371,6 +371,8 @@ test("native bridge: auth, Claude/Codex parsing, Hermes forwarding, busy and ref
     const b = await codex!.execute({ model: "gpt-x", messages }, signal);
     assert.equal(b.text, "codex answer");
     assert.ok(calls[1]!.args.includes("features.shell_tool=false") && calls[1]!.args.includes("read-only"));
+    assert.equal(calls[0]!.args[calls[0]!.args.indexOf("--effort") + 1], "medium", "Claude Code defaults to medium effort");
+    assert.ok(calls[1]!.args.includes('model_reasoning_effort="medium"'), "Codex defaults to medium effort");
     const h = await hermes!.execute({ model: "nathan2", messages }, signal);
     assert.equal(h.text, "hermes heard: hello");
     await assert.rejects(hermes!.execute({ model: "lisa", messages }, signal), /HTTP 404/, "an ungranted Hermes agent is not reachable");

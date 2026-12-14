@@ -62,6 +62,8 @@ export interface BridgeOptions {
   /** Programs the bridge may run. */
   programs: { claude?: string; codex?: string };
   hermes: HermesTarget[];
+  /** Reasoning effort per CLI (Claude Code --effort, Codex model_reasoning_effort). Default medium. */
+  effort?: { claude?: string; codex?: string };
   /** Concurrent executions per runtime; extra requests get a retryable 429. */
   concurrency?: number;
   timeoutMs?: number;
@@ -126,12 +128,20 @@ class BridgeFailure extends Error {
   }
 }
 
-function claudeArgs(model: string, prompt: string) {
-  return ["--print", "--no-session-persistence", "--setting-sources", "", "--strict-mcp-config", "--tools", "",
+const EFFORT = /^[a-z]{2,10}$/;
+function effortOf(value: string | undefined) {
+  const effort = value?.trim() || "medium";
+  if (!EFFORT.test(effort)) throw new Error("Invalid effort level");
+  return effort;
+}
+
+function claudeArgs(model: string, prompt: string, effort = "medium") {
+  return ["--print", "--effort", effort, "--no-session-persistence", "--setting-sources", "", "--strict-mcp-config", "--tools", "",
     "--permission-mode", "dontAsk", "--output-format", "json", "--max-turns", "1", "--model", model, "--", prompt];
 }
-function codexArgs(model: string, prompt: string) {
+function codexArgs(model: string, prompt: string, effort = "medium") {
   return ["exec", "--ignore-user-config", "--ephemeral", "--skip-git-repo-check", "--sandbox", "read-only", "--json",
+    "-c", `model_reasoning_effort="${effort}"`,
     "-c", "features.shell_tool=false", "-c", 'web_search="disabled"', "--model", model, "--", prompt];
 }
 
@@ -186,6 +196,7 @@ export function createNativeBridge(options: BridgeOptions): Server {
   const run = options.run ?? defaultRun;
   const log = options.log ?? ((message, fields) => console.log(JSON.stringify({ level: "info", message, ...fields })));
   const hermes = new Map(options.hermes.map((t) => [t.name, t]));
+  const effort = { claude: effortOf(options.effort?.claude), codex: effortOf(options.effort?.codex) };
 
   async function complete(runtime: NativeRuntime, model: string, messages: RuntimeMessage[], signal: AbortSignal) {
     if (runtime === "hermes") {
@@ -207,7 +218,7 @@ export function createNativeBridge(options: BridgeOptions): Server {
     if (!program) throw new BridgeFailure(404, `${runtime} is not enabled on this bridge`, "model_not_found");
     const once = async (reminder: string) => {
       const prompt = flatten(messages, reminder);
-      const result = await run(program, runtime === "claude" ? claudeArgs(model, prompt) : codexArgs(model, prompt), signal);
+      const result = await run(program, runtime === "claude" ? claudeArgs(model, prompt, effort.claude) : codexArgs(model, prompt, effort.codex), signal);
       if (signal.aborted) throw new BridgeFailure(504, "Timed out");
       if (runtime === "claude") {
         if (!result.stdout.trim()) throw new BridgeFailure(/auth|login/i.test(result.stderr) ? 502 : 503, "Claude Code produced no output");
@@ -300,6 +311,7 @@ export function bridgeOptionsFromEnv(env: NodeJS.ProcessEnv): BridgeOptions & { 
     programs: { ...(enabled.has("claude") ? { claude: env.AVRAXE_CLAUDE_BIN ?? "claude" } : {}),
       ...(enabled.has("codex") ? { codex: env.AVRAXE_CODEX_BIN ?? "codex" } : {}) },
     concurrency: Number(env.AVRAXE_NATIVE_BRIDGE_CONCURRENCY ?? 2),
+    effort: { claude: env.AVRAXE_CLAUDE_EFFORT, codex: env.AVRAXE_CODEX_EFFORT },
   };
 }
 
