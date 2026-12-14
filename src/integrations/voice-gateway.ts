@@ -3,7 +3,7 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { CallToolRequestSchema, ListToolsRequestSchema, type Tool } from "@modelcontextprotocol/sdk/types.js";
-import { changeAgentModel, configureAgent, getAgent, listAgents, type Agent } from "../agents/agents.ts";
+import { changeAgentModel, configureAgent, getAgent, listAgents, type Agent, type ModelCheck } from "../agents/agents.ts";
 import { submitIngestion } from "../cognition/ingestion.ts";
 import type { Db } from "../db/pool.ts";
 import { schemaIsCurrent } from "../db/migrate.ts";
@@ -38,6 +38,8 @@ export interface GatewayDeps {
   retrievalProfile: RetrievalProfile;
   /** Native bridge health URL (host programs), for system status. */
   bridgeHealthUrl?: string | null;
+  /** Validates model choices against the runtime (bridge Hermes targets). */
+  modelCheck?: ModelCheck;
   log: (message: string, fields?: Record<string, unknown>) => void;
   /** Per-principal limits; tests lower them. */
   limits?: { perMinute: number; writesPerMinute: number };
@@ -983,8 +985,8 @@ const TOOLS: ToolDef[] = [
     admin: true,
     async run(args, ctx) {
       let agent = await resolveAgent(ctx, args.agent);
-      if (args.enabled !== undefined) agent = await configureAgent(ctx.deps.db, ctx.principal, agent.id, { enabled: args.enabled }) as Agent;
-      if (args.model !== undefined) agent = await changeAgentModel(ctx.deps.db, ctx.principal, agent.id, { model: args.model });
+      if (args.enabled !== undefined) agent = await configureAgent(ctx.deps.db, ctx.principal, agent.id, { enabled: args.enabled }, ctx.deps.modelCheck) as Agent;
+      if (args.model !== undefined) agent = await changeAgentModel(ctx.deps.db, ctx.principal, agent.id, { model: args.model }, ctx.deps.modelCheck);
       if (args.addAlias !== undefined) {
         const alias = normalizeName(String(args.addAlias));
         if (!alias) throw badRequest("Invalid nickname");
