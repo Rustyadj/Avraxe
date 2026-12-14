@@ -210,9 +210,36 @@ export async function runOnWorkstation(db: Db, principal: Principal, agentId: st
   if (!(await getAgent(db, principal, agentId)).enabled) throw conflict("Agent is disabled");
   const ws = await getWorkstation(db, principal, agentId);
   if (!ws) throw notFound("Provisioned workstation");
+  return execute(db, principal.tenantId, agentId, ws, text(commandValue, "Command", 2000), principal.principalId, output, signal, service, started);
+}
+
+/**
+ * An agent running a command on its own computer during a task. The worker calls this only for a
+ * task whose requester is still the tenant-wide owner; the agent never reaches another workspace.
+ */
+export async function runAsAgent(db: Db, task: { tenantId: string; agentId: string; taskId: string; requestedBy: string },
+  command: string, signal: AbortSignal, service?: WorkstationProvider, limit = 12_000) {
+  const ws = (await db.query<Workstation>("SELECT provider,profile,workspace,verified_at FROM agent_workstations WHERE tenant_id=$1 AND agent_id=$2",
+    [task.tenantId, task.agentId])).rows[0];
+  if (!ws) throw notFound("Provisioned workstation");
+  const out = { stdout: "", stderr: "" };
+  let truncated = false;
+  let error: string | null = null;
+  const result = await execute(db, task.tenantId, task.agentId, ws, command, `task:${task.taskId}`, (event) => {
+    if (event.type === "output" && (event.stream === "stdout" || event.stream === "stderr")) {
+      const data = String(event.data);
+      const room = limit - out[event.stream].length;
+      if (room < data.length) truncated = true;
+      if (room > 0) out[event.stream] += data.slice(0, room);
+    } else if (event.type === "error") error = String(event.error);
+  }, signal, service);
+  return { ...result, ...out, truncated, error };
+}
+
+async function execute(db: Db, tenantId: string, agentId: string, ws: Workstation, command: string, by: string,
+  output: (event: Record<string, unknown> | StreamEvent) => void, signal: AbortSignal, service?: WorkstationProvider,
+  started?: () => boolean): Promise<{ exitCode: number | null; completed: boolean }> {
   const provider = providerFor(service, ws.provider);
-  const command = text(commandValue, "Command", 2000);
-  const { tenantId } = principal;
   const scope = { tenantId, agentId, profile: ws.profile, workspace: ws.workspace };
   const guard = await db.connect();
   const lock = `${tenantId}/${agentId}/terminal`;
@@ -223,14 +250,14 @@ export async function runOnWorkstation(db: Db, principal: Principal, agentId: st
     if (!held) throw conflict("A terminal command is already running for this agent");
     session = await open(provider, scope);
     if (started && !started()) return { exitCode: null, completed: false };
-    await emit(guard, tenantId, "workstation.command_started", agentId, { agentId, by: principal.principalId });
+    await emit(guard, tenantId, "workstation.command_started", agentId, { agentId, by });
     try {
       const outcome = await provider.run(scope, session.sessionId, command, output, signal);
-      await emit(guard, tenantId, "workstation.command_finished", agentId, { agentId, exitCode: outcome.exitCode, by: principal.principalId });
+      await emit(guard, tenantId, "workstation.command_finished", agentId, { agentId, exitCode: outcome.exitCode, by });
       return { exitCode: outcome.exitCode, completed: true };
     } catch (error) {
       if (!signal.aborted) output({ type: "error", error: "The workstation execution did not complete", code: error instanceof SandboxError ? error.code : "WORKSTATION_FAILED" });
-      await emit(guard, tenantId, signal.aborted ? "workstation.command_cancelled" : "workstation.command_failed", agentId, { agentId, by: principal.principalId });
+      await emit(guard, tenantId, signal.aborted ? "workstation.command_cancelled" : "workstation.command_failed", agentId, { agentId, by });
       return { exitCode: null, completed: false };
     }
   } finally {

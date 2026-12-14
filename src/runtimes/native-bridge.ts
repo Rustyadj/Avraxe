@@ -82,10 +82,11 @@ const MODEL = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,99}$/;
  */
 export const EXECUTION_CONTEXT = [
   "EXECUTION CONTEXT: this is a conversational turn with no tools. You cannot run shell commands, read or write files,",
-  "browse, or open any repository or host here, and nothing you write is executed. Never write tool-call markup",
-  "(such as <invoke> or <function_calls>) and never claim to have run a command, read a file or seen output.",
-  "When a request needs execution, say so in one sentence and name the route: the owner can run commands on your own",
-  "isolated Avraxe computer from the Avraxe console or ChatGPT (run_on_agent_computer), and verified work goes through",
+  "browse, or open any repository or host here except through the AGENT COMPUTER protocol when SYSTEM describes it;",
+  "then use exactly that fenced avraxe-run format and nothing else. Never write tool-call markup",
+  "(such as <invoke> or <function_calls>) and never claim to have run a command, read a file or seen output you were not given.",
+  "Without the protocol, when a request needs execution, say so in one sentence and name the route: the owner can run commands",
+  "on your own isolated Avraxe computer from the Avraxe console or ChatGPT (run_on_agent_computer), and verified work goes through",
   "take_the_wheel. Otherwise do the useful part from your knowledge: plan, explain, and draft the exact commands or code.",
   "Do not refuse work you can do this way; refuse only what is unsafe or unauthorized, and say what would make it possible.",
 ].join(" ");
