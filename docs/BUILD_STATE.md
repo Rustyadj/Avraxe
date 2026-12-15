@@ -489,3 +489,13 @@ recall falls back to lexical. Vectors match the benchmarked encoder: mean cosine
 nearest-neighbour agreement against fastembed's ONNX BGE. A query takes 21 ms p50 on 1 CPU in
 ~280 MB. Versioned migration between models uses `AVRAXE_EMBEDDING_NEXT_*` and
 `avraxe embeddings status|activate|rollback` (migration 021).
+
+## Hermes MCP reconnect after configuration normalization, 2026-12-15
+
+Hermes can strip managed comments when it rewrites its configuration. Reconnect now
+recognizes the exact Avraxe-managed layout after that rewrite and rotates its credential
+in place. An existing custom Avraxe entry or multiple entries cause an explicit error.
+The regression test covers one reconnect, preservation of adjacent settings, and both
+error cases. Type checking, the five focused tests, and a secret-free local replay
+against the pre-reconnect configuration passed. The audit prepared this change off
+the live checkout because restarting the host operations service interrupts active jobs.

@@ -61,3 +61,18 @@ test("Hermes files: only Avraxe's own blocks change, idempotently, and owner set
   assert.ok(avraxeConnected(withAvraxeMcp("model:\n  default: x\nmcp_servers: {}\n", "u", token)));
   assert.ok(avraxeConnected(withAvraxeMcp("model:\n  default: x\n", "u", token)));
 });
+
+test("Hermes reconnect rotates its existing entry after YAML comments are removed", () => {
+  const url = "http://127.0.0.1:3100/mcp";
+  const oldToken = "avx_" + "a".repeat(43);
+  const newToken = "avx_" + "b".repeat(43);
+  const other = "  mobileops:\n    url: https://example.test/mcp\n";
+  const initial = `mcp_servers:\n${other}terminal:\n  backend: local\n`;
+  const connected = withAvraxeMcp(initial, url, oldToken);
+  const normalized = connected.replace(/^ *#.*\n/gm, "");
+  assert.equal(withAvraxeMcp(normalized, url, newToken), withAvraxeMcp(initial, url, newToken));
+  assert.throws(() => withAvraxeMcp(normalized.replace(url, "https://example.test/custom"), url, newToken),
+    /unmanaged Avraxe MCP entry/);
+  const duplicate = normalized.replace(other, "  avraxe: {}\n" + other);
+  assert.throws(() => withAvraxeMcp(duplicate, url, newToken), /duplicate Avraxe MCP entries/);
+});
