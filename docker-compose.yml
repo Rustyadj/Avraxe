@@ -56,11 +56,13 @@ x-app: &app
     # Empty disables those runtimes. The host listens on the egress network gateway.
     AVRAXE_NATIVE_BRIDGE_URL: ${AVRAXE_NATIVE_BRIDGE_URL:-}
     AVRAXE_NATIVE_BRIDGE_KEY_FILE: /run/secrets/native_bridge_key
+    AVRAXE_HOST_OPS_URL: ${AVRAXE_HOST_OPS_URL:-}
+    AVRAXE_HOST_OPS_KEY_FILE: /run/secrets/host_ops_key
     # workspace.file.verify grants (docs/PHASE4_RESULTS.md); empty disables the capability.
     AVRAXE_WORKSPACE_READ_GRANTS: ${AVRAXE_WORKSPACE_READ_GRANTS:-}
     # http.health targets (docs/OPERATOR_KERNEL.md); empty disables the capability.
     AVRAXE_HEALTH_TARGETS: ${AVRAXE_HEALTH_TARGETS:-}
-  secrets: [database_url, model_key, embedding_key, sandbox_token, telnyx_key, voice_key, native_bridge_key]
+  secrets: [database_url, model_key, embedding_key, sandbox_token, telnyx_key, voice_key, native_bridge_key, host_ops_key]
   volumes:
     - ./config:/etc/avraxe:ro
     - ./secrets/providers:/run/secrets/providers:ro
@@ -313,6 +315,7 @@ secrets:
   embedding_key: { file: ./secrets/embedding_key }
   voice_key: { file: ./secrets/voice_key }
   native_bridge_key: { file: ./secrets/native_bridge_key }
+  host_ops_key: { file: ./secrets/host_ops_key }
   telnyx_key: { file: ./secrets/telnyx_key }
   sandbox_token: { file: ./secrets/sandbox_token }
   egress_key: { file: ./secrets/egress_key }

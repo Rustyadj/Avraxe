@@ -1,4 +1,5 @@
 import { nativeBridgeFromEnv } from "./runtimes/native-bridge.ts";
+import { hostOpsFromEnv } from "./integrations/voice-gateway.ts";
 import { voiceFromEnv } from "./communications/voice.ts";
 import { telnyxFromEnv } from "./communications/telnyx.ts";
 import { loadConfig } from "./config.ts";
@@ -30,7 +31,8 @@ const USAGE = `Usage: avraxe <command>
   worker                                    run the durable task worker
   operator-mcp                              serve the agent-bound operator tools over stdio
   operator-agent --provider <codex|claude>  launch assigned objective planners over agent-bound MCP
-  native-bridge                             (host) run Claude Code, Codex and Hermes agents for the kernel`;
+  native-bridge                             (host) run Claude Code, Codex and Hermes agents for the kernel
+  host-ops                                  (host, root) owner shell, full-tool agents, ICFOps and ICFScope for the ChatGPT gateway`;
 
 function flag(args: string[], name: string): string {
   const i = args.indexOf(`--${name}`);
@@ -70,6 +72,10 @@ async function main(argv: string[]) {
   if (command === "native-bridge") {
     const { serveNativeBridge } = await import("./runtimes/native-bridge.ts");
     return serveNativeBridge();
+  }
+  if (command === "host-ops") {
+    const { serveHostOps } = await import("./runtimes/host-ops.ts");
+    return serveHostOps();
   }
   if (command === "operator-agent") {
     const { serveNativeAgent } = await import("./integrations/native-command.ts");
@@ -159,7 +165,8 @@ async function main(argv: string[]) {
       const broker = sandboxClientFromEnv();
       const server = createApp({ db, registry, capabilities, embedder, modelProviders: modelProviders ?? undefined, workstations: broker ? containerWorkstations(broker) : undefined, assessments: broker ? kaliAssessments(broker) : undefined, telnyx: telnyxFromEnv(process.env), voice: voiceFromEnv(process.env), vectorMaxDistance: config.vectorMaxDistance,
         retrievalProfile: config.retrievalProfile, chatWaitMs: config.chatWaitMs, log: log("info"), isDraining: () => draining,
-        bridgeHealthUrl: process.env.AVRAXE_NATIVE_BRIDGE_URL ? new URL("/healthz", process.env.AVRAXE_NATIVE_BRIDGE_URL).toString() : null });
+        bridgeHealthUrl: process.env.AVRAXE_NATIVE_BRIDGE_URL ? new URL("/healthz", process.env.AVRAXE_NATIVE_BRIDGE_URL).toString() : null,
+        hostOps: hostOpsFromEnv(process.env), selfApiUrl: `http://127.0.0.1:${config.port}` });
       server.headersTimeout = 30_000;
       server.requestTimeout = config.chatWaitMs + 30_000;
       if (embedder instanceof ModelSwitchingEmbedder) {
