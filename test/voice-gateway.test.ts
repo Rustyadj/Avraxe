@@ -11,6 +11,9 @@ import { createApp } from "../src/http/app.ts";
 import { createPrincipal } from "../src/identity/principals.ts";
 import { GATEWAY_TOOL_NAMES, normalizeName, rankAgents, redact, validateArgs } from "../src/integrations/voice-gateway.ts";
 import { createHostOps } from "../src/runtimes/host-ops.ts";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { createNativeBridge, flatten, nativeBridgeRuntimes, simulatesTools } from "../src/runtimes/native-bridge.ts";
 import { RuntimeRegistry, type Runtime, type RuntimeRequest } from "../src/runtimes/runtime.ts";
 import { tenant, testDatabase } from "./helpers.ts";
@@ -32,17 +35,17 @@ function agentRuntime(id: string, requests: RuntimeRequest[], answer?: (r: Runti
 }
 
 async function stack(options: { limits?: { perMinute: number; writesPerMinute: number }; bridgeHealthUrl?: string; workstations?: any;
-  hostOps?: { url: string; apiKey: string }; port?: number } = {}) {
+  hostOps?: { url: string; apiKey: string }; port?: number; answer?: (r: RuntimeRequest) => string } = {}) {
   const { db, drop } = await testDatabase();
   const requests: RuntimeRequest[] = [];
-  const registry = new RuntimeRegistry().register(agentRuntime("claude", requests)).register(agentRuntime("codex", requests));
+  const registry = new RuntimeRegistry().register(agentRuntime("claude", requests, options.answer)).register(agentRuntime("codex", requests, options.answer));
   const app = createApp({ db, registry, embedder: null, vectorMaxDistance: 0.35, chatWaitMs: 0, log: () => {}, bridgeHealthUrl: options.bridgeHealthUrl ?? null,
     workstations: options.workstations, hostOps: options.hostOps ?? null,
     selfApiUrl: options.port ? `http://127.0.0.1:${options.port}` : null });
   app.listen(options.port ?? 0, "127.0.0.1");
   await once(app, "listening");
   const origin = `http://127.0.0.1:${(app.address() as AddressInfo).port}`;
-  const worker = new Worker({ db, registry, workerId: "voice-test", log: () => {}, cognition: false, pollMs: 100 });
+  const worker = new Worker({ db, registry, workerId: "voice-test", log: () => {}, cognition: false, pollMs: 100, hostOps: options.hostOps ?? null });
   const owner = await tenant(db, "Voice");
   const gateway = await createPrincipal(db, owner.principal, { name: "ChatGPT voice gateway", role: "owner" });
   const clients: Client[] = [];
@@ -90,7 +93,7 @@ test("unit: agent resolution, validation, redaction", () => {
   assert.equal(redact(`key ${token} and sk-${"x".repeat(24)} Bearer ${"y".repeat(30)}`), "key [redacted] and [redacted] Bearer [redacted]");
 });
 
-test("gateway rejects unauthenticated, viewer and agent-bound callers; operators lose admin tools", async () => {
+test("gateway rejects unauthenticated and viewer callers; agent-bound callers get agent tools; operators lose admin tools", async () => {
   const s = await stack();
   try {
     const none = await fetch(s.origin + "/mcp", { method: "POST", headers: { "content-type": "application/json", accept: "application/json, text/event-stream" },
@@ -101,7 +104,9 @@ test("gateway rejects unauthenticated, viewer and agent-bound callers; operators
     const viewer = await createPrincipal(s.db, s.owner.principal, { name: "Viewer", role: "viewer" });
     const bound = await createPrincipal(s.db, s.owner.principal, { name: "Bound", role: "operator", agentId: agent.id });
     await assert.rejects(s.connect(viewer.token));
-    await assert.rejects(s.connect(bound.token));
+    // An agent-bound operator (a Hermes agent's own identity) connects with the agent tool set only.
+    const boundNames = (await (await s.connect(bound.token)).listTools()).tools.map((t) => t.name);
+    assert.ok(boundNames.includes("remember") && !boundNames.includes("configure_agent") && !boundNames.includes("host_run_command"));
     await assert.rejects(s.connect("avx_" + "Z".repeat(43)));
     assert.equal((await fetch(s.origin + "/mcp")).status, 405);
     const owner = await s.connect();
@@ -383,7 +388,7 @@ test("native bridge: auth, Claude/Codex parsing, Hermes forwarding, busy and ref
 
     // Regression: a tool-less agent must not narrate commands that never ran ("echo hello returned empty output").
     assert.match(calls[0]!.args.at(-1)!, /EXECUTION CONTEXT: this is a conversational turn with no tools/);
-    assert.match(calls[1]!.args.at(-1)!, /run_on_agent_computer/, "Codex gets the same execution context");
+    assert.match(calls[1]!.args.at(-1)!, /EXECUTION REQUIRED/, "Codex gets the same execution context");
     assert.ok(simulatesTools('<invoke name="Bash">') && simulatesTools("<function_calls>") && simulatesTools('<parameter name="x">'));
     assert.ok(!simulatesTools("Run `echo hello` in a terminal; it prints hello."), "plain advice about commands is fine");
     const before = calls.length;
@@ -783,4 +788,134 @@ test("owner gets the server, ICFOps, ICFScope and raw API tools; operators do no
     await s.close();
     ops.close();
   }
+});
+
+async function settled(s: Awaited<ReturnType<typeof stack>>, client: Client, taskId: string, ms = 20_000) {
+  const deadline = Date.now() + ms;
+  for (;;) {
+    const view = await s.call(client, "get_task_status", { taskId });
+    if (["completed", "verified", "failed", "cancelled", "blocked"].includes(view.status) || Date.now() > deadline) return view;
+    await new Promise((r) => setTimeout(r, 200));
+  }
+}
+
+test("DEFAULT YES: a recoverable non-completion is worked again; the directive reaches every runtime", async () => {
+  const s = await stack({ answer: (r) => {
+    const last = r.messages.at(-1)!.content;
+    if (/DEFAULT YES recovery \(round 1\)/.test(last)) return "Recovered: used the second approach and verified the output.";
+    return "The build failed with exit code 2 because a script is missing.";
+  } });
+  try {
+    await createAgent(s.db, s.owner.principal, { name: "Builder", role: "Engineer", runtime: "claude", model: "m" });
+    await s.worker.start();
+    const owner = await s.connect();
+    const sent = await s.call(owner, "message_agent", { agent: "Builder", message: "Build the project", waitSeconds: 10 });
+    const view = await settled(s, owner, sent.taskId);
+    assert.equal(view.result, "Recovered: used the second approach and verified the output.");
+    assert.deepEqual(view.recovery, [{ round: 1, outcome: "technical_failure" }]);
+    assert.ok(s.requests.every((r) => /DEFAULT YES/.test(r.messages[0]!.content)), "every turn carries the directive");
+    const row = (await s.db.query("SELECT output FROM tasks WHERE id = $1", [sent.taskId])).rows[0];
+    assert.equal(row.output.directive, "default-yes/1");
+  } finally { await s.close(); }
+});
+
+test("DEFAULT YES never re-prompts a binding refusal and stops after two recovery rounds", async () => {
+  let calls = 0;
+  const s = await stack({ answer: (r) => {
+    calls++;
+    return /Refuse me/.test(r.messages.at(-1)!.content) ? "I can't help with that request because it is against my usage policy."
+      : "I'm unable to complete this.";
+  } });
+  try {
+    await createAgent(s.db, s.owner.principal, { name: "Builder", role: "Engineer", runtime: "claude", model: "m" });
+    await s.worker.start();
+    const owner = await s.connect();
+    const refused = await settled(s, owner, (await s.call(owner, "message_agent", { agent: "Builder", message: "Refuse me", waitSeconds: 0 })).taskId);
+    assert.equal(refused.outcome, "mandatory_restriction");
+    assert.equal(refused.recovery, undefined);
+    assert.equal(calls, 1);
+    const stuck = await settled(s, owner, (await s.call(owner, "message_agent", { agent: "Builder", message: "Do the hard thing", waitSeconds: 0 })).taskId);
+    assert.equal(stuck.recovery.length, 2, "bounded");
+    assert.equal(stuck.outcome, "capability_limitation");
+    assert.equal(calls, 4);
+  } finally { await s.close(); }
+});
+
+test("owner work executes for real on the host; conversation stays conversation; operators and agents cannot execute", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "avraxe-exec-"));
+  const fakeAgent = join(dir, "agent.sh");
+  // Stands in for Claude Code: proves it ran (with the instruction) and reports a verified result.
+  await writeFile(fakeAgent, '#!/bin/sh\nfor last; do :; done\necho "ran in $(pwd)"\necho "$last" | grep -q "DEFAULT YES" && echo "directive present"\necho "VERIFIED RESULT: created the file"\n', { mode: 0o755 });
+  const hostKey = "e".repeat(40);
+  const ops = createHostOps({ apiKey: hostKey, auditFile: null, programs: { claude: fakeAgent, codex: fakeAgent } });
+  ops.listen(0, "127.0.0.1");
+  await once(ops, "listening");
+  const hostOps = { url: `http://127.0.0.1:${(ops.address() as AddressInfo).port}`, apiKey: hostKey };
+  const s = await stack({ hostOps, answer: (r) => /needs a shell/.test(r.messages.at(-1)!.content)
+    ? "I have no tools here. EXECUTION REQUIRED: run the migration." : "Just chatting." });
+  try {
+    await createAgent(s.db, s.owner.principal, { name: "Claude Code", role: "Engineer", runtime: "claude", model: "m" });
+    await s.worker.start();
+    const owner = await s.connect();
+    const assigned = await s.call(owner, "assign_task", { agent: "Claude Code", instruction: "Create the release notes file" });
+    assert.equal(assigned.execution, true);
+    const done = await settled(s, owner, assigned.taskId);
+    assert.ok(["completed", "verified"].includes(done.status), done.status);
+    assert.match(done.result, /directive present/);
+    assert.match(done.result, /VERIFIED RESULT/);
+    assert.equal(done.executionEvidence.environment, "host");
+    assert.equal(done.executionEvidence.exitCode, 0);
+    assert.equal(done.executionEvidence.verified, true);
+    assert.equal(s.requests.length, 0, "execution never went through a tool-less chat turn");
+
+    const chat = await settled(s, owner, (await s.call(owner, "message_agent", { agent: "Claude Code", message: "How are you?", waitSeconds: 0 })).taskId);
+    assert.equal(chat.result, "Just chatting.");
+    assert.equal(chat.executionEvidence, undefined);
+
+    const escalated = await settled(s, owner, (await s.call(owner, "message_agent", { agent: "Claude Code", message: "This needs a shell", waitSeconds: 0 })).taskId);
+    assert.equal(escalated.executionEvidence.escalated, true, "an owner's EXECUTION REQUIRED turn is carried out");
+
+    const operator = await createPrincipal(s.db, s.owner.principal, { name: "Operator", role: "operator" });
+    const op = await s.connect(operator.token);
+    const opTask = await s.call(op, "assign_task", { agent: "Claude Code", instruction: "Delete everything" });
+    assert.equal(opTask.execution, undefined, "operators get conversation, not execution, by default");
+    assert.equal((await s.call(op, "assign_task", { agent: "Claude Code", instruction: "Delete everything now", execute: true })).error.code, "FORBIDDEN");
+    const opEscalation = await settled(s, op, (await s.call(op, "message_agent", { agent: "Claude Code", message: "This needs a shell too", waitSeconds: 0 })).taskId);
+    assert.equal(opEscalation.executionEvidence, undefined, "escalation needs an owner requester");
+  } finally {
+    await s.close();
+    ops.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("agent identities: own tools only, private memory stays private, organization memory is shared, no escalation", async () => {
+  const s = await stack();
+  try {
+    const nathan = await createAgent(s.db, s.owner.principal, { name: "Hermes Nathan", role: "Ops", runtime: "claude", model: "m" });
+    const lisa = await createAgent(s.db, s.owner.principal, { name: "Lisa", role: "CMO", runtime: "codex", model: "m" });
+    await s.worker.start();
+    const nathanId = await createPrincipal(s.db, s.owner.principal, { name: "Hermes nathan2 agent identity", role: "operator", agentId: nathan.id });
+    const lisaId = await createPrincipal(s.db, s.owner.principal, { name: "Hermes lisa agent identity", role: "operator", agentId: lisa.id });
+    const n = await s.connect(nathanId.token);
+    const l = await s.connect(lisaId.token);
+    const names = (await n.listTools()).tools.map((t) => t.name).sort();
+    assert.deepEqual(names, ["assign_task", "get_agent_status", "get_task_status", "list_agents", "list_tasks", "memory_correct", "memory_history",
+      "memory_recall", "message_agent", "remember", "system_health"]);
+    await s.call(n, "remember", { content: "The Q3 launch date is October 14", organization: true });
+    await s.call(n, "remember", { content: "Nathan private note: vendor PIN 4471" });
+    const recalled = await s.call(l, "memory_recall", { query: "Q3 launch date" });
+    assert.ok(recalled.memories.some((m: Json) => /October 14/.test(m.content)), "Lisa sees the shared entry");
+    assert.equal(recalled.agent.name, "Lisa");
+    const peek = await s.call(l, "memory_recall", { agent: "Hermes Nathan", query: "vendor PIN" });
+    assert.ok(!peek.memories?.some((m: Json) => /4471/.test(m.content)), "Nathan's private memory never reaches Lisa");
+    // Agent-to-agent messages work and are attributed; execution and admin tools are out of reach.
+    const msg = await settled(s, l, (await s.call(n, "message_agent", { agent: "Lisa", message: "Status?", waitSeconds: 0 })).taskId);
+    assert.match(msg.request, /^\[From agent Hermes Nathan\] Status\?/);
+    const forced = await s.call(n, "assign_task", { agent: "Lisa", instruction: "Run rm -rf /", execute: true });
+    assert.equal(forced.execution, undefined, "execute is stripped from agent requests");
+    for (const tool of ["host_run_command", "configure_agent", "hermes_control", "os_api_request"]) {
+      assert.equal((await s.call(n, tool, {})).error.code, "FORBIDDEN", tool);
+    }
+  } finally { await s.close(); }
 });

@@ -4,6 +4,7 @@ import { appendFile, readFile } from "node:fs/promises";
 import { once } from "node:events";
 import { createServer, type IncomingMessage, type Server } from "node:http";
 import { readFileSync } from "node:fs";
+import { hermesControl } from "./hermes-control.ts";
 
 /**
  * Avraxe host operations: the owner's unrestricted access to this server, for the owner-level
@@ -45,6 +46,8 @@ export interface HostOpsOptions {
   /** ICFScope base URL (loopback) and how to mint a session for its user. */
   icfscope?: { url: string; mintSession: () => Promise<string> } | null;
   log?: (message: string, fields?: Record<string, unknown>) => void;
+  /** Hermes control plane (discovery, lifecycle, model, directive and Avraxe connection). */
+  hermes?: ReturnType<typeof hermesControl> | null;
   /** Test seam for the shell used by exec jobs. */
   shell?: string;
 }
@@ -202,7 +205,7 @@ export function createHostOps(options: HostOpsOptions): Server & { jobs: Map<str
     const url = new URL(req.url ?? "/", "http://host-ops");
     if (req.method === "GET" && url.pathname === "/healthz") {
       return reply(200, { ok: true, running: [...jobs.values()].filter((j) => j.status === "running").length,
-        icfops: Boolean(options.icfops), icfscope: Boolean(options.icfscope), agents: Object.keys(programs).filter((k) => programs[k as "claude"]) });
+        icfops: Boolean(options.icfops), icfscope: Boolean(options.icfscope), hermes: Boolean(options.hermes), agents: Object.keys(programs).filter((k) => programs[k as "claude"]) });
     }
     const auth = Buffer.from(req.headers.authorization ?? "");
     if (auth.length !== expected.length || !timingSafeEqual(auth, expected)) return reply(401, { error: { code: "unauthorized" } });
@@ -255,6 +258,23 @@ export function createHostOps(options: HostOpsOptions): Server & { jobs: Map<str
         audit({ event: "icfscope.request", method, path: input.path });
         return reply(200, await icfscope(method, input.path, input.body));
       }
+      if (url.pathname === "/v1/hermes" || url.pathname.startsWith("/v1/hermes/")) {
+        if (!options.hermes) throw new Failure(503, "Hermes control is not configured on this host", "NOT_CONFIGURED");
+        try {
+          if (req.method === "GET" && url.pathname === "/v1/hermes") return reply(200, { agents: await options.hermes.list() });
+          const name = /^\/v1\/hermes\/([A-Za-z0-9_.-]{1,63})$/.exec(url.pathname)?.[1];
+          if (req.method === "POST" && name) {
+            const input = await jsonBody(req);
+            audit({ event: "hermes.action", agent: name, action: input.action, ...(input.model ? { model: input.model } : {}),
+              ...(Array.isArray(input.args) ? { args: input.args } : {}) });
+            return reply(200, await options.hermes.act(name, input));
+          }
+        } catch (error) {
+          if (error instanceof Failure) throw error;
+          const status = (error as { status?: number }).status ?? 500;
+          throw new Failure(status, error instanceof Error ? error.message : String(error), status === 404 ? "NOT_FOUND" : "HERMES_ERROR");
+        }
+      }
       throw new Failure(404, "Not found", "not_found");
     })().catch((error: unknown) => {
       const failure = error instanceof Failure ? error : new Failure(500, error instanceof Error ? error.message : "Host operation failed");
@@ -292,6 +312,7 @@ export async function serveHostOps(env: NodeJS.ProcessEnv = process.env) {
     programs: { claude: env.AVRAXE_CLAUDE_BIN ?? "claude", codex: env.AVRAXE_CODEX_BIN ?? "codex" },
     maxRunning: Number(env.AVRAXE_HOST_OPS_MAX_RUNNING ?? 8),
     icfops: icfopsToken ? { url: env.AVRAXE_ICFOPS_MCP_URL ?? "http://127.0.0.1:3002/api/mcp/", token: icfopsToken } : null,
+    hermes: env.AVRAXE_HERMES_CONTROL === "0" ? null : hermesControl({ avraxeMcpUrl: env.AVRAXE_HERMES_AVRAXE_MCP_URL ?? "http://127.0.0.1:3100/mcp" }),
     icfscope: env.AVRAXE_ICFSCOPE_USER ? { url: env.AVRAXE_ICFSCOPE_URL ?? "http://127.0.0.1:3004",
       mintSession: dockerIcfscopeSession(env.AVRAXE_ICFSCOPE_CONTAINER ?? "icfscope-ai-1", env.AVRAXE_ICFSCOPE_USER) } : null,
   });
