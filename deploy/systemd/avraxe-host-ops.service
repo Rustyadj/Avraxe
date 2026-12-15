@@ -1,0 +1,34 @@
+# Avraxe host operations (src/runtimes/host-ops.ts): the owner's unrestricted access to this server
+# for the owner-level ChatGPT gateway. Runs shell commands and full-tool Claude Code / Codex agents
+# AS ROOT, proxies ICFOps (owner MCP identity) and ICFScope. Anyone holding the owner gateway token
+# controls this host. Audit: /var/log/avraxe-host-ops.jsonl (what ran, never its output).
+# Install: see docs/integrations/OWNER_FULL_ACCESS.md. Remove: systemctl disable --now avraxe-host-ops.
+[Unit]
+Description=Avraxe host operations (owner shell, agents, ICFOps, ICFScope)
+After=docker.service network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=10min
+StartLimitBurst=10
+
+[Service]
+Type=simple
+User=root
+WorkingDirectory=/root
+Environment=PATH=/root/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+Environment=HOME=/root
+Environment=AVRAXE_HOST_OPS_KEY_FILE=%d/host-ops-key
+Environment=AVRAXE_ICFOPS_TOKEN_FILE=%d/icfops-token
+EnvironmentFile=/etc/avraxe-host-ops.env
+LoadCredential=host-ops-key:/opt/avraxe/secrets/host_ops_key
+LoadCredential=icfops-token:/opt/avraxe/secrets/icfops_owner_token
+ExecStart=/usr/bin/node --experimental-strip-types /opt/avraxe/src/cli.ts host-ops
+# Listens on the Avraxe egress network gateway, which exists only once Docker has created it.
+Restart=always
+RestartSec=10s
+# Jobs (and agents) are children of this service; stopping it stops them.
+KillMode=control-group
+TimeoutStopSec=30s
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

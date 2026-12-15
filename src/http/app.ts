@@ -49,6 +49,10 @@ export interface AppDeps {
   log?: (message: string, fields?: Record<string, unknown>) => void;
   /** Native runtime bridge health URL, reported by the voice gateway's system status. */
   bridgeHealthUrl?: string | null;
+  /** Host operations service (owner shell, ICFOps, ICFScope) for the ChatGPT gateway. */
+  hostOps?: { url: string; apiKey: string } | null;
+  /** This server's own API, for the gateway's os_api_request tool. */
+  selfApiUrl?: string | null;
   /** True once shutdown has begun: /readyz reports 503 so load balancers stop routing here. */
   isDraining?: () => boolean;
 }
@@ -124,7 +128,8 @@ export function createApp(deps: AppDeps): Server {
   const retrievalOptions = { embedder: deps.embedder, maxVectorDistance: deps.vectorMaxDistance, profile: deps.retrievalProfile ?? "balanced" };
 
   const handleMcp = createVoiceGateway({ db, registry, capabilities, workstations: deps.workstations, embedder: deps.embedder, vectorMaxDistance: deps.vectorMaxDistance,
-    retrievalProfile: deps.retrievalProfile ?? "balanced", bridgeHealthUrl: deps.bridgeHealthUrl ?? null, log });
+    retrievalProfile: deps.retrievalProfile ?? "balanced", bridgeHealthUrl: deps.bridgeHealthUrl ?? null,
+    hostOps: deps.hostOps ?? null, selfApiUrl: deps.selfApiUrl ?? null, log });
 
   async function awaitTask(principal: Principal, task: Task, waitMs: number): Promise<Task> {
     const deadline = Date.now() + waitMs;

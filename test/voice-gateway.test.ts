@@ -10,6 +10,7 @@ import { Worker } from "../src/execution/worker.ts";
 import { createApp } from "../src/http/app.ts";
 import { createPrincipal } from "../src/identity/principals.ts";
 import { GATEWAY_TOOL_NAMES, normalizeName, rankAgents, redact, validateArgs } from "../src/integrations/voice-gateway.ts";
+import { createHostOps } from "../src/runtimes/host-ops.ts";
 import { createNativeBridge, flatten, nativeBridgeRuntimes, simulatesTools } from "../src/runtimes/native-bridge.ts";
 import { RuntimeRegistry, type Runtime, type RuntimeRequest } from "../src/runtimes/runtime.ts";
 import { tenant, testDatabase } from "./helpers.ts";
@@ -30,13 +31,15 @@ function agentRuntime(id: string, requests: RuntimeRequest[], answer?: (r: Runti
   };
 }
 
-async function stack(options: { limits?: { perMinute: number; writesPerMinute: number }; bridgeHealthUrl?: string; workstations?: any } = {}) {
+async function stack(options: { limits?: { perMinute: number; writesPerMinute: number }; bridgeHealthUrl?: string; workstations?: any;
+  hostOps?: { url: string; apiKey: string }; port?: number } = {}) {
   const { db, drop } = await testDatabase();
   const requests: RuntimeRequest[] = [];
   const registry = new RuntimeRegistry().register(agentRuntime("claude", requests)).register(agentRuntime("codex", requests));
   const app = createApp({ db, registry, embedder: null, vectorMaxDistance: 0.35, chatWaitMs: 0, log: () => {}, bridgeHealthUrl: options.bridgeHealthUrl ?? null,
-    workstations: options.workstations });
-  app.listen(0, "127.0.0.1");
+    workstations: options.workstations, hostOps: options.hostOps ?? null,
+    selfApiUrl: options.port ? `http://127.0.0.1:${options.port}` : null });
+  app.listen(options.port ?? 0, "127.0.0.1");
   await once(app, "listening");
   const origin = `http://127.0.0.1:${(app.address() as AddressInfo).port}`;
   const worker = new Worker({ db, registry, workerId: "voice-test", log: () => {}, cognition: false, pollMs: 100 });
@@ -741,5 +744,43 @@ test("agent computers from ChatGPT: owner-only, real exit codes and output, per-
     assert.ok(audited.rows.length >= 6);
   } finally {
     await s.close();
+  }
+});
+
+test("owner gets the server, ICFOps, ICFScope and raw API tools; operators do not", async () => {
+  const probe = createServer().listen(0, "127.0.0.1");
+  await once(probe, "listening");
+  const port = (probe.address() as AddressInfo).port;
+  probe.close();
+  const hostKey = "h".repeat(40);
+  const ops = createHostOps({ apiKey: hostKey, auditFile: null });
+  ops.listen(0, "127.0.0.1");
+  await once(ops, "listening");
+  const s = await stack({ port, hostOps: { url: `http://127.0.0.1:${(ops.address() as AddressInfo).port}`, apiKey: hostKey } });
+  try {
+    const owner = await s.connect();
+    const ran = await s.call(owner, "host_run_command", { command: "echo from-host; echo sk-" + "A".repeat(30) });
+    assert.equal(ran.status, "succeeded");
+    assert.equal(ran.exitCode, 0);
+    assert.match(ran.stdout, /^from-host\n\[redacted\]\n$/, "host output is redacted like every gateway result");
+    const slow = await s.call(owner, "host_run_command", { command: "sleep 1; echo done", waitSeconds: 0 });
+    assert.equal(slow.status, "running");
+    const finished = await s.call(owner, "host_job_status", { jobId: slow.id.slice(0, 8), waitSeconds: 10 });
+    assert.equal(finished.stdout, "done\n");
+    assert.equal((await s.call(owner, "host_jobs_list")).jobs.length, 2);
+    const icfops = await s.call(owner, "icfops_list_tools");
+    assert.equal(icfops.error.code, "NOT_CONFIGURED");
+    const me = await s.call(owner, "os_api_request", { path: "/api/me" });
+    assert.equal(me.status, 200);
+    assert.equal(me.data.role ?? me.data.principal?.role, "owner");
+
+    const operator = await createPrincipal(s.db, s.owner.principal, { name: "Operator", role: "operator" });
+    const opClient = await s.connect(operator.token);
+    const names = (await opClient.listTools()).tools.map((t) => t.name);
+    for (const t of ["host_run_command", "host_agent_task", "icfops_call", "icfscope_request", "os_api_request"]) assert.ok(!names.includes(t), t);
+    assert.equal((await s.call(opClient, "host_run_command", { command: "id" })).error.code, "FORBIDDEN");
+  } finally {
+    await s.close();
+    ops.close();
   }
 });
