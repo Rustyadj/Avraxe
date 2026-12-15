@@ -68,17 +68,32 @@ export const directiveVersion = (soul: string) => soul.includes(SOUL_BEGIN) ? (/
 
 /** config.yaml with the Avraxe MCP server under mcp_servers (replaced in place, other servers untouched). */
 export function withAvraxeMcp(config: string, url: string, token: string): string {
-  const entry = `  ${MCP_MARK}\n  avraxe:\n    url: ${url}\n    headers:\n      Authorization: Bearer ${token}\n    timeout: 300\n    connect_timeout: 30\n  # avraxe-control-plane:end\n`;
+  const server = (credential: string) => `  avraxe:\n    url: ${url}\n    headers:\n      Authorization: Bearer ${credential}\n    timeout: 300\n    connect_timeout: 30\n`;
+  const entry = `  ${MCP_MARK}\n${server(token)}  # avraxe-control-plane:end\n`;
+  const section = /^mcp_servers:[ \t]*(\{\})?[ \t]*\n/m.exec(config);
+  const at = section ? section.index + section[0].length : config.length;
+  const afterSection = config.slice(at);
+  const nextSection = afterSection.search(/^[^ \t#\r\n]/m);
+  const body = nextSection < 0 ? afterSection : afterSection.slice(0, nextSection);
+  const keys = [...body.matchAll(/^  (?:avraxe|"avraxe"|'avraxe')[ \t]*:/gm)];
+  if (keys.length > 1) throw new Error("Hermes has duplicate Avraxe MCP entries");
   const begin = config.indexOf(`  ${MCP_MARK}\n`);
   const endMark = "  # avraxe-control-plane:end\n";
   if (begin >= 0) {
     const end = config.indexOf(endMark, begin);
     if (end > begin) return config.slice(0, begin) + entry + config.slice(end + endMark.length);
   }
-  const section = /^mcp_servers:[ \t]*(\{\})?[ \t]*\n/m.exec(config);
   if (!section) return `${config.trimEnd()}\nmcp_servers:\n${entry}`;
   if (section[1]) return config.slice(0, section.index) + "mcp_servers:\n" + entry + config.slice(section.index + section[0].length);
-  const at = section.index + section[0].length;
+  const existing = keys[0];
+  if (existing) {
+    // Hermes may rewrite its YAML and discard comments. Recover only the exact managed layout.
+    const start = at + existing.index!;
+    const block = /^  avraxe:\n(?:    [^\n]*\n)+/.exec(config.slice(start))?.[0];
+    const credential = block && /^      Authorization: Bearer (avx_[A-Za-z0-9_-]{43})$/m.exec(block)?.[1];
+    if (!credential || block !== server(credential)) throw new Error("Hermes has an unmanaged Avraxe MCP entry");
+    return config.slice(0, start) + entry + config.slice(start + block.length);
+  }
   return config.slice(0, at) + entry + config.slice(at);
 }
 export const avraxeConnected = (config: string) => config.includes(MCP_MARK);
