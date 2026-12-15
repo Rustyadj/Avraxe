@@ -210,7 +210,7 @@ export function createHostOps(options: HostOpsOptions): Server & { jobs: Map<str
       const limit = clampInt(Number(url.searchParams.get("limit")), 1000, 60_000, 20_000);
       if (req.method === "POST" && url.pathname === "/v1/jobs") {
         const input = await jsonBody(req);
-        const cwd = typeof input.cwd === "string" && input.cwd.startsWith("/") ? input.cwd : "/root";
+        const cwd = typeof input.cwd === "string" && input.cwd.startsWith("/") ? input.cwd : process.env.HOME ?? "/";
         const wait = clampInt(input.waitSeconds, 0, 55, 25);
         let job: Job;
         if (input.kind === "exec") {
