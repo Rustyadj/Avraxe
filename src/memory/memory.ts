@@ -68,6 +68,8 @@ async function lockMemoryKey(q: Queryable, parts: (string | null)[]): Promise<vo
 export async function observe(
   db: Db, principal: Principal, agentId: string, body: Record<string, unknown>, experienceId: string | null = null,
   authorizeWrite?: (q: Queryable) => Promise<void>,
+  /** An owner-issued agent identity sharing a finding with the organization (gateway remember only). */
+  agentShare = false,
 ): Promise<MemoryVersion> {
   requirePermission(principal, "write");
   const content = text(body.content, "Content");
@@ -78,7 +80,10 @@ export async function observe(
   if (!KINDS.includes(kind)) throw badRequest("Invalid memory kind");
   const scope = body.scope === undefined ? "agent" : body.scope;
   if (scope !== "agent" && scope !== "organization") throw badRequest("Invalid memory scope");
-  if (scope === "organization") requirePermission(principal, "admin");
+  // Organization memory is published by owners. The one exception: an agent identity the owner issued
+  // (agent-bound operator, e.g. a connected Hermes agent) sharing through the gateway; its entries
+  // keep agent-level trust and provenance.
+  if (scope === "organization" && !(agentShare && principal.agentId && principal.role === "operator")) requirePermission(principal, "admin");
   const confidence = score(body.confidence, "confidence");
   const importance = score(body.importance, "importance");
   const relation = body.relationship === undefined ? null : object(body.relationship);

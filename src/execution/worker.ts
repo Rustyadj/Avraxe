@@ -14,7 +14,8 @@ import { createCapabilityRegistry } from "../operations/capabilities.ts";
 import { advanceObjective, planWithModel } from "../intelligence/objectives.ts";
 import { dispatchDueOperation, runOperation } from "../operations/kernel.ts";
 import { classifyFailure, type CapabilityRegistry } from "../operations/registry.ts";
-import { RESOURCEFULNESS_DIRECTIVE } from "../recovery/policy.ts";
+import { classifyOutcome, DEFAULT_YES_VERSION, outcomeRecoverable, recoveryPrompt, RESOURCEFULNESS_DIRECTIVE, type OutcomeKind } from "../recovery/policy.ts";
+import { runHostAgent, type HostOpsClient } from "./host-execution.ts";
 import { consolidateRecoveries } from "../recovery/memory.ts";
 import { RuntimeDeclined, RuntimeError, type RuntimeRegistry, type RuntimeRequest, type RuntimeResult } from "../runtimes/runtime.ts";
 import { emit } from "../events/outbox.ts";
@@ -51,6 +52,8 @@ export interface WorkerOptions {
   /** Run the cognitive cycle (event pump, ingestion, awareness, dreaming, decay). Default on. */
   cognition?: boolean | CognitionOptions;
   cognitionEveryMs?: number;
+  /** Host operations service: owner execute-tasks for Claude Code / Codex run there with full tools. */
+  hostOps?: HostOpsClient | null;
 }
 
 type ResolvedOptions = Required<Omit<WorkerOptions, "embedder">> & { embedder: Embedder | null };
@@ -85,6 +88,7 @@ export class Worker {
       contextTokenBudget: DEFAULT_CONTEXT_TOKEN_BUDGET,
       cognition: true,
       cognitionEveryMs: 15_000,
+      hostOps: null,
       log: (message, fields) => console.log(JSON.stringify({ level: "info", message, ...fields })),
       ...options,
       embedder: options.embedder ?? null,
@@ -307,6 +311,35 @@ export class Worker {
           WHERE tenant_id=$1 AND agent_id=$2 AND kind='chat' AND status='succeeded'
             AND input->>'threadKey'=$3 AND created_at<$4 ORDER BY created_at DESC,id DESC LIMIT 4`,
         [task.tenant_id, task.agent_id, task.input.threadKey, task.created_at])).rows.reverse() : [];
+      // Owner execute-tasks for Claude Code and Codex run as a host agent with every tool, not as a
+      // tool-less chat turn: the result is the agent's verified report plus the job's exit status.
+      const executable = (runtime.id === "claude" || runtime.id === "codex") && this.#o.hostOps !== null;
+      const executeOnHost = async (escalatedFrom: string | null) => {
+        if (!this.#o.hostOps) throw new RuntimeError("Execution was requested but no execution environment (host operations) is configured", false);
+        if (!(await requesterIsOwner(db, task))) throw forbidden();
+        const instruction = [system, context.text ? `Context from Avraxe memory:\n${context.text}` : "",
+          `Request:\n${task.input.message}`,
+          escalatedFrom ? `Your conversational draft (no tools) was:\n${escalatedFrom.slice(0, 4000)}\nNow actually do it.` : "",
+          "You are running on the owner's server with full tools. Do the work, verify it, and end with a section titled VERIFIED RESULT: what you did, the evidence, and anything still open."]
+          .filter(Boolean).join("\n\n");
+        if (escalatedFrom) await emit(db, task.tenant_id, "task.execution_escalated", task.id, { runtime: runtime.id });
+        const job = await runHostAgent(this.#o.hostOps, { runtime: runtime.id as "claude" | "codex", instruction, model }, abort.signal);
+        abort.signal.throwIfAborted();
+        if (job.status !== "succeeded") {
+          throw new RuntimeError(`Execution ${job.status}${job.exitCode === null ? "" : ` (exit ${job.exitCode})`}: ${job.stderr.trim().slice(-400) || job.stdout.trim().slice(-400)}`, false);
+        }
+        const answer = job.stdout.trim() || "(the agent finished without a written report)";
+        await completeTask(db, task, workerId, { answer, injected: [...injected], retrieval: retrieved.mode, directive: DEFAULT_YES_VERSION,
+          execution: { environment: "host", jobId: job.id, runtime: runtime.id, exitCode: job.exitCode, seconds: job.elapsedSeconds,
+            escalated: Boolean(escalatedFrom), verified: job.exitCode === 0 && /VERIFIED RESULT/i.test(answer), outcome: classifyOutcome(answer) } }, model, null);
+        log("execution task succeeded", { taskId: task.id, jobId: job.id, escalated: Boolean(escalatedFrom) });
+      };
+      // Hermes agents execute in their own tool-enabled runtime, so their execute-tasks run normally.
+      if (task.input.execute === true && runtime.id !== "hermes") {
+        if (!executable) throw new RuntimeError(`${agent.name} cannot execute: execution runs Claude Code or Codex agents on the host, and none is configured for this agent`, false);
+        await executeOnHost(null);
+        return;
+      }
       const request: RuntimeRequest =
         {
           model,
@@ -341,8 +374,37 @@ export class Worker {
       }
       if (!result) throw new RuntimeError("No model produced a result", false);
       abort.signal.throwIfAborted();
-      await completeTask(db, task, workerId, { answer: result.text, injected: [...injected], retrieval: retrieved.mode,
-        ...(attempts.length ? { modelFallback: { requested: model, attempts } } : {}) }, result.actualModel, result.usage ?? null);
+      // A tool-less turn that needs execution is carried out for real when the owner asked for it.
+      if (executable && /EXECUTION REQUIRED/.test(result.text) && await requesterIsOwner(db, task)) {
+        await executeOnHost(result.text);
+        return;
+      }
+      // DEFAULT YES: an answer that gives up on a recoverable failure is worked again, at most twice.
+      // Binding outcomes (mandatory restrictions, permissions, impossibility) are kept as they are.
+      // At-most-once runtimes act on their own and are never re-prompted automatically.
+      let answer = result.text;
+      let outcome: OutcomeKind | null = classifyOutcome(answer);
+      const recovery: { round: number; outcome: OutcomeKind }[] = [];
+      const usage = result.usage ? { ...result.usage } : null;
+      for (let round = 1; round <= 2 && outcomeRecoverable(outcome) && !runtime.atMostOnce; round++) {
+        recovery.push({ round, outcome: outcome! });
+        await emit(db, task.tenant_id, "task.recovery_round", task.id, { round, outcome });
+        try {
+          const again = await runtime.execute({ ...request, model: result.actualModel ?? model,
+            messages: [...request.messages, { role: "assistant", content: answer }, { role: "user", content: recoveryPrompt(outcome!, round) }] }, abort.signal);
+          answer = again.text;
+          if (usage && again.usage) for (const [k, v] of Object.entries(again.usage)) (usage as Record<string, number>)[k] = ((usage as Record<string, number>)[k] ?? 0) + Number(v);
+        } catch (error) {
+          if (abort.signal.aborted) throw error;
+          log("recovery round failed; keeping the previous answer", { taskId: task.id, round, error: String(error) });
+          break;
+        }
+        outcome = classifyOutcome(answer);
+      }
+      abort.signal.throwIfAborted();
+      await completeTask(db, task, workerId, { answer, injected: [...injected], retrieval: retrieved.mode, directive: DEFAULT_YES_VERSION,
+        ...(outcome ? { outcome } : {}), ...(recovery.length ? { recovery } : {}),
+        ...(attempts.length ? { modelFallback: { requested: model, attempts } } : {}) }, result.actualModel, usage ?? null);
       log("task succeeded", { taskId: task.id, attempt: task.attempts });
     } catch (error) {
       await this.#settleFailure(task, error, abort.signal.reason, dispatched);
@@ -376,4 +438,10 @@ export class Worker {
       if (!(settleError instanceof LeaseLost)) log("could not record task failure", { taskId: task.id, error: String(settleError) });
     }
   }
+}
+
+/** Execute-tasks act with the owner's authority: the requester must still be an enabled, tenant-wide owner. */
+async function requesterIsOwner(q: Db, task: Task) {
+  return (await q.query(`SELECT 1 FROM principals WHERE tenant_id=$1 AND id=$2 AND enabled AND role='owner' AND agent_id IS NULL`,
+    [task.tenant_id, task.requested_by])).rowCount === 1;
 }

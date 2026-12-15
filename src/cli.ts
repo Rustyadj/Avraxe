@@ -1,5 +1,5 @@
 import { nativeBridgeFromEnv } from "./runtimes/native-bridge.ts";
-import { hostOpsFromEnv } from "./integrations/voice-gateway.ts";
+import { hostOpsFromEnv } from "./execution/host-execution.ts";
 import { voiceFromEnv } from "./communications/voice.ts";
 import { telnyxFromEnv } from "./communications/telnyx.ts";
 import { loadConfig } from "./config.ts";
@@ -197,6 +197,7 @@ async function main(argv: string[]) {
         workerId: config.worker.id,
         concurrency: config.worker.concurrency,
         leaseMs: config.worker.leaseMs,
+        hostOps: hostOpsFromEnv(process.env),
         log: log("info"),
       });
       await worker.start();

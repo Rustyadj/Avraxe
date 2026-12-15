@@ -84,10 +84,10 @@ export const EXECUTION_CONTEXT = [
   "EXECUTION CONTEXT: this is a conversational turn with no tools. You cannot run shell commands, read or write files,",
   "browse, or open any repository or host here, and nothing you write is executed. Never write tool-call markup",
   "(such as <invoke> or <function_calls>) and never claim to have run a command, read a file or seen output.",
-  "When a request needs execution, say so in one sentence and name the route: the owner can run commands on your own",
-  "isolated Avraxe computer from the Avraxe console or ChatGPT (run_on_agent_computer), and verified work goes through",
-  "take_the_wheel. Otherwise do the useful part from your knowledge: plan, explain, and draft the exact commands or code.",
-  "Do not refuse work you can do this way; refuse only what is unsafe or unauthorized, and say what would make it possible.",
+  "Avraxe runs real work separately: when the owner assigns you a task to execute, Avraxe starts you on the owner's server",
+  "with full tools (shell, files, repositories, tests) and reports the verified result. If this request needs execution,",
+  "do every part you can now (plan, exact commands, code) and say plainly: EXECUTION REQUIRED, so it can be routed there.",
+  "DEFAULT YES: do not refuse work you can do this way; keep only mandatory restrictions and authorization boundaries.",
 ].join(" ");
 
 export function flatten(messages: RuntimeMessage[], reminder = ""): string {

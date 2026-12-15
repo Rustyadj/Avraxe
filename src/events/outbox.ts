@@ -15,6 +15,8 @@ export type Topic =
   | "task.succeeded"
   | "task.retrying"
   | "task.model_fallback"
+  | "task.recovery_round"
+  | "task.execution_escalated"
   | "security.engagement_created"
   | "security.engagement_closed"
   | "security.engagement_revoked"

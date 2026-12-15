@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import type { Db, Queryable, Tx } from "../db/pool.ts";
 import { withTransaction } from "../db/pool.ts";
-import { AppError, conflict, notFound } from "../errors.ts";
+import { AppError, badRequest, conflict, forbidden, notFound } from "../errors.ts";
 import { emit } from "../events/outbox.ts";
 import { getAgent } from "../agents/agents.ts";
 import type { Principal } from "../identity/principals.ts";
@@ -22,7 +22,7 @@ export interface Task {
   tenant_id: string;
   agent_id: string;
   kind: "chat" | "operation";
-  input: { message: string; threadKey?: string; operation?: OperationRequest };
+  input: { message: string; threadKey?: string; operation?: OperationRequest; execute?: boolean };
   idempotency_key: string;
   status: TaskStatus;
   at_most_once: boolean;
@@ -41,7 +41,7 @@ export interface Task {
   actual_model: string | null;
   input_tokens?: number | null;
   output_tokens?: number | null;
-  output: { answer: string; injected: string[]; retrieval: string } | null;
+  output: { answer: string; injected: string[]; retrieval: string; [extra: string]: unknown } | null;
   error: string | null;
   requested_by: string | null;
   created_at: Date;
@@ -67,7 +67,11 @@ export async function enqueueChat(
   requirePermission(principal, "write");
   const message = text(body.message, "Message", 4000);
   const thread = body.threadKey === undefined ? undefined : threadKey(body.threadKey);
-  const input = { message, ...(thread ? { threadKey: thread } : {}) };
+  // Execution acts with the owner's authority on the server, so only a tenant-wide owner may ask for it;
+  // operators and agent principals cannot reach it through delegation.
+  if (body.execute !== undefined && typeof body.execute !== "boolean") throw badRequest("execute must be a boolean");
+  if (body.execute === true && (principal.role !== "owner" || principal.agentId)) throw forbidden();
+  const input = { message, ...(thread ? { threadKey: thread } : {}), ...(body.execute === true ? { execute: true } : {}) };
   const key = body.idempotencyKey === undefined ? crypto.randomUUID() : text(body.idempotencyKey, "idempotencyKey", 200);
   // Preserve the legacy tenant-wide key for human clients, while runtime
   // retries are namespaced to their agent across token rotations.
@@ -90,7 +94,8 @@ export async function enqueueChat(
       return { task, created: true };
     }
     const existing = (await tx.query<Task>("SELECT * FROM tasks WHERE tenant_id = $1 AND idempotency_key = $2", [principal.tenantId, scopedKey])).rows[0]!;
-    if (existing.kind !== "chat" || existing.agent_id !== agentId || existing.input.message !== message || existing.input.threadKey !== thread) {
+    if (existing.kind !== "chat" || existing.agent_id !== agentId || existing.input.message !== message || existing.input.threadKey !== thread
+      || Boolean(existing.input.execute) !== (body.execute === true)) {
       throw conflict("idempotencyKey was already used for a different request");
     }
     return { task: existing, created: false };
