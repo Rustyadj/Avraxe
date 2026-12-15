@@ -36,6 +36,13 @@ const NAME = /^[a-z0-9][a-z0-9_.-]{0,62}$/;
 /** Avraxe calls an agent by its container name without the "hermes-" prefix (lisa, nathan2). */
 export const shortName = (container: string) => container.replace(/^hermes-/, "");
 
+/**
+ * A Hermes agent container: by image name, or by container name, because Docker shows only an image ID
+ * for a container whose image tag has since moved (e.g. after another agent was upgraded to a new :latest).
+ */
+export const isHermesContainer = (row: { Image?: string; Names?: string }) =>
+  /hermes-agent/.test(row.Image ?? "") || /^hermes-[a-z0-9][a-z0-9_.-]*$/.test(row.Names ?? "");
+
 /** The model block's default/provider, read without a YAML library so comments and layout survive edits. */
 export function readModel(config: string): { model: string | null; provider: string | null } {
   const block = /^model:\n((?:[ \t]+.*\n?)*)/m.exec(config)?.[1] ?? "";
@@ -122,7 +129,7 @@ export function hermesControl(options: { avraxeMcpUrl: string }) {
   async function list(): Promise<HermesInfo[]> {
     const ps = await run("docker", ["ps", "-a", "--format", "{{json .}}"], 20_000);
     const rows = ps.stdout.trim().split("\n").filter(Boolean).map((l) => JSON.parse(l) as Record<string, string>)
-      .filter((r) => /hermes-agent/.test(r.Image ?? ""));
+      .filter(isHermesContainer);
     const stats = await run("docker", ["stats", "--no-stream", "--format", "{{json .}}", ...rows.map((r) => r.Names!)], 30_000).catch(() => null);
     const usage = new Map((stats?.stdout ?? "").trim().split("\n").filter(Boolean).map((l) => { const s = JSON.parse(l); return [s.Name, s]; }));
     return Promise.all(rows.map(async (r) => {
