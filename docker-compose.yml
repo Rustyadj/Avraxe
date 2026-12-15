@@ -156,6 +156,8 @@ services:
     # Longer than the worker's own 90 s drain, so a deploy never SIGKILLs a task mid-call.
     stop_grace_period: 120s
     deploy:
+      # Several workers so long execution tasks cannot hold every slot (2026-12-15 starvation).
+      replicas: ${AVRAXE_WORKER_REPLICAS:-3}
       resources:
         limits: { cpus: "1", memory: 512m }
 

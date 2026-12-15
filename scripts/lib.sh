@@ -69,11 +69,16 @@ running_tag() {
 }
 
 # health <service>: healthy | starting | unhealthy | running (no healthcheck) | missing
+# health <service>: the worst state over every replica of the service (the worker runs several).
 health() {
-  local id
-  id="$(compose ps -q "$1" 2>/dev/null | head -n1)"
-  [[ -n "$id" ]] || { echo missing; return; }
-  docker inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}' "$id"
+  local ids id st worst=""
+  ids="$(compose ps -aq "$1" 2>/dev/null)"
+  [[ -n "$ids" ]] || { echo missing; return; }
+  for id in $ids; do
+    st="$(docker inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}' "$id")"
+    case "$st" in healthy|running) [[ -n "$worst" ]] || worst="$st" ;; *) worst="$st"; break ;; esac
+  done
+  echo "$worst"
 }
 
 # wait_healthy <tries> <service>...: every named service reports healthy (or running, without a healthcheck).
