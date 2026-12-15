@@ -1,7 +1,7 @@
 import { strict as assert } from "node:assert";
 import { test } from "node:test";
 import { classifyOutcome, DEFAULT_YES_DIRECTIVE, outcomeRecoverable, recoveryPrompt, RESOURCEFULNESS_DIRECTIVE } from "../src/recovery/policy.ts";
-import { avraxeConnected, directiveVersion, readModel, setModel, withAvraxeMcp, withDirective, SOUL_BEGIN } from "../src/runtimes/hermes-control.ts";
+import { avraxeConnected, directiveVersion, isHermesContainer, readModel, setModel, withAvraxeMcp, withDirective, SOUL_BEGIN } from "../src/runtimes/hermes-control.ts";
 import { EXECUTION_CONTEXT } from "../src/runtimes/native-bridge.ts";
 
 test("DEFAULT YES is the one central directive and keeps binding boundaries", () => {
@@ -60,4 +60,11 @@ test("Hermes files: only Avraxe's own blocks change, idempotently, and owner set
   assert.equal(rotated.split("avraxe-control-plane:end").length, 2, "one managed block");
   assert.ok(avraxeConnected(withAvraxeMcp("model:\n  default: x\nmcp_servers: {}\n", "u", token)));
   assert.ok(avraxeConnected(withAvraxeMcp("model:\n  default: x\n", "u", token)));
+});
+
+test("Hermes discovery survives a moved image tag", () => {
+  assert.equal(isHermesContainer({ Image: "ghcr.io/hostinger/hvps-hermes-agent:latest", Names: "hermes-lisa" }), true);
+  assert.equal(isHermesContainer({ Image: "03295aaee23c", Names: "hermes-nathan2" }), true, "image shown as a bare ID");
+  assert.equal(isHermesContainer({ Image: "postgres:16", Names: "avraxe-postgres-1" }), false);
+  assert.equal(isHermesContainer({ Image: "03295aaee23c", Names: "not-hermes" }), false);
 });
