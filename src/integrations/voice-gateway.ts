@@ -1407,7 +1407,7 @@ export function createVoiceGateway(deps: GatewayDeps) {
       if (agentMode === "self") runArgs = { ...args, agent: principal.agentId };
       if (agentMode === "peer") {
         const { agentId: caller, ...rest } = principal;
-        runPrincipal = { ...rest, role: "operator" };
+        runPrincipal = { ...rest, role: "operator", fromAgent: caller };
         const self = await getAgent(deps.db, principal, caller!);
         for (const field of ["message", "instruction"] as const) {
           if (typeof runArgs[field] === "string") runArgs = { ...runArgs, [field]: `[From agent ${self.name}] ${String(runArgs[field])}`.slice(0, 4000) };

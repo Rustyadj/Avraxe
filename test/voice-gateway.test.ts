@@ -11,6 +11,7 @@ import { createApp } from "../src/http/app.ts";
 import { createPrincipal } from "../src/identity/principals.ts";
 import { GATEWAY_TOOL_NAMES, normalizeName, rankAgents, redact, validateArgs } from "../src/integrations/voice-gateway.ts";
 import { createHostOps } from "../src/runtimes/host-ops.ts";
+import { taskAuthorityActive } from "../src/execution/tasks.ts";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -912,6 +913,15 @@ test("agent identities: own tools only, private memory stays private, organizati
     // Agent-to-agent messages work and are attributed; execution and admin tools are out of reach.
     const msg = await settled(s, l, (await s.call(n, "message_agent", { agent: "Lisa", message: "Status?", waitSeconds: 0 })).taskId);
     assert.match(msg.request, /^\[From agent Hermes Nathan\] Status\?/);
+    assert.ok(["completed", "verified"].includes(msg.status), `agent-to-agent work runs (got ${msg.status}: ${msg.error ?? ""})`);
+    // Revoked with the sending agent: once Nathan is disabled, his messages lose their authority.
+    const sent = (await s.db.query("SELECT * FROM tasks WHERE id = $1", [msg.taskId])).rows[0];
+    assert.equal(sent.input.fromAgent, nathan.id);
+    assert.equal(await taskAuthorityActive(s.db, sent), true);
+    await s.db.query("UPDATE agents SET enabled = false WHERE id = $1", [nathan.id]);
+    assert.equal(await taskAuthorityActive(s.db, sent), false);
+    assert.equal(await taskAuthorityActive(s.db, { ...sent, input: { ...sent.input, execute: true } }), false, "never authority to execute");
+    await s.db.query("UPDATE agents SET enabled = true WHERE id = $1", [nathan.id]);
     const forced = await s.call(n, "assign_task", { agent: "Lisa", instruction: "Run rm -rf /", execute: true });
     assert.equal(forced.execution, undefined, "execute is stripped from agent requests");
     for (const tool of ["host_run_command", "configure_agent", "hermes_control", "os_api_request"]) {

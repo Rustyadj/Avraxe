@@ -13,6 +13,8 @@ export interface Principal {
   name: string;
   role: Role;
   agentId?: string;
+  /** Set only by the gateway when an agent identity reaches another agent; never from a request. */
+  fromAgent?: string;
 }
 
 export type Permission = "read" | "write" | "admin";

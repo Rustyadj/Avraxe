@@ -22,7 +22,7 @@ export interface Task {
   tenant_id: string;
   agent_id: string;
   kind: "chat" | "operation";
-  input: { message: string; threadKey?: string; operation?: OperationRequest; execute?: boolean };
+  input: { message: string; threadKey?: string; operation?: OperationRequest; execute?: boolean; fromAgent?: string };
   idempotency_key: string;
   status: TaskStatus;
   at_most_once: boolean;
@@ -71,7 +71,8 @@ export async function enqueueChat(
   // operators and agent principals cannot reach it through delegation.
   if (body.execute !== undefined && typeof body.execute !== "boolean") throw badRequest("execute must be a boolean");
   if (body.execute === true && (principal.role !== "owner" || principal.agentId)) throw forbidden();
-  const input = { message, ...(thread ? { threadKey: thread } : {}), ...(body.execute === true ? { execute: true } : {}) };
+  const input = { message, ...(thread ? { threadKey: thread } : {}), ...(body.execute === true ? { execute: true } : {}),
+    ...(principal.fromAgent ? { fromAgent: principal.fromAgent } : {}) };
   const key = body.idempotencyKey === undefined ? crypto.randomUUID() : text(body.idempotencyKey, "idempotencyKey", 200);
   // Preserve the legacy tenant-wide key for human clients, while runtime
   // retries are namespaced to their agent across token rotations.
@@ -121,10 +122,13 @@ export async function taskAuthorityActive(q: Queryable, task: Task) {
   return (await q.query(
     `SELECT 1 FROM principals p JOIN agents a ON a.tenant_id=p.tenant_id AND a.id=$3 AND a.enabled
       WHERE p.tenant_id=$1 AND p.id=$2 AND p.enabled AND p.role IN ('owner','operator')
-        AND (p.agent_id IS NULL OR p.agent_id=a.id)
+        AND (p.agent_id IS NULL OR p.agent_id=a.id
+          -- An agent identity reaching another agent through the gateway: valid while that agent is enabled.
+          OR (p.role='operator' AND p.agent_id::text=$4 AND NOT coalesce(($5)::boolean, false)
+              AND EXISTS (SELECT 1 FROM agents f WHERE f.tenant_id=p.tenant_id AND f.id=p.agent_id AND f.enabled)))
         AND EXISTS (SELECT 1 FROM api_tokens k WHERE k.principal_id=p.id AND k.revoked_at IS NULL
           AND (k.expires_at IS NULL OR k.expires_at>clock_timestamp()))`,
-    [task.tenant_id, task.requested_by, task.agent_id],
+    [task.tenant_id, task.requested_by, task.agent_id, task.input.fromAgent ?? null, task.input.execute === true],
   )).rowCount === 1;
 }
 
