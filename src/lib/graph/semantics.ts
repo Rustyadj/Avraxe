@@ -15,6 +15,7 @@ const CLUSTER_BY_TYPE: Partial<Record<KnowledgeObjectType, SemanticCluster>> = {
   Agent: "agent",
   Person: "agent",
   Organization: "external",
+  Entity: "external",
   Project: "project",
   Workspace: "workspace",
   Repository: "workspace",

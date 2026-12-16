@@ -12,7 +12,7 @@ Independent cognitive OS. Sentinel is a read-only upstream; nothing here deploys
 - **Transactional outbox** with a commit-order-safe cursor.
 - **Hybrid recall.** Sentinel's lexical ranker is fused with pgvector by reciprocal rank. Vector search is used only when an embedding model is configured, and the response says which mode ran.
 - **Fenced memory context.** Stored text cannot pose as instructions.
-- **Console** with the bitemporal timeline graph.
+- **Console** built around a live, interactive knowledge graph on both clocks: scrub or replay valid and recorded time, watch new knowledge arrive from the event stream, inspect provenance and version history, and observe or correct facts in place.
 
 See [Build state and benchmark results](docs/BUILD_STATE.md) and the [agent kernel API](docs/AGENT_KERNEL_API.md).
 

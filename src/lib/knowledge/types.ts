@@ -18,6 +18,9 @@ export type KnowledgeObjectType =
   | "Artifact"
   | "Conversation"
   | "Message"
+  // Avraxe — additive: a thing named by relationship facts (subject or object
+  // entity key) whose kind the key does not state.
+  | "Entity"
   // Learning Core (see docs/LEARNING_CORE_ON_NEURAL_ENGINE.md) — additive.
   // Distinct node types per the spec's "Learning Graph Integration" even
   // though several share one backing table (LearningCandidate covers

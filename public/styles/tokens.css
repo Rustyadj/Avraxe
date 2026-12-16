@@ -1,0 +1,142 @@
+/*
+ * Design tokens. Every colour, size and radius the console uses is declared
+ * here once. The graph reads --entity-* through Sentinel's semantics module
+ * (clusterColor), so canvas, chips and legends stay one system per theme.
+ */
+:root {
+  color-scheme: dark;
+
+  /* Surfaces */
+  --bg: #0b0c0f;
+  --bg-subtle: #0e0f13;
+  --surface: #121318;
+  --surface-raised: #17191f;
+  --surface-hover: #1c1e25;
+  --field: #0f1014;
+  --canvas: #0b0c0f;
+  --canvas-grid: rgba(255, 255, 255, 0.035);
+  --overlay: rgba(6, 7, 9, 0.62);
+
+  /* Lines */
+  --border: #22242b;
+  --border-strong: #2f323b;
+  --ring: #7fe3c9;
+
+  /* Text */
+  --text: #ececef;
+  --text-muted: #9b9ea8;
+  --text-faint: #686b76;
+  --text-inverse: #08110e;
+
+  /* Brand */
+  --accent: #46d9b4;
+  --accent-hover: #6ee3c5;
+  --accent-soft: rgba(70, 217, 180, 0.12);
+  --accent-line: rgba(70, 217, 180, 0.38);
+
+  /* Status */
+  --ok: #3ecf8e;
+  --ok-soft: rgba(62, 207, 142, 0.12);
+  --warn: #f2b13d;
+  --warn-soft: rgba(242, 177, 61, 0.12);
+  --danger: #f06a66;
+  --danger-soft: rgba(240, 106, 102, 0.12);
+  --info: #79a8ff;
+  --info-soft: rgba(121, 168, 255, 0.12);
+
+  /* Graph entities (Sentinel semantic clusters) */
+  --entity-agent: #8f9dff;
+  --entity-project: #f2b13d;
+  --entity-workspace: #ec84b0;
+  --entity-knowledge: #79a8ff;
+  --entity-memory: #46d9b4;
+  --entity-tool: #c69cf2;
+  --entity-source: #a9b98f;
+  --entity-conversation: #f2cf6d;
+  --entity-external: #f4906f;
+
+  /* Type */
+  --font-sans: "Inter", "InterVariable", ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  --font-mono: ui-monospace, "SF Mono", "JetBrains Mono", "Cascadia Code", Menlo, Consolas, monospace;
+  --text-xs: 11.5px;
+  --text-sm: 12.5px;
+  --text-md: 13.5px;
+  --text-lg: 15px;
+  --text-xl: 18px;
+  --text-2xl: 22px;
+  --text-3xl: 28px;
+  --leading: 1.5;
+
+  /* Space (4px grid) */
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-5: 20px;
+  --space-6: 24px;
+  --space-8: 32px;
+  --space-10: 40px;
+
+  /* Shape */
+  --radius-sm: 5px;
+  --radius-md: 7px;
+  --radius-lg: 10px;
+  --radius-xl: 14px;
+  --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.3);
+  --shadow-md: 0 4px 16px rgba(0, 0, 0, 0.32), 0 1px 3px rgba(0, 0, 0, 0.3);
+  --shadow-lg: 0 18px 48px rgba(0, 0, 0, 0.45), 0 2px 8px rgba(0, 0, 0, 0.35);
+
+  /* Layout */
+  --sidebar-width: 236px;
+  --topbar-height: 52px;
+  --inspector-width: 352px;
+  --content-max: 1240px;
+
+  /* Motion */
+  --ease: cubic-bezier(0.2, 0, 0, 1);
+  --duration: 140ms;
+}
+
+:root[data-theme="light"] {
+  color-scheme: light;
+  --bg: #f7f7f8;
+  --bg-subtle: #f1f1f3;
+  --surface: #ffffff;
+  --surface-raised: #ffffff;
+  --surface-hover: #f2f3f5;
+  --field: #ffffff;
+  --canvas: #fafafb;
+  --canvas-grid: rgba(15, 18, 26, 0.045);
+  --overlay: rgba(20, 22, 28, 0.32);
+  --border: #e4e5e9;
+  --border-strong: #d3d5db;
+  --ring: #0d9a7b;
+  --text: #16171c;
+  --text-muted: #5f636d;
+  --text-faint: #8d909a;
+  --text-inverse: #ffffff;
+  --accent: #0c9478;
+  --accent-hover: #0a7e66;
+  --accent-soft: rgba(12, 148, 120, 0.09);
+  --accent-line: rgba(12, 148, 120, 0.35);
+  --ok: #18a058;
+  --ok-soft: rgba(24, 160, 88, 0.1);
+  --warn: #c27b06;
+  --warn-soft: rgba(194, 123, 6, 0.1);
+  --danger: #d4403b;
+  --danger-soft: rgba(212, 64, 59, 0.09);
+  --info: #2f6fe0;
+  --info-soft: rgba(47, 111, 224, 0.09);
+  --entity-agent: #5664e8;
+  --entity-project: #c27b06;
+  --entity-workspace: #c9477f;
+  --entity-knowledge: #2f6fe0;
+  --entity-memory: #0c9478;
+  --entity-tool: #8a52c7;
+  --entity-source: #6c7d50;
+  --entity-conversation: #b08a12;
+  --entity-external: #d2603b;
+  --shadow-sm: 0 1px 2px rgba(16, 18, 24, 0.06);
+  --shadow-md: 0 4px 16px rgba(16, 18, 24, 0.08), 0 1px 3px rgba(16, 18, 24, 0.06);
+  --shadow-lg: 0 18px 48px rgba(16, 18, 24, 0.16), 0 2px 8px rgba(16, 18, 24, 0.08);
+}

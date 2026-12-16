@@ -15,8 +15,10 @@ import { correct, entityKey, experienceCalibration, history, listExperiences, ob
 import { recall, type RetrievalProfile } from "../memory/retrieval.ts";
 import { checkpoint, checkpointHistory, getCheckpoint, THREAD_KEY_PATTERN, unfinishedThreads } from "../intelligence/threads.ts";
 import { graphView, knowledgeGraph } from "../memory/graph.ts";
+import { agentKnowledgeTimeline } from "../memory/knowledge-timeline.ts";
+import { consoleAssets } from "./console-assets.ts";
 import type { Embedder } from "../memory/embeddings.ts";
-import { readEvents } from "../events/outbox.ts";
+import { latestEvents, readEvents } from "../events/outbox.ts";
 import { cancelTask, enqueueChat, getTask, listTasks, runtimeFailureHistory, TERMINAL, type Task } from "../execution/tasks.ts";
 import { createCapabilityRegistry } from "../operations/capabilities.ts";
 import { assignOperation, enqueueOperation, operationDetails, operationSchedules, pauseOperationSchedule, scheduleOperation, promoteOperationProcedure, reauthorizeOperation, unfinishedOperations } from "../operations/kernel.ts";
@@ -63,16 +65,8 @@ const SECURITY_HEADERS = {
   "Referrer-Policy": "no-referrer",
   "Cache-Control": "no-store",
 };
-const STATIC: Record<string, string> = {
-  "/": "index.html",
-  "/app.js": "app.js",
-  "/style.css": "style.css",
-};
-const TYPES: Record<string, string> = {
-  "index.html": "text/html; charset=utf-8",
-  "app.js": "text/javascript; charset=utf-8",
-  "style.css": "text/css; charset=utf-8",
-};
+/** The console runs only same-origin code: no inline script or style, no third-party origin. */
+const CONSOLE_CSP = "default-src 'self'; img-src 'self' blob: data:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'";
 
 const CONNECTOR_FILES: Record<string, { file: string; type: string }> = {
   "/connector/avraxe-connector.mjs": { file: "avraxe-connector.mjs", type: "text/javascript; charset=utf-8" },
@@ -124,6 +118,7 @@ const timePoint = (validAt: unknown, knownAt: unknown) => ({ validAt: instant(va
 export function createApp(deps: AppDeps): Server {
   const { db, registry } = deps;
   const capabilities = deps.capabilities ?? createCapabilityRegistry();
+  const assets = consoleAssets();
   const log = deps.log ?? ((message, fields) => console.log(JSON.stringify({ level: "info", message, ...fields })));
   const retrievalOptions = { embedder: deps.embedder, maxVectorDistance: deps.vectorMaxDistance, profile: deps.retrievalProfile ?? "balanced" };
 
@@ -226,6 +221,12 @@ export function createApp(deps: AppDeps): Server {
       method: "GET",
       pattern: new RegExp(`^/api/agents/${ID}/graph$`),
       handler: async ({ principal, params, query }) => ok(await graphView(db, principal, params[0]!, timePoint(query.get("validAt"), query.get("knownAt")))),
+    },
+    // Sentinel's timeline contract: the whole authorized history, so scrubbing never round-trips.
+    {
+      method: "GET",
+      pattern: new RegExp(`^/api/agents/${ID}/graph/timeline$`),
+      handler: async ({ principal, params }) => ok(await agentKnowledgeTimeline(db, principal, params[0]!)),
     },
     {
       method: "GET",
@@ -338,6 +339,8 @@ export function createApp(deps: AppDeps): Server {
       handler: async ({ principal, query }) => {
         requirePermission(principal, "read");
         requireTenantWide(principal);
+        // ?latest=N starts a live cursor at the tail; ?after= continues from a cursor.
+        if (query.has("latest")) return ok(await latestEvents(db, principal.tenantId, Number(query.get("latest")) || 50));
         return ok(await readEvents(db, principal.tenantId, query.get("after") ?? "0:0", Number(query.get("limit") ?? 100) || 100));
       },
     },
@@ -364,14 +367,10 @@ export function createApp(deps: AppDeps): Server {
       const ready = await db.query("SELECT 1").then(() => schemaIsCurrent(db)).catch(() => false);
       return send(res, ready ? 200 : 503, { ready }, requestId);
     }
-    const file = method === "GET" ? STATIC[url.pathname] : undefined;
-    if (file) {
-      res.writeHead(200, {
-        ...SECURITY_HEADERS,
-        "Content-Type": TYPES[file]!,
-        "Content-Security-Policy": "default-src 'self'; img-src 'self' blob:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'",
-      });
-      return res.end(await readFile(new URL(`../../public/${file}`, import.meta.url)));
+    const asset = method === "GET" && !url.pathname.startsWith("/api/") ? await assets(url.pathname) : null;
+    if (asset) {
+      res.writeHead(200, { ...SECURITY_HEADERS, "Content-Type": asset.type, "Content-Security-Policy": CONSOLE_CSP });
+      return res.end(asset.body);
     }
     // Desktop connector downloads (public code, no secrets): the program and its installers.
     const download = method === "GET" ? CONNECTOR_FILES[url.pathname] : undefined;

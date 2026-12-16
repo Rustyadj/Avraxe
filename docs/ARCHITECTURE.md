@@ -11,6 +11,7 @@ Agent ID is the authority for identity and state, independent of provider or cha
 - `src/events` — transactional outbox, read by (txid, id) below the oldest in-flight transaction so a late commit is never skipped.
 - `src/runtimes` — runtime registry. Model resolution: agent's persisted model, then deployment default; otherwise `MODEL_UNAVAILABLE`, never a substitute. Requested and provider-reported models are both recorded.
 - `src/http` — API and console; `src/cli.ts` — `migrate`, `bootstrap`, `serve`, `worker`.
+- `public/` — owner console: vanilla ES modules, no build step and no dependencies, under a `default-src 'self'` CSP. `core/` (DOM, API client, router, theme, live event cursor), `ui/` (components, shell, command palette), `views/` (one lazily loaded module per route). The knowledge graph (`views/graph/`) runs the shared `src/lib/graph` modules in the browser and follows the outbox for live updates. Static files are served from an allowlist built at first request (`src/http/console-assets.ts`).
 
 Target: packages/kernel, identity, memory, knowledge, learning, execution, governance, events, runtimes, communications, workstations, sdk; API/worker/console separated by contracts. Use PostgreSQL/pgvector, scoped authorization, transactional outbox, durable workflow orchestration and benchmarked hybrid retrieval. Avoid application-specific modules.
 

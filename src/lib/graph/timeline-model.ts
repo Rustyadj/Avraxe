@@ -27,6 +27,19 @@ export interface TimelineNode {
   supersededById: string | null;
   changeReason: string | null;
   changedBy: string | null;
+  /**
+   * Bitemporal extension (Avraxe): when this version stopped being believed,
+   * i.e. its recorded interval was closed by a correction or retraction.
+   * Absent or null: still believed, and the Sentinel semantics apply unchanged.
+   */
+  recordedTo?: string | null;
+  /**
+   * Versions of one logical fact share a lineage (Avraxe `logical_id`). A
+   * correction can split a fact into a kept prefix and a successor, so the
+   * lineage, not a single supersession chain, groups its versions. Absent:
+   * the supersession chain is the lineage.
+   */
+  lineageId?: string | null;
 }
 
 export interface TimelineEdge {
@@ -63,13 +76,25 @@ type Lookup = (id: string) => TimelineNode | undefined;
  * When a fact stops holding on this axis. On the recorded axis a superseded
  * fact holds until its successor was written down, not until the successor's
  * valid start, so the view never shows a gap Sentinel did not know about.
+ *
+ * A retracted version (`recordedTo`) stops holding on the recorded axis when
+ * it was retracted. The valid axis reads as currently known, so there a
+ * retracted version describes no moment at all: it ends where it starts.
  */
 export function endOf(node: TimelineNode, axis: TimeAxis, lookup?: Lookup): number | null {
-  if (!node.validTo) return null;
-  const end = ms(node.validTo);
-  if (axis !== "recorded" || !node.supersededById) return end;
-  const next = lookup?.(node.supersededById);
-  return next ? Math.max(end, ms(next.recordedAt)) : end;
+  const retracted = node.recordedTo ? ms(node.recordedTo) : null;
+  if (axis === "valid") {
+    if (retracted !== null) return startOf(node, axis);
+    return node.validTo ? ms(node.validTo) : null;
+  }
+  let end: number | null = null;
+  if (node.validTo) {
+    end = ms(node.validTo);
+    const next = node.supersededById ? lookup?.(node.supersededById) : undefined;
+    if (next) end = Math.max(end, ms(next.recordedAt));
+  }
+  if (retracted === null) return end;
+  return end === null ? retracted : Math.min(end, retracted);
 }
 
 export function nodeState(node: TimelineNode, t: number, axis: TimeAxis, lookup?: Lookup): NodeState {
@@ -158,9 +183,19 @@ export function neighbourhood(links: SnapshotLink[], id: string): Set<string> {
   return set;
 }
 
-/** The supersession chain containing `id`, oldest first. */
+/**
+ * The versions of the fact containing `id`, oldest first: its lineage when it
+ * has one (ordered by when each version was written down), otherwise its
+ * supersession chain.
+ */
 export function chainOf(graph: TimelineGraph, id: string): TimelineNode[] {
   const byId = new Map(graph.nodes.map((n) => [n.id, n]));
+  const lineage = byId.get(id)?.lineageId;
+  if (lineage) {
+    return graph.nodes
+      .filter((n) => n.lineageId === lineage)
+      .sort((a, b) => ms(a.recordedAt) - ms(b.recordedAt) || ms(a.validFrom) - ms(b.validFrom) || a.id.localeCompare(b.id));
+  }
   const prior = new Map<string, string>();
   for (const n of graph.nodes) if (n.supersededById) prior.set(n.supersededById, n.id);
   let head = byId.get(id);
@@ -219,9 +254,22 @@ export function layoutTimeline(graph: TimelineGraph): Map<string, Point> {
   const half = height / 2 - 34;
   const aspect = (width / 2 - 70) / half;
 
+  const byId = new Map(graph.nodes.map((n) => [n.id, n]));
   const prior = new Map<string, string>();
   for (const n of graph.nodes) if (n.supersededById) prior.set(n.supersededById, n.id);
+  // Versions order by validity, then by when they were written down.
+  const versionOrder = (a: TimelineNode, b: TimelineNode) =>
+    ms(a.validFrom) - ms(b.validFrom) || ms(a.recordedAt) - ms(b.recordedAt) || a.id.localeCompare(b.id);
+  // A lineage's seat belongs to its earliest version.
+  const lineageRoot = new Map<string, TimelineNode>();
+  for (const n of graph.nodes) {
+    if (!n.lineageId) continue;
+    const held = lineageRoot.get(n.lineageId);
+    if (!held || versionOrder(n, held) < 0) lineageRoot.set(n.lineageId, n);
+  }
   const rootOf = (id: string) => {
+    const lineage = byId.get(id)?.lineageId;
+    if (lineage) return lineageRoot.get(lineage)!.id;
     let root = id;
     const seen = new Set([id]);
     for (let p = prior.get(root); p && !seen.has(p); p = prior.get(p)) {
@@ -239,9 +287,8 @@ export function layoutTimeline(graph: TimelineGraph): Map<string, Point> {
     if (!byRoot.has(root)) byRoot.set(root, []);
     byRoot.get(root)!.push(node.id);
   }
-  const byId = new Map(graph.nodes.map((n) => [n.id, n]));
   for (const [root, members] of byRoot) {
-    members.sort((a, b) => ms(byId.get(a)!.validFrom) - ms(byId.get(b)!.validFrom));
+    members.sort((a, b) => versionOrder(byId.get(a)!, byId.get(b)!));
     members.forEach((id, i) => versionIndex.set(id, i));
     const cluster = clusterOf(byId.get(root)!.type);
     if (!seats.has(cluster)) seats.set(cluster, []);
@@ -292,22 +339,36 @@ export interface ChangeEvent {
   nodeId: string;
   title: string;
   detail: string | null;
+  /** The other node of a supersession or contradiction, for clients that render it themselves. */
+  relatedId?: string;
 }
 
 export function changeEvents(graph: TimelineGraph, axis: TimeAxis): ChangeEvent[] {
   const byId = new Map(graph.nodes.map((n) => [n.id, n]));
-  const successors = new Set(graph.nodes.map((n) => n.supersededById).filter((id): id is string => !!id));
+  // Read as currently known, a retracted version tells no story on the valid clock.
+  const told = graph.nodes.filter((n) => !(axis === "valid" && n.recordedTo));
+  const successors = new Set(told.map((n) => n.supersededById).filter((id): id is string => !!id));
+  // A later version of a lineage restates the fact rather than adding one.
+  const firstOfLineage = new Map<string, number>();
+  for (const node of told) {
+    if (!node.lineageId) continue;
+    const start = startOf(node, axis);
+    firstOfLineage.set(node.lineageId, Math.min(firstOfLineage.get(node.lineageId) ?? start, start));
+  }
   const events: ChangeEvent[] = [];
-  for (const node of graph.nodes) {
+  for (const node of told) {
+    const start = startOf(node, axis);
+    const restated = !!node.lineageId && firstOfLineage.get(node.lineageId)! < start;
     // A successor's arrival is the predecessor's supersession; one event, not two.
-    if (!successors.has(node.id)) {
-      events.push({ at: startOf(node, axis), kind: "added", nodeId: node.id, title: `${node.title} added`, detail: null });
+    if (!successors.has(node.id) && !restated) {
+      events.push({ at: start, kind: "added", nodeId: node.id, title: `${node.title} added`, detail: null });
     }
     const end = endOf(node, axis, (id) => byId.get(id));
-    if (end !== null) {
+    // A version that never held on this clock never stopped holding on it.
+    if (end !== null && end > start) {
       const next = node.supersededById ? byId.get(node.supersededById) : undefined;
       events.push(next
-        ? { at: end, kind: "superseded", nodeId: next.id, title: `${next.title} supersedes ${node.title}`, detail: next.changeReason }
+        ? { at: end, kind: "superseded", nodeId: next.id, relatedId: node.id, title: `${next.title} supersedes ${node.title}`, detail: next.changeReason }
         : { at: end, kind: "closed", nodeId: node.id, title: `${node.title} closed`, detail: node.changeReason });
     }
   }
@@ -316,7 +377,7 @@ export function changeEvents(graph: TimelineGraph, axis: TimeAxis): ChangeEvent[
     const a = byId.get(edge.from);
     const b = byId.get(edge.to);
     if (!a || !b) continue;
-    events.push({ at: ms(edge.validFrom), kind: "contradiction", nodeId: a.id, title: `${a.title} contradicts ${b.title}`, detail: edge.changeReason });
+    events.push({ at: ms(edge.validFrom), kind: "contradiction", nodeId: a.id, relatedId: b.id, title: `${a.title} contradicts ${b.title}`, detail: edge.changeReason });
   }
   return events.sort((x, y) => y.at - x.at);
 }
