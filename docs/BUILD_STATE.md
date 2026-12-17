@@ -1,5 +1,59 @@
 # Build state
 
+## Console redesign: live knowledge graph (2026-12-16, branch `claude/lucid-galileo-bp0zp2`)
+
+The owner console (`public/`) is rebuilt around a live, interactive knowledge graph. Every earlier console
+feature is kept and ported to the new design system: objectives, execution, chat, workstation (including the desktop
+viewer and terminal), devices, memory, reflection, procedures, git knowledge, agents, communications, activity,
+health and settings. It uses vanilla ES modules, zero new dependencies, no build step and a `default-src 'self'` CSP.
+
+- Graph: a canvas force layout (Barnes-Hut, deterministic) seeded from Sentinel's `layoutTimeline`, carrying
+  Sentinel's visual semantics. It adds valid and recorded clocks, replay, a scrubber, lenses (project hubs, shared
+  knowledge, conflicts), search, keyboard navigation, pinning, an inspector (what changed, provenance, version history,
+  connections at t), and in-place observe and correct. Owner instructions are the dock's decision markers.
+- Live: the console follows the transactional outbox (`GET /api/events?latest=` then `?after=`). The graph reloads on
+  memory and cognition events for the agent and marks arrivals. Agent-bound tokens (403) fall back to a 20 s refresh.
+- Server: `GET /api/agents/:id/graph/timeline` (`src/memory/knowledge-timeline.ts`), `latestEvents` in the outbox,
+  and allowlisted static serving that type-strips the shared `src/lib/graph` modules for the browser. Model
+  adaptations are listed in `docs/MIGRATION_MANIFEST.md`.
+
+```
+npx tsc -p .                                                         → pass
+node --test test/timeline-model.test.ts                              → 6/6 (Sentinel cases unchanged + retraction/lineage)
+node --test test/knowledge-timeline.test.ts (Postgres 16 + pgvector) → 4/4 (contract, scoping, assets/CSP, event cursor)
+node --test test/console-force.test.ts                               → 3/3 (determinism, pinned/ring order, coincident nodes)
+npm test (AVRAXE_TEST_DATABASE_URL, local Postgres 16)               → 173/174
+```
+
+The one failure is `the HNSW expression index serves approximate recall…`, with
+`invalid configuration parameter name "hnsw.iterative_scan"`. This container's Ubuntu pgvector is 0.6.0 and the
+parameter arrived in 0.8.0, which CI uses. The same test failed on the untouched baseline (160/161) before this work.
+
+Browser verification ran Playwright with the preinstalled Chromium against a scratch database. The demo data was
+seeded through the public API: 2 agents, about 40 memories across 2 projects and shared knowledge, relationships,
+2 corrections, and 2 contradictions found by a reflection run.
+
+- All 16 routes in dark, light and a 390 px mobile viewport: no console errors, page errors, CSP violations or
+  failed requests.
+- Exercised: graph search, Show superseded, scrubbing, recorded-axis replay, the Conflicts lens, palette recall,
+  and observe and correct through the UI (the new version is selected with its history).
+- Live arrival: a memory posted through the API appeared in an open graph as "+1 new" within about 4 s.
+
+Defects found and fixed during that run:
+
+- The histogram bars' `empty` class collided with the `.empty` component.
+- The first fit ran before the canvas was measured.
+- Sentinel's one-line event titles read badly with sentence-length memories. A `relatedId` was added and the console
+  renders "Replaces/Contradicts “…”".
+- The scrubber range ignored the selected clock.
+
+Known limits:
+
+- Live updates poll the outbox every 2 s; there is no push stream.
+- The timeline returns at most 1000 memory versions per agent and reports `truncated`.
+- Chat still polls its task.
+- `GET /api/agents/:id/graph` (`src/memory/graph.ts`) is kept for API compatibility; the console no longer uses it.
+
 ## ChatGPT integration repair, gateway 1.1 (2026-12-13, branch `claude/ecstatic-einstein-z0w8bc`)
 
 Owner report: ChatGPT recognizes @Avraxe OS but cannot invoke `list_agents`. Root causes and fixes in

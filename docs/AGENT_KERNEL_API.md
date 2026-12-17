@@ -14,7 +14,10 @@ The paths below are relative to `/api/agents/{agentId}`. Send a bearer token wit
 | `POST /memory/{versionId}/correct` | Requires new `content`, `source`, and `reason`. Supply `validFrom` to preserve the earlier validity interval. Use `relationshipObject` to replace an edge target. A bound credential can correct a private version it authored. |
 | `POST /recall` | Accepts `query`, optional `validAt`, and optional `knownAt`. An explicit `validAt` overrides a date cue in the query. Clear look-back cues retrieve earlier valid states as known at `knownAt`. The response reports temporal and retrieval modes. |
 | `GET /knowledge-graph` | Projects entity keys and relation versions with evidence. Accepts `entity`, `validAt`, and `knownAt`. |
+| `GET /graph/timeline` | Sentinel's timeline contract for the console: the whole authorized history of the agent's memory (up to 1000 versions), with project, shared-knowledge and relationship-entity hubs, provenance, dependency edges and recorded contradictions. Each node carries both clocks (`validFrom`/`validTo`, `recordedAt`/`recordedTo`) and a `lineageId`, so a client can scrub either clock without another request. `truncated` says whether older history was left out. |
 | `GET /memory` and `GET /history` | Read the point-in-time snapshot or recorded version history. A tenant owner can publish into the organization scope with `scope: "organization"`. Default writes stay agent-private. |
+
+Tenant-wide credentials can follow kernel events at `GET /api/events`: `?latest=N` (1–500, default 50) returns the newest events oldest-first with a cursor to continue from, and `?after={cursor}&limit=N` returns what committed since. Agent-bound credentials receive 403.
 
 The graph resolves identical normalized keys inside a scope. Clients can choose stable external identifiers for aliases that normalize differently. Relationship corrections use memory’s existing two-clock history and provenance.
 

@@ -87,3 +87,21 @@ export async function readEvents(q: Queryable, tenantId: string, after: string, 
   );
   return rows;
 }
+
+/**
+ * The most recent events, oldest first, under the same commit-order bound as
+ * readEvents. A consumer that wants to follow from now passes the last
+ * event's cursor to readEvents: every transaction still in flight here has a
+ * txid at or above the bound, so it sorts after that cursor when it commits.
+ */
+export async function latestEvents(q: Queryable, tenantId: string, limit = 50): Promise<OutboxEvent[]> {
+  const { rows } = await q.query<OutboxEvent>(
+    `SELECT cursor, topic, aggregate_id, payload, created_at FROM (
+       SELECT txid::text || ':' || id::text AS cursor, topic, aggregate_id, payload, created_at, txid, id FROM outbox
+        WHERE tenant_id = $1 AND txid < pg_snapshot_xmin(pg_current_snapshot())
+        ORDER BY txid DESC, id DESC LIMIT $2
+     ) recent ORDER BY txid, id`,
+    [tenantId, Math.min(Math.max(limit, 1), 500)],
+  );
+  return rows;
+}

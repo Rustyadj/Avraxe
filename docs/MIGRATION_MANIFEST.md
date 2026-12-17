@@ -4,6 +4,13 @@ Source: https://github.com/Rustyadj/Sentinel/tree/a183877943f7a2588259298df16a91
 
 Live code: ranking, temporal intent, context assembly, graph timeline model, semantics and knowledge types. Only import extensions/aliases are adapted. Source ranking is lexical and should remain a baseline, not be mistaken for hybrid search.
 
+Adapted beyond import paths, all additive and covered by `test/timeline-model.test.ts` (Sentinel's own cases still pass unchanged):
+
+- `timeline-model.ts`: optional `recordedTo` (a version retracted on the recorded clock) and `lineageId` (versions of one logical fact). Without them every function behaves as in Sentinel. `ChangeEvent` gains an optional `relatedId` (the other side of a supersession or contradiction); Sentinel's `title` is unchanged.
+- `semantics.ts` and `knowledge/types.ts`: an `Entity` node type for relationship subjects and objects, clustered as external.
+
+The console (`public/js/views/graph/`) runs these modules in the browser, type-stripped by the server, and renders Sentinel's visual semantics (node shapes, past/dimmed opacity, supersession and contradiction strokes, axis toggle, Show superseded, Mark new, 14-second replay, 1000-step scrubber, histogram, decision markers, What changed feed, version history) on a canvas force layout seeded from `layoutTimeline`. TemporalGraphSurface and the timeline components stay reference-only: the console is a vanilla-JS port, not the React source.
+
 Reference-only code is not executable in Avraxe until dependencies and authorization are ported. The original temporal graph surface is preserved for subsequent UI extraction; no claim of visual fidelity.
 
 | Source path | Blob | Disposition |
