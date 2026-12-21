@@ -1,12 +1,12 @@
 # Base images are pinned by digest for reproducible builds; Dependabot (docker) proposes updates.
 # Avraxe OS — one image: serve / worker / migrate (src/cli.ts) and the sandbox
 # broker / egress proxy (src/sandbox/main.ts), chosen by command.
-FROM node:22-bookworm-slim@sha256:be979e5523c76fa4d5ca4ebd3099078f220aa47ec39c48ad5b5df9314debd6eb AS deps
+FROM node:25-bookworm-slim@sha256:81db02c4b671288a03915da9534dbd54f96d0e7c24d80ccc54f5b36b2e684370 AS deps
 WORKDIR /app
 COPY package.json package-lock.json ./
 RUN npm ci --omit=dev --ignore-scripts && npm cache clean --force
 
-FROM node:22-bookworm-slim@sha256:be979e5523c76fa4d5ca4ebd3099078f220aa47ec39c48ad5b5df9314debd6eb
+FROM node:25-bookworm-slim@sha256:81db02c4b671288a03915da9534dbd54f96d0e7c24d80ccc54f5b36b2e684370
 ENV NODE_ENV=production
 # The runtime needs only node. npm and corepack (and their bundled dependencies,
 # where image scanners find most CVEs) are removed; Debian security updates are
