@@ -1,6 +1,6 @@
 # Avraxe sandbox profile "shell". Runs as uid 10002 (no host account), read-only
 # root filesystem; /workspace is a per-tenant volume seeded from this image.
-FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e
+FROM debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c
 RUN apt-get update \
  && apt-get upgrade -y --no-install-recommends \
  && apt-get install -y --no-install-recommends bash coreutils ca-certificates curl git jq python3 socat procps less \
